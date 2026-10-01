@@ -1,0 +1,77 @@
+# AGENTS.md — Quy tắc cho agent dev (Devin)
+
+Enterprise Work Control Plane (EWCP): execution agent cho nghiệp vụ doanh
+nghiệp với governed outcomes. Rebuild sạch theo `docs/strategy/` của repo
+cha (`hoangtien07/agent-runtime-lab`); repo đó giờ là evidence archive.
+Mọi session dev phải đọc file này trước khi code.
+
+**Trước mọi quyết định/research**: đọc `docs/brain/` (knowledge map —
+epistemic rules → industry map → mental models → decision atlas → traps →
+glossary). Mọi claim cite nguồn hoặc gắn nhãn [suy luận]/[vendor
+claim]/[giả định]. Đồng ý vì evidence — không thuận theo ý user
+(`docs/brain/00_EPISTEMIC_RULES.md`).
+
+## Recorded constraints (founder, 2026-10-01)
+
+- **Data lưu tại doanh nghiệp** — on-prem/customer-side residency là điểm
+  mạnh: không đưa dữ liệu khách ra SaaS bên thứ ba; mọi thành phần phải
+  chạy được trong môi trường khách.
+- **Multi-provider API tối ưu chi phí** — provider-agnostic LLM gateway,
+  routing theo $/verified-outcome.
+- Không áp lực market; scope discipline thay bằng gate evidence + traps
+  checklist (`docs/brain/04_TRAPS.md`).
+
+## Invariants — không được phá
+
+1. **TaskRequest là root.** Outcome là một TaskMode
+   (GOVERNED_OUTCOME), không phải universal root. Exploratory task không
+   cần outcome type.
+2. **Prevention > proof.** Mọi action đi qua Capability Gateway; không
+   grant → deny (fail-closed). Permission không bao giờ enforce ở prompt.
+3. **Verify end-state, không tin self-report.** Attempt tự kết thúc chỉ
+   tạo *candidate completion*; WorkRun đóng chỉ qua VerificationManifest
+   (state-check đo được).
+4. **Performance ≠ authority.** Metric (pass^k, accuracy…) chỉ tạo
+   AutonomyRecommendation → policy/human quyết. Không auto-grant.
+5. **Writes keyed-serialized.** Serialize theo conflict-key per resource,
+   không global mutex.
+6. **Model output là lựa chọn, không phải code.** Output LLM = lựa chọn
+   trong tập đã index hoặc JSON conform schema cứng — không bao giờ thành
+   code/SQL/selector/path được thực thi.
+7. **LLM qua gateway.** Mọi call model trả phí qua LLM gateway với
+   virtual-key theo WorkRun + budget cap; không gọi SDK provider trực tiếp.
+8. **Abstraction pulled, not pushed.** Interface nặng (FoundationPort…) chỉ
+   tồn tại sau ≥1 implementation thật; seam nhẹ (enum/dispatch) ngày-1 là
+   đủ. Không chọn substrate trước gate evidence.
+9. **Không sửa test/validator/fixture để CI pass.** Nghi test sai → dừng,
+   nêu trong PR.
+10. **Thay đổi cần ADR** chỉ cho: ontology root (TaskRequest/TaskMode),
+    schema VerificationManifest, Capability Gateway contract,
+    ExecutionStrategy seam. Thay đổi khác ghi PR description.
+
+## Evidence và dữ liệu
+
+- Kết quả stub/fake adapter **không bao giờ** nhãn
+  `EXPERIMENTALLY_VERIFIED` hay vào báo cáo decision-grade.
+- Claim về độ chính xác kèm lệnh reproduce (script + dataset hash).
+- Không commit dữ liệu khách thật; fixture phải ẩn danh trước khi vào repo.
+- Secret chỉ từ env/secret store; không in ra log/test/PR. Log không in PII.
+
+## Workflow bắt buộc
+
+- Một PR = một concern; nhánh `devin/<ts>-<slug>` tách từ `main`; merge về
+  `main`. Không push thẳng lên `main`, không force-push nhánh người khác.
+- Tests-first: invariants trong AGENTS.md phải có test codify trước khi
+  implement (xem `tests/`).
+- Check trước PR: `.venv/bin/python -m pytest -q`. Khi có conformance
+  harness: thêm `.venv/bin/python scripts/run_conformance.py`.
+- Không migration trên môi trường không-local; không `git reset --hard`,
+  `clean -fd`, hay xóa dữ liệu.
+
+## Definition of Done
+
+- Acceptance criteria (spec hoặc test) pass, ghi lệnh chứng minh trong PR.
+- Hành vi mới có test. Validator mới bắt buộc mutation test (bắt được
+  output sai cố ý).
+- PR description nêu rõ phần chưa test được + claim nào là [suy luận]/
+  [giả định].
