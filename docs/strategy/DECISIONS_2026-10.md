@@ -55,7 +55,29 @@ hệ quả. Thay đổi các mục này = decision mới, sửa ở đây.
   audit ≥1 falsifier kích hoạt hoặc mâu thuẫn bị bắt, ghi vào PR
   (counter trong PR description). Mục tiêu chống inventory-v2 (T22).
 
+## Đề xuất từ council 2 — CHỜ founder duyệt (2026-10-01)
+
+Council 2 (`docs/reviews/council2-2026-10/`) đánh giá hướng "mature
+base repo + customize". Hai delta này sửa đổi/hướng founder đã nêu —
+ghi ở đây khi founder chốt:
+
+- **Q12 — Base strategy**: council đề xuất = clone *features/patterns*
+  (specialist-per-tenant, approval UX, email intake, scheduled work,
+  official channel SDKs), KHÔNG adopt repo làm base. OpenClaw →
+  DEFERRED L0 channel adapter (atlas). Lý do: trust-model impedance,
+  ClawHub security record, Zalo không mang file, wedge đã
+  deterministic. _[Trái hướng founder — cần anh quyết.]_
+- **Q6 amend — Channel V1**: giữ in-app + email như đã chốt; chi tiết
+  thêm: **email là kênh file-ingest chính** (kế toán sống ở
+  email+Excel); Zalo Bot DM = notify/Q&A optional qua thin adapter
+  tự viết (~500-800 LoC, official Zalo SDK) **sau spike S8**, không
+  qua OpenClaw; OA/ZNS đánh giá khi có tenant thật.
+- **Định vị tên**: "control plane" đụng Microsoft Agent 365 (GA) —
+  messaging ngoài nên là "governed outcome cho người non-IT VN".
+- **Spike mới**: S8 (Zalo file round-trip + OA verify) + concierge
+  A/B email-vs-chat qua nguồn kế toán của founder.
+
 ## Trạng thái
 
-Tất cả 11 câu: QUYẾT ĐỊNH. Không còn blocker founder cho M-0.5.
-Mục còn mở nằm trong `docs/NEXT.md` (execution queue), không nằm ở đây.
+Q1–Q11: QUYẾT ĐỊNH. Q12 + Q6-amend + định vị: **đề xuất council, chờ
+founder**. Mục còn mở nằm trong `docs/NEXT.md` (execution queue).

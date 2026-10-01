@@ -124,7 +124,10 @@ outcome đầu tiên — đó là lý do M-0.5 tồn tại.
   data khách quản lý, flywheel giữ).
 - HumanDecision minimal typed contract nếu spec cần approver trên
   manifest; channel seam với deliverers V1 = in-app/console + email
-  (founder Q6 — Slack cấm, VN không dùng).
+  (founder Q6 — Slack cấm, VN không dùng). Council2 refine: **email là
+  kênh file-ingest chính** (kế toán sống ở email+Excel); Zalo Bot DM
+  optional notify sau spike S8, thin adapter tự viết — OpenClaw
+  DEFERRED (atlas).
 
 **Acceptance:** 6 AC của spec 001 pass nguyên văn; 1 concierge run trên
 doanh nghiệp thật (fixture ẩn danh + bằng chứng ẩn danh theo AGENTS.md);
