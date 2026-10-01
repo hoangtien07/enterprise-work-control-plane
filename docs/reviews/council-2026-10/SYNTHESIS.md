@@ -97,6 +97,10 @@ Theo verdict của epistemic-redteam (bảng claim→evidence 20 dòng trong
 
 ## 5. Câu hỏi chỉ founder quyết (dedup, đã lọc)
 
+> **RESOLVED 2026-10-01** — toàn bộ 11 câu (Q1–Q10 + Q11 data) đã được
+> founder quyết trong phiên grill; xem `docs/strategy/DECISIONS_2026-10.md`.
+> Bảng dưới giữ nguyên làm lịch sử + lý do câu hỏi tồn tại.
+
 | # | Câu hỏi | Hậu quả nếu trì hoãn |
 |---|---|---|
 | Q1 | Merge 6 PR đang mở của lab (#46–51) vào `dev`, hay vendor digests sang repo này? | Corpus citation trong brain vẫn unverifiable từ merge-state (EVIDENCE_MAP là workaround). |

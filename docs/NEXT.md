@@ -22,8 +22,8 @@ done. Nguồn: council synthesis (`docs/reviews/council-2026-10/SYNTHESIS.md`)
    gọi khi quá cap; missing-usage raise; negative charge raise.
 5. Resource canonicalization trước `fnmatch` (reject `..` segments) +
    định nghĩa scope grammar — fix M-J. Test: traversal deny.
-6. `VERIFIED` terminal theo quyết định founder Q3 (default: terminal) —
-   test: `start_attempt()` sau VERIFIED raise.
+6. `VERIFIED` terminal (founder chốt Q3 — `docs/strategy/DECISIONS_2026-10.md`):
+   `start_attempt()` sau VERIFIED raise; FAILED/CANCELLED sticky.
 
 ### M-0.5 build-out
 
@@ -40,17 +40,25 @@ done. Nguồn: council synthesis (`docs/reviews/council-2026-10/SYNTHESIS.md`)
 12. Executor emits `ExecutionReceipt`/`EvidenceBundle`; `Deliverable`
     wired vào output — fix M-G.
 13. `invoice_recon` outcome sub-scope (spec 001 port vào `docs/specs/`)
-    + fixtures ẩn danh.
+    + fixtures ẩn danh — **data thật** qua nguồn kế toán của founder
+    (Q11), anonymize trước khi commit.
 14. CLI `ewcp run`.
 15. Pinning tests bổ sung theo invariant-tester §5: hash-sensitivity,
     grant-workrun binding, flaky locking test → dùng `threading.Event`.
+16. `tenant_id` field explicit trên `TaskRequest` (Q4) — partition key
+    cho locks/grants/audit; design cùng persistence item 9.
 
 ### Hậu M-0.5
 
-16. Spec spike khi có decision phụ thuộc (S5→G2, S3→G3, S6→routing, S4,
+17. Spec spike khi có decision phụ thuộc (S5→G2, S3→G3, S6→routing, S4,
     S7, S2 educational) — xem bảng spike trong strategy.
-17. M-1: FastAPI intake + spec 001 đầy đủ + correction capture.
-18. Cập nhật `EVIDENCE_MAP.md` khi lab PRs merge.
+18. M-1: FastAPI intake + spec 001 đầy đủ + correction capture +
+    `DataExportPolicy` seam (telemetry egress có consent per tenant,
+    anonymized — Q5) + HumanDecision deliverers in-app + email
+    (Q6, **không Slack**).
+
+Done 2026-10-01: EVIDENCE_MAP cập nhật — lab PRs #46–51 merged vào `dev`
+(Q1), citations resolve thật.
 
 ## Quy tắc queue
 

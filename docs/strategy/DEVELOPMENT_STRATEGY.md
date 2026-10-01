@@ -107,17 +107,24 @@ outcome đầu tiên — đó là lý do M-0.5 tồn tại.
 
 ### M-1 — spec 001 đầy đủ + intake
 
-- Zip XML NĐ123 parser, MISA export parser; RISKY_SUPPLIER chỉ khi nguồn
-  TCT verify được (Q7 — không thì ghi nợ rõ).
+- Zip XML NĐ123 parser, MISA export parser; RISKY_SUPPLIER ship với
+  `UNVERIFIED_SOURCE` tier + ghi nợ rõ trong manifest (founder Q7 —
+  không fake verify; re-grade khi có feed TCT).
 - FastAPI thin app: `POST /workruns` (multipart) → `GET /workruns/{id}`
   → manifest + deliverable download. Spec 001 AC6: "end-to-end qua
   Product API, không bypass". CLI là wrapper của cùng service function.
-- Tenancy map: Org = công ty DVKT, Project = doanh nghiệp (key=MST),
-  WorkRun = kỳ YYYY-MM (Q4: tenancy field vs context — founder).
+- Tenancy: `tenant_id` field explicit trên `TaskRequest` (founder Q4 —
+  partition key locks/grants/audit). Map: Org = công ty DVKT, tenant =
+  doanh nghiệp (key=MST), WorkRun = kỳ YYYY-MM.
 - Correction capture vào EvidenceBundle (mỗi sửa của kế toán = record) —
   moat data M10, rẻ khi build sớm.
+- `DataExportPolicy` seam: correction/telemetry egress về founder có
+  consent flag per tenant + anonymize trước egress; business data
+  không bao giờ đi đường này (founder Q5 — managed deploy + handover,
+  data khách quản lý, flywheel giữ).
 - HumanDecision minimal typed contract nếu spec cần approver trên
-  manifest.
+  manifest; channel seam với deliverers V1 = in-app/console + email
+  (founder Q6 — Slack cấm, VN không dùng).
 
 **Acceptance:** 6 AC của spec 001 pass nguyên văn; 1 concierge run trên
 doanh nghiệp thật (fixture ẩn danh + bằng chứng ẩn danh theo AGENTS.md);
@@ -177,12 +184,15 @@ Postgres/Redis/MinIO · multi-agent fan-out · web dashboard/multi-user auth
 cổng thuế/ghi ngược MISA (non-goals nguyên văn spec 001) · model routing
 phức tạp (sau S6).
 
-## 5. Founder open decisions
+## 5. Founder decisions — RESOLVED 2026-10-01
 
-Xem `SYNTHESIS.md` §5 — Q1 merge lab PRs · Q2 domain order · Q3 VERIFIED
-terminal · Q4 tenancy · Q5 deployment unit · Q6 HumanDecision channel ·
-Q7 RISKY_SUPPLIER · Q8 budget boundary · Q9 grant policy · Q10 brain
-meta-metric.
+Toàn bộ Q1–Q11 đã chốt → `docs/strategy/DECISIONS_2026-10.md`
+(VERIFIED terminal · budget fail-closed · grant kernel-issuer ·
+invoice-recon wedge · tenant_id field · managed-deploy + handover +
+telemetry egress có consent · channel in-app+email không Slack ·
+RISKY_SUPPLIER=UNVERIFIED_SOURCE · lab PRs merged · brain meta-metric ·
+invoice data thật).
 
 **Quy tắc:** quyết định của founder (domain, deployment, policy, constraint)
 — agent trình bày options + evidence, không tự chọn (rules 00 + atlas).
+Decision mới → sửa DECISIONS_2026-10.md, không rải trong chat.

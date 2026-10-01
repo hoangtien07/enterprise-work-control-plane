@@ -1,11 +1,11 @@
 # Evidence map — citation → nơi resolve được
 
 `docs/brain/*` cite nhiều file nằm trong repo cha
-`hoangtien07/agent-runtime-lab`. **Tình trạng (2026-10-01):** corpus +
-strategy docs nằm trên các nhánh PR **chưa merge** của lab (open PRs
-#46–51). Governance docs đã port sang repo này (`docs/strategy/`).
-Cho tới khi lab PRs merge, resolve citation theo bảng này — pointer không
-resolve được là [unverifiable-pointer] theo trap T17.
+`hoangtien07/agent-runtime-lab`. **Tình trạng (2026-10-01, update):**
+lab PRs #46–51 **đã merge vào `dev`** (founder Q1) — toàn bộ citation
+giờ resolve tại `agent-runtime-lab@dev:<path>`. Bảng dưới giữ cột nhánh
+nguồn làm lịch sử. Pointer không resolve được là
+[unverifiable-pointer] theo trap T17.
 
 Format chuẩn cho citation từ nay: `repo@branch:path`.
 
@@ -19,10 +19,10 @@ Format chuẩn cho citation từ nay: `repo@branch:path`.
 | CONSTRAINT_SHEET.md | `docs/strategy/CONSTRAINT_SHEET.md` | `agent-runtime-lab@devin/1790838240-g0-waived-constraints:docs/strategy/` |
 | COUNCIL-REBUTTAL-2026-09.md | `docs/strategy/COUNCIL-REBUTTAL-2026-09.md` | nhánh thesis |
 
-## Corpus digests — CHƯA resolve từ merge-state (chờ Q1)
+## Corpus digests — resolve tại `agent-runtime-lab@dev` (đã merge)
 
-Số liệu trong `docs/brain/01,02` cite các file này. Hiện chỉ đọc được
-trên nhánh của lab, chưa merge vào `dev`/`main`:
+Số liệu trong `docs/brain/01,02` cite các file này; đọc trực tiếp trên
+`dev` của lab:
 
 | File được cite | Repo@branch:path |
 |---|---|

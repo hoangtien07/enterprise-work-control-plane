@@ -10,6 +10,8 @@ assumptions suy ra, để các gate sau vẫn có cái để chấm.
 | Trường | Giá trị |
 |---|---|
 | deployment | **Data lưu tại doanh nghiệp** — on-prem / customer-side residency là điểm mạnh chủ động, không phải option |
+| deployment model | **Managed deploy + handover** (2026-10-01): founder deploy hộ vào infra khách, bàn giao sau cấu hình; business data do khách quản lý |
+| telemetry | **Correction/Q&A data egress về founder được phép** — có consent flag per tenant + anonymize (flywheel cải thiện chất lượng); business data KHÔNG egress |
 | model strategy | **Multi-provider API tối ưu chi phí** — provider-agnostic gateway (LiteLLM-class), routing theo $/outcome |
 | market pressure | **Không lo thị trường triển khai** — build theo frontier direction, không optimize GTM ngay |
 
