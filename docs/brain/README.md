@@ -32,7 +32,9 @@ cất giữa corpus thô (`docs/research/`) và quyết định (`docs/strategy/
 
 ## Cách dùng
 
-- Session mới vào dự án: đọc 00 → 01 → 03 trước; tra 02/05 khi cần.
+- Session mới vào dự án: đọc 00 → 01 → **02 (required — v1 chết vì
+  thiếu mental models; skim toàn bộ + đọc kỹ model liên quan quyết
+  định đang chờ)** → 03; tra 04/05 khi cần.
 - Trước mọi quyết định kiến trúc: đối chiếu `03_DECISION_ATLAS.md`
   (đã frozen chưa? deferred với điều kiện gì?) và checklist trong 04.
 - Khi phát hiện mental model sai hoặc đổi: sửa model + ghi falsifier

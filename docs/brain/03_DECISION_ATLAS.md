@@ -5,20 +5,26 @@ falsifier kích hoạt), **DEFERRED** (cố tình hoãn — kéo ra bởi điề
 kiện/gate, KHÔNG được quyết sớm "cho chắc"), **OPEN** (chưa có chủ hoặc
 chưa đủ dữ kiện).
 
+FROZEN tách hai loại (council 2026-10, trap T19): **FROZEN-E** = đóng
+băng bởi evidence (có mental-model backing); **FROZEN-A** = đóng băng
+bởi authority/design bet — chưa có evidence implementation, phải ghi
+điều kiện promote/hạ cấp.
+
 ## FROZEN — thesis v1 (`docs/strategy/REBUILD_THESIS_V1.md`)
 
-| Quyết định | Nội dung | Đổi khi nào |
-|---|---|---|
-| Root entity | TaskRequest là universal root; TaskMode ∈ {EXPLORATORY, GOVERNED_WORKFLOW, GOVERNED_OUTCOME} | falsifier: domain entity không fit được task frame |
-| Evidence tiers | ExecutionReceipt → EvidenceBundle → VerificationManifest | falsifier từ spike S5/S6 |
-| Layer stack | L0 intake → L1 registry → L2 kernel → L3 Capability Gateway → L4 ExecutionStrategy → L5 FoundationPort → L6 substrate | falsifier: layer nào chứng minh không cần/sai vị trí |
-| Prevention > proof | Permission/scope enforce tại L3 gateway, không ở prompt | M6 falsified |
-| Performance ≠ authority | pass^k chỉ tạo AutonomyRecommendation → policy | M5 falsified |
-| Verify end-state | Accept/reject qua state-check, không qua self-report | M7 falsified |
-| Keyed serialization | Writes serialize per conflict-key, không global mutex | falsifier: conflict-key không partition được domain |
-| Repo strategy | Lab = evidence archive; product repo mới sau G1, tests-first porting, conformance harness là thứ đầu tiên port | G1 exit |
-| Sequencing | Gate graph G0→G1→M0→G2→spikes→G3→G4 | founder sửa |
-| 12 nguyên tắc | xem thesis §principles | beliefs.md tracking |
+| Quyết định | Loại | Nội dung | Đổi khi nào |
+|---|---|---|---|
+| Root entity | **E** | TaskRequest là universal root; TaskMode ∈ {EXPLORATORY, GOVERNED_WORKFLOW, GOVERNED_OUTCOME} | falsifier: domain entity không fit được task frame |
+| Evidence tiers | **E** | ExecutionReceipt → EvidenceBundle → VerificationManifest | falsifier từ spike S5/S6 |
+| Prevention > proof | **E** | Permission/scope enforce tại L3 gateway, không ở prompt | M6 falsified |
+| Performance ≠ authority | **E** | pass^k chỉ tạo AutonomyRecommendation → policy | M5 falsified |
+| Verify end-state | **E** | Accept/reject qua state-check, không qua self-report | M7 falsified |
+| Layer stack 7 lớp | **A — PROVISIONAL** | L0 intake → L1 registry → L2 kernel → L3 Capability Gateway → L4 ExecutionStrategy → L5 FoundationPort → L6 substrate | promote khi outcome đầu chạy end-to-end M-0.5; falsifier: layer nào chứng minh không cần/sai vị trí |
+| Keyed serialization | **A — PROVISIONAL** | Writes serialize per conflict-key, không global mutex | promote cùng M-0.5; falsifier: conflict-key không partition được domain |
+| L1 OutcomeRegistry tối thiểu | **A** | build ở M-0.5 (council quyết — `outcome_type` không còn free string) | falsifier: registry thêm friction không lợi khi chỉ 1 outcome |
+| Repo strategy | **A** | Lab = evidence archive; product repo `enterprise-work-control-plane` (đã tạo 2026-10-01); tests-first; conformance port cùng adapter đầu tiên tại G4 | falsifier kích hoạt |
+| Sequencing | **A** | G1→M0→M0.5→M1→M2→G2→spikes→G3→G4 (G0 WAIVED 2026-10-01) | founder sửa |
+| 12 nguyên tắc | **A** | xem thesis §principles — một số là bets (M10 moat, JIT) | beliefs.md tracking |
 
 ## DEFERRED — pull-based, có điều kiện kích hoạt
 

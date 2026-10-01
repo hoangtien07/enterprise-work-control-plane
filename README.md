@@ -5,9 +5,15 @@ dùng thường/team/doanh nghiệp giao task, agent thực thi với governed
 outcomes đo được. Khác biệt chủ động: **dữ liệu lưu tại doanh nghiệp**
 (on-prem/customer-side) + **multi-provider LLM tối ưu $/outcome**.
 
-Rebuild sạch theo `REBUILD_THESIS_V1` — repo cha
+Rebuild sạch theo `docs/strategy/REBUILD_THESIS_V1.md` (trong repo này) —
+repo cha
 [`agent-runtime-lab`](https://github.com/hoangtien07/agent-runtime-lab) giờ
-là evidence archive (research corpus 835+ nguồn, strategy docs, council).
+là evidence archive (research corpus ~900 nguồn — citation trail:
+`docs/EVIDENCE_MAP.md`).
+
+**Chiến lược dev hiện hành**: `docs/strategy/DEVELOPMENT_STRATEGY.md` —
+roadmap M-0.5 → M-2, gates, spike specs, don't-build (output của council
+review 2026-10: `docs/reviews/council-2026-10/`). Work queue: `docs/NEXT.md`.
 
 ## Architecture (thesis v1, 7 lớp)
 

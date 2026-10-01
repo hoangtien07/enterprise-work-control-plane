@@ -54,6 +54,11 @@ class CapabilityGateway:
 class KeyedWriteLocks:
     """Serialize writes per conflict-key; unrelated keys run in parallel.
 
+    M-0 status: claimed, unwired — nothing in the kernel acquires these
+    locks yet, and ``conflict_key`` is the identity function (no real
+    partition semantics). Wired into the gateway write-path (or removed)
+    at M-0.5 — see docs/NEXT.md item 11.
+
     NOT a global mutex — two tenants' invoices are different keys.
     """
 

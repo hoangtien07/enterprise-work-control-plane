@@ -5,6 +5,6 @@ Per founder rebuttal (accepted by council): the conformance harness from
 serves as *regression*, not as an entry barrier ("≥2 adapters" requirement
 removed).
 
-Status: placeholder. Port `scripts/run_conformance.py` + the FakeAdapter
-suite when the first FOUNDATION_AGENT adapter is pulled in (gate G4).
-Until then, `tests/` carries the invariants.
+Status: placeholder. Port `agent-runtime-lab@dev:scripts/run_conformance.py`
++ the FakeAdapter suite when the first FOUNDATION_AGENT adapter is pulled
+in (gate G4). Until then, `tests/` carries the invariants.
