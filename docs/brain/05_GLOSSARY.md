@@ -44,8 +44,20 @@ thesis v1 thì thesis là nguồn chuẩn.
 ## Viết tắt hay gặp
 
 OCP = Outcome Control Plane (tên cũ — product mới không nhất thiết
-giữ tên). DE = durable execution. ACI = agent-computer interface.
+giữ tên). EWCP = Enterprise Work Control Plane (repo này). DE =
+durable execution. ACI = agent-computer interface.
 ACP = Agentic Commerce Protocol (Stripe). ASOR = Agent System of
 Record (Workday — registry/governance); ASU = agent identity
-(principal) của Workday, tách khỏi authorization. GDT = Tổng cục Thuế. M-0/G-n = milestone/gate
-trong gate graph.
+(principal) của Workday, tách khỏi authorization. GDT = Tổng cục Thuế.
+
+## Thuật ngữ process của dự án
+
+| Từ | Nghĩa |
+|---|---|
+| **gate (G0–G4)** | Checkpoint trong gate graph — pass/fail bằng artifact đo được, không bằng ngày. G0 constraint sheet (WAIVED 2026-10-01), G1 nền tảng, G2 capability schema, G3 substrate, G4 foundation agent |
+| **spike (S2–S7)** | Experiment ≤1 tuần có hypothesis ghi trước + artifact bắt buộc + falsifier đo — dùng để kéo DEFERRED ra |
+| **wedge** | Outcome/sub-scope nhỏ nhất demo được chuỗi giá trị đầy đủ |
+| **council** | Review đa chiều bởi nhiều expert sessions độc lập, có falsification |
+| **FT** | Finding-thử-nghiệm của dự án v1 (agent-runtime-lab), đánh số FT1… |
+| **registry (L1)** | OutcomeRegistry: key → contract (validators, deliverable roles, required checks); outcome_type validate qua nó |
+| **M-n** | Milestone M-0 scaffold → M-0.5 hardening+first outcome → M-1 intake → M-2 LLM_STEP |

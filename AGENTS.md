@@ -1,8 +1,11 @@
 # AGENTS.md — Quy tắc cho agent dev (Devin)
 
 Enterprise Work Control Plane (EWCP): execution agent cho nghiệp vụ doanh
-nghiệp với governed outcomes. Rebuild sạch theo `docs/strategy/` của repo
-cha (`hoangtien07/agent-runtime-lab`); repo đó giờ là evidence archive.
+nghiệp với governed outcomes. Rebuild sạch theo `docs/strategy/` **trong
+repo này** (thesis v1, beliefs, gate contract, constraint sheet — đã port
+từ repo cha `hoangtien07/agent-runtime-lab`, vốn là evidence archive).
+Chiến lược dev hiện hành: `docs/strategy/DEVELOPMENT_STRATEGY.md`;
+work queue: `docs/NEXT.md`; citation map: `docs/EVIDENCE_MAP.md`.
 Mọi session dev phải đọc file này trước khi code.
 
 **Trước mọi quyết định/research**: đọc `docs/brain/` (knowledge map —
@@ -67,6 +70,16 @@ claim]/[giả định]. Đồng ý vì evidence — không thuận theo ý user
   harness: thêm `.venv/bin/python scripts/run_conformance.py`.
 - Không migration trên môi trường không-local; không `git reset --hard`,
   `clean -fd`, hay xóa dữ liệu.
+
+## Trạng thái enforcement ở M-0 (đọc để không hiểu nhầm)
+
+Invariants ở trên là *chuẩn*, không phải tất cả đã enforce trong code.
+Council 2026-10 (`docs/reviews/council-2026-10/`) verify: một số chỗ
+đang "claimed, unwired" — status public mutable, gateway opt-in per
+step, grants tự mint được, evidence tiers chưa có producer, không
+persistence. Danh sách đầy đủ + lộ trình sửa: `docs/NEXT.md` và
+`DEVELOPMENT_STRATEGY.md` §2. Khi viết code mới, giả định mức enforce
+tối thiểu — không kế thừa niềm tin từ doc.
 
 ## Definition of Done
 

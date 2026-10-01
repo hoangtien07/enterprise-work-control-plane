@@ -28,7 +28,6 @@ def test_manifest_seal_is_deterministic():
 
 def test_self_report_cannot_close_run():
     engine = WorkRunEngine(ExecutorRegistry())
-    run = engine.run.__self__  # noop — build via engine below
     run = engine_run(engine, TaskRequest(intent="x"))
     run.status = TaskStatus.RUNNING  # executor never signaled complete
     with pytest.raises(CandidateCompletionOnly):

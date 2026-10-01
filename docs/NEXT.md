@@ -1,0 +1,68 @@
+# NEXT — work queue hiện tại
+
+Session mới bắt đầu từ đây. Thứ tự ưu tiên; mỗi item kèm definition of
+done. Nguồn: council synthesis (`docs/reviews/council-2026-10/SYNTHESIS.md`)
++ roadmap (`docs/strategy/DEVELOPMENT_STRATEGY.md`).
+
+## Queue (thứ tự)
+
+### Kernel hardening (trước mọi outcome work)
+
+1. `seal()` reject checks rỗng + `close()` enforce mode governed +
+   checks từ outcome contract — fix C2. Tests: `close(run,[])` raise;
+   EXPLORATORY close → raise.
+2. Executor return không nhận `VERIFIED`; FAILED/CANCELLED sticky qua
+   candidate signal; executor throw → run FAILED (+persist khi có store)
+   — fix C1, M-B, M-C. Tests pinning: return-VERIFIED không verify,
+   FAILED-executor không closeable.
+3. `WorkRun.status` encapsulate (private + transition methods) hoặc
+   documented trust-boundary — fix C3. Test: status forge raise.
+4. `BudgetGuard`: pre-check trước call, missing usage → deny, record
+   spend luôn, persisted ledger — fix C4. Tests: spy-client không được
+   gọi khi quá cap; missing-usage raise; negative charge raise.
+5. Resource canonicalization trước `fnmatch` (reject `..` segments) +
+   định nghĩa scope grammar — fix M-J. Test: traversal deny.
+6. `VERIFIED` terminal (founder chốt Q3 — `docs/strategy/DECISIONS_2026-10.md`):
+   `start_attempt()` sau VERIFIED raise; FAILED/CANCELLED sticky.
+
+### M-0.5 build-out
+
+7. `OutcomeRegistry` + `outcome_type` validate tại engine boundary +
+   import-boundary test — fix M-A.
+8. `StateCheck` gains `validator_ref` + artifact/state hashes; canonical
+   manifest bind chúng — fix M-D.
+9. Persistence: SQLite entities + FS CAS; WorkRun/Attempt/manifest/
+   ledger/HumanDecision recoverable sau restart — fix M-H.
+10. Grant issuer tối thiểu (kernel-internal factory; grant bind
+    workrun_id) hoặc documented deferred — fix M-E phần mint/binding.
+11. Wire `KeyedWriteLocks` vào write-path của gateway, hoặc xóa khỏi src
+    tới khi có chỗ dùng — fix M-I.
+12. Executor emits `ExecutionReceipt`/`EvidenceBundle`; `Deliverable`
+    wired vào output — fix M-G.
+13. `invoice_recon` outcome sub-scope (spec 001 port vào `docs/specs/`)
+    + fixtures ẩn danh — **data thật** qua nguồn kế toán của founder
+    (Q11), anonymize trước khi commit.
+14. CLI `ewcp run`.
+15. Pinning tests bổ sung theo invariant-tester §5: hash-sensitivity,
+    grant-workrun binding, flaky locking test → dùng `threading.Event`.
+16. `tenant_id` field explicit trên `TaskRequest` (Q4) — partition key
+    cho locks/grants/audit; design cùng persistence item 9.
+
+### Hậu M-0.5
+
+17. Spec spike khi có decision phụ thuộc (S5→G2, S3→G3, S6→routing, S4,
+    S7, S2 educational) — xem bảng spike trong strategy.
+18. M-1: FastAPI intake + spec 001 đầy đủ + correction capture +
+    `DataExportPolicy` seam (telemetry egress có consent per tenant,
+    anonymized — Q5) + HumanDecision deliverers in-app + email
+    (Q6, **không Slack**).
+
+Done 2026-10-01: EVIDENCE_MAP cập nhật — lab PRs #46–51 merged vào `dev`
+(Q1), citations resolve thật.
+
+## Quy tắc queue
+
+- Không đụng items DEFERRED trong atlas (`03_DECISION_ATLAS.md`) — chúng
+  được pull bởi trigger, không được build sớm.
+- Founder decisions (SYNTHESIS §5) chặn item tương ứng — nếu item bị chặn,
+  ghi trong PR và chuyển item khác, không tự quyết.

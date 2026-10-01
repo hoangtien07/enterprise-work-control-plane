@@ -1,0 +1,61 @@
+# Founder decisions — 2026-10-01 (grill session sau council)
+
+Quyết định của founder Phạm Hoàng Tiến, ghi theo phiên grill
+Q1–Q11 (`SYNTHESIS.md` §5 + 1 câu thêm). Mỗi mục: quyết định +
+hệ quả. Thay đổi các mục này = decision mới, sửa ở đây.
+
+## Kernel semantics (áp dụng ngay ở M-0.5)
+
+- **Q3 — `VERIFIED` là TERMINAL & monotonic.** Không retry sau seal;
+  làm lại → `WorkRun` mới. Retry nội bộ chỉ trước `seal()`.
+  Hệ quả: `start_attempt()` sau VERIFIED → raise; FAILED/CANCELLED
+  sticky; pinning test bắt buộc.
+- **Q8 — Budget fail-closed.** `spent >= cap` → deny trước call
+  (không phải post-spend report). Provider không trả usage → deny
+  (không charge estimate trần). Luôn record spend vào ledger persisted.
+- **Q9 — Grant policy.** `wildcard "*"` chỉ hợp lệ cho verbs read-only
+  (không bao giờ cho side-effecting); `expires_at = inf` cấm; issuer
+  duy nhất = kernel-side GrantIssuer mint theo TaskMode + bind
+  `workrun_id` — executor/step/user code không tự mint.
+
+## Product shape
+
+- **Q2 — Invoice-recon là outcome wedge đầu** (validator nội sinh:
+  tổng/đối soát verify được không cần người chấm). Odoo chỉ là spike
+  S5 song song, không phải outcome đầu.
+- **Q4 — `tenant_id` là field explicit trên `TaskRequest`** — partition
+  key cho keyed locks, grant scoping, audit; không giấu trong context.
+- **Q5 — Deployment = managed deploy + handover.** Founder team deploy
+  hộ khách vào infra của khách (cloud hoặc on-prem), bàn giao sau khi
+  cấu hình xong; **business data do khách quản lý** — không rời tenant.
+  **Nhưng**: correction/telemetry data (Q&A hỏi đáp, HumanDecision,
+  ValidationResult) **được egress về founder** để cải thiện sản phẩm —
+  đây là data flywheel (beliefs BELIEF-020/021).
+  Hệ quả kiến trúc: cần `DataExportPolicy` seam — telemetry egress là
+  capability có consent flag per tenant + anonymization trước khi egress;
+  business data không bao giờ đi cùng đường này. Nợ: consent/UX + 
+  privacy review khi có tenant thật đầu tiên.
+- **Q6 — HumanDecision channel**: seam pluggable; V1 deliverer =
+  in-app/console + email. **Slack cấm** — thị trường VN không dùng
+  (founder). Không implement Slack deliverer.
+- **Q7 — RISKY_SUPPLIER**: ship M-1 với `UNVERIFIED_SOURCE` tier —
+  ghi nợ rõ trong manifest, không fake verify. Re-grade khi có feed
+  TCT verify được.
+
+## Dữ liệu & quy trình
+
+- **Q11 — Invoice-recon data THẬT** từ nhiều nguồn qua người làm kế
+  toán của founder (không synthetic). Validator đầu tiên là thật.
+  Nghĩa vụ: sample phải **ẩn danh** trước khi vào repo/fixtures
+  (theo AGENTS.md — không commit dữ liệu khách thật).
+- **Q1 — Lab PRs #46–51 đã merge** vào `dev` (2026-10-01). Citation
+  trail trong `docs/brain/` + `EVIDENCE_MAP.md` giờ verifiable thật —
+  các entry `repo@branch` resolve tới `agent-runtime-lab@dev`.
+- **Q10 — Brain có meta-metric**: mỗi lần touch `docs/brain/` phải
+  audit ≥1 falsifier kích hoạt hoặc mâu thuẫn bị bắt, ghi vào PR
+  (counter trong PR description). Mục tiêu chống inventory-v2 (T22).
+
+## Trạng thái
+
+Tất cả 11 câu: QUYẾT ĐỊNH. Không còn blocker founder cho M-0.5.
+Mục còn mở nằm trong `docs/NEXT.md` (execution queue), không nằm ở đây.
