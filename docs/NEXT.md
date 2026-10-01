@@ -58,7 +58,10 @@ done. Nguồn: council synthesis (`docs/reviews/council-2026-10/SYNTHESIS.md`)
     (Q6, **không Slack**).
 
 Done 2026-10-01: EVIDENCE_MAP cập nhật — lab PRs #46–51 merged vào `dev`
-(Q1), citations resolve thật.
+(Q1), citations resolve thật. Items 1–8, 10–11, 15–16 (kernel hardening)
+→ PR #3. Item 9 (persistence: SqliteStore + FileCAS, tenant partition) +
+items 12/14 groundwork (SpendEntry kernel entity, HumanDecision model)
+→ PR sau.
 
 ## Quy tắc queue
 

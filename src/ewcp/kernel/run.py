@@ -15,11 +15,13 @@ from __future__ import annotations
 from .evidence import StateCheck, VerificationManifest
 from .errors import (
     CandidateCompletionOnly,
+    KernelError,
     UnregisteredOutcome,
     VerificationFailed,
 )
 from .models import TaskMode, TaskRequest, TaskStatus, WorkRun
 from .outcome import OutcomeRegistry
+from .persistence import SqliteStore
 from .strategy import ExecutionStrategy, ExecutorRegistry
 
 
@@ -28,9 +30,11 @@ class WorkRunEngine:
         self,
         registry: ExecutorRegistry,
         outcomes: OutcomeRegistry | None = None,
+        store: SqliteStore | None = None,
     ) -> None:
         self._registry = registry
         self._outcomes = outcomes
+        self._store = store
         self._runs: list[WorkRun] = []
 
     def runs(self) -> list[WorkRun]:
@@ -57,6 +61,7 @@ class WorkRunEngine:
             attempt.status = TaskStatus.FAILED
             run._transition(TaskStatus.FAILED)
             self._runs.append(run)
+            self._persist(run)
             raise
 
         if status is TaskStatus.VERIFIED:
@@ -67,6 +72,7 @@ class WorkRunEngine:
         elif run.status is not TaskStatus.CANDIDATE_COMPLETE:
             run._transition(status)
         self._runs.append(run)
+        self._persist(run)
         return run
 
     def close(self, run: WorkRun, checks: list[StateCheck]) -> VerificationManifest:
@@ -90,7 +96,23 @@ class WorkRunEngine:
                 )
         manifest = VerificationManifest.seal(run.workrun_id, checks)
         run._transition(TaskStatus.VERIFIED)
+        self._persist(run, manifest=manifest)
         return manifest
+
+    def recover(self, workrun_id: str) -> WorkRun:
+        """Reload a persisted run (restart-safe) — KernelError if unknown."""
+        if self._store is None:
+            raise KernelError("no store configured — nothing to recover from")
+        return self._store.load_run(workrun_id)
+
+    def _persist(
+        self, run: WorkRun, manifest: VerificationManifest | None = None
+    ) -> None:
+        if self._store is None:
+            return
+        self._store.save_run(run)
+        if manifest is not None:
+            self._store.save_manifest(manifest)
 
     def _require_outcome(self, outcome_type: str | None):
         if self._outcomes is None:
