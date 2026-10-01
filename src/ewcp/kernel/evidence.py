@@ -39,11 +39,18 @@ class CheckResult(Enum):
 
 @dataclass(frozen=True)
 class StateCheck:
-    """An end-state assertion: name + measured result (not self-reported)."""
+    """An end-state assertion: name + measured result + evidence binding.
+
+    `validator_ref` names the check implementation (e.g. "recon:v1") and
+    `evidence_hash` pins the artifact/state it measured — both are sealed
+    into the manifest so a check can't be re-labeled after the fact.
+    """
 
     name: str
     result: CheckResult
     detail: str = ""
+    validator_ref: str | None = None
+    evidence_hash: str | None = None
 
 
 @dataclass(frozen=True)
@@ -56,14 +63,18 @@ class VerificationManifest:
 
     @classmethod
     def seal(cls, workrun_id: str, checks: list[StateCheck]) -> "VerificationManifest":
-        """Build the manifest; raise VerificationFailed if any check failed —
-        a failing outcome must not produce a sealed manifest."""
+        """Build the manifest; raise VerificationFailed if empty or any check
+        failed — a verified claim requires measured evidence, and a failing
+        outcome must not produce a sealed manifest."""
+        if not checks:
+            raise VerificationFailed("cannot seal a manifest with zero checks")
         failed = [c.name for c in checks if c.result is CheckResult.FAIL]
         if failed:
             raise VerificationFailed(f"state checks failed: {failed}")
         canonical = json.dumps(
             {"workrun_id": workrun_id,
-             "checks": [[c.name, c.result.value, c.detail] for c in checks]},
+             "checks": [[c.name, c.result.value, c.detail,
+                         c.validator_ref, c.evidence_hash] for c in checks]},
             sort_keys=True, separators=(",", ":"),
         )
         return cls(

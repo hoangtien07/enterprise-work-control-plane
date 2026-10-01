@@ -29,7 +29,7 @@ def test_manifest_seal_is_deterministic():
 def test_self_report_cannot_close_run():
     engine = WorkRunEngine(ExecutorRegistry())
     run = engine_run(engine, TaskRequest(intent="x"))
-    run.status = TaskStatus.RUNNING  # executor never signaled complete
+    # executor never signaled completion — run stays RUNNING, not a candidate
     with pytest.raises(CandidateCompletionOnly):
         engine.close(run, [StateCheck("ok", CheckResult.PASS)])
 
@@ -38,7 +38,10 @@ def test_run_closes_only_via_manifest():
     engine = WorkRunEngine(ExecutorRegistry())
     registry = engine._registry
     registry.register(ExecutionStrategy.DETERMINISTIC, _NoopExecutor())
-    run = engine.run(TaskRequest(intent="x"), ExecutionStrategy.DETERMINISTIC)
+    run = engine.run(
+        TaskRequest(intent="x", mode=TaskMode.GOVERNED_WORKFLOW),
+        ExecutionStrategy.DETERMINISTIC,
+    )
     assert run.status is TaskStatus.CANDIDATE_COMPLETE
     manifest = engine.close(run, [StateCheck("state_ok", CheckResult.PASS)])
     assert run.status is TaskStatus.VERIFIED
