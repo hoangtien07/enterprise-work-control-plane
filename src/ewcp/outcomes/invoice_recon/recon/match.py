@@ -81,12 +81,22 @@ def reconcile(
         by_key.setdefault(_key_book(e), []).append(e)
 
     consumed: set[str] = set()          # book row_ids claimed by any row
+    seen_inv_keys: set[tuple[str, str, str]] = set()
     result = ReconResult()
     unmatched_invoices: list[Invoice] = []
 
     for inv in invoices:
-        matches = by_key.get(_key_inv(inv), [])
+        key = _key_inv(inv)
         src = inv.source_file
+        if key in seen_inv_keys:
+            result.rows.append(ReconRow(
+                ReconStatus.DUPLICATE, src, (src,),
+                detail="invoice key already claimed — duplicate submission",
+                invoice_refs=(src,)))
+            continue
+        seen_inv_keys.add(key)
+        # only book rows not already claimed — one row, one claimant
+        matches = [e for e in by_key.get(key, []) if e.row_id not in consumed]
         if len(matches) > 1:
             consumed.update(e.row_id for e in matches)
             result.rows.append(ReconRow(
@@ -100,14 +110,20 @@ def reconcile(
             e = matches[0]
             consumed.add(e.row_id)
             bid = f"book_row_{e.row_id}"
-            if e.total == inv.total:
-                result.rows.append(ReconRow(
-                    ReconStatus.MATCHED, src, (src, bid),
-                    invoice_refs=(src,), book_refs=(e.row_id,)))
-            else:
+            if e.total != inv.total:
                 result.rows.append(ReconRow(
                     ReconStatus.AMOUNT_MISMATCH, src, (src, bid),
                     detail=f"invoice {inv.total} vs book {e.total}",
+                    invoice_refs=(src,), book_refs=(e.row_id,)))
+            elif e.tax != inv.tax:
+                result.rows.append(ReconRow(
+                    ReconStatus.AMOUNT_MISMATCH, src, (src, bid),
+                    detail=(f"totals equal but tax differs: "
+                            f"invoice {inv.tax} vs book {e.tax}"),
+                    invoice_refs=(src,), book_refs=(e.row_id,)))
+            else:
+                result.rows.append(ReconRow(
+                    ReconStatus.MATCHED, src, (src, bid),
                     invoice_refs=(src,), book_refs=(e.row_id,)))
         else:
             unmatched_invoices.append(inv)

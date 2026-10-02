@@ -36,7 +36,12 @@ class DeterministicExecutor:
         for step in self._steps:
             if step.requires is not None:
                 verb, resource = step.requires
-                self._gateway.check(self._grant, verb, resource)  # fail-closed
+                # bound grants only resolve against this task's identity —
+                # the caller mints with workrun_id=task.task_id
+                self._gateway.check(
+                    self._grant, verb, resource,
+                    workrun_id=task.task_id,
+                )  # fail-closed
             step.run(task)
         # Steps declare artifacts they produced via an optional `deliverables`
         # attribute — collected here so the engine can bind them to the run.

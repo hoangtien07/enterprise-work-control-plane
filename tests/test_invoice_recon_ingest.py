@@ -91,8 +91,8 @@ def test_pdf_vat_invoice_63947():
     assert inv.date == "2026-04-28"
     assert inv.seller.mst.isdigit() and len(inv.seller.mst) >= 10
     assert inv.buyer.mst == "0912345601"
-    assert inv.subtotal == Decimal("380000")
-    assert inv.tax == Decimal("30400") and inv.total == Decimal("410000")
+    assert inv.subtotal == Decimal("577998.00")
+    assert inv.tax == Decimal("46240.00") and inv.total == Decimal("624238.00")
     assert inv.currency == "VND"
 
 

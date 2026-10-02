@@ -137,3 +137,54 @@ def test_all_checks_pass_clean():
     assert {c.name for c in checks} == {
         "input_partition", "totals_match", "traceability"
     }
+
+
+# ---- edge-case matches (book-row consumption + tax comparison) -----
+
+from ewcp.outcomes.invoice_recon.model import Invoice, LedgerEntry, Party
+
+
+def _inv(src, mst="0300000002", serial="1k26", number="70001",
+         total="1000", tax="80", date="2026-03-05"):
+    return Invoice(
+        source_file=src, source_sha256="0" * 64, doc_type="VAT_INVOICE",
+        serial=serial, number=number, date=date,
+        seller=Party(mst=mst), subtotal=Decimal(total) - Decimal(tax),
+        tax=Decimal(tax), total=Decimal(total),
+    )
+
+
+def _book(row_id, mst="0300000002", serial="1k26", number="70001",
+          total="1000", tax="80", date="2026-03-05"):
+    return LedgerEntry(
+        row_id=row_id, mst_vendor=mst, serial=serial, number=number,
+        date=date, amount=Decimal(total) - Decimal(tax), tax=Decimal(tax),
+        total=Decimal(total), source_file="books.csv",
+        source_sha256="1" * 64,
+    )
+
+
+def test_second_invoice_same_key_is_duplicate_not_matched():
+    """Two invoices sharing the match key + one book row: the book row is
+    consumed by the first — the second must NOT also MATCHED it."""
+    invs = [_inv("a.xml"), _inv("b.xml")]
+    books = [_book("r1")]
+    result = reconcile(invs, books)
+    rows = {r.source: r for r in result.rows}
+    assert rows["a.xml"].status is ReconStatus.MATCHED
+    assert rows["b.xml"].status is ReconStatus.DUPLICATE
+    matched_books = [
+        br for r in result.rows if r.status is ReconStatus.MATCHED
+        for br in r.book_refs
+    ]
+    assert matched_books == ["r1"]
+
+
+def test_tax_differs_is_amount_mismatch():
+    """Equal totals but different tax: the invoice is NOT clean-matched."""
+    invs = [_inv("c.xml", total="1000", tax="80")]
+    books = [_book("r1", total="1000", tax="90")]
+    result = reconcile(invs, books)
+    row = result.rows[0]
+    assert row.status is ReconStatus.AMOUNT_MISMATCH
+    assert "tax" in row.detail

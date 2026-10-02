@@ -51,7 +51,7 @@ def _search(patterns: list[str], text: str, flags: int = 0) -> str:
 _SERIAL_PATTERNS = [
     r"Ký hiệu\s*\(Serial[^)]*\)\s*[:.]?\s*([A-Za-z0-9]+)",
     r"Ký hiệu\s*[:.]?\s*([A-Za-z0-9]+)",
-    r"Mẫu số[^:\d]*[:.]?\s*([A-Za-z0-9]+)",
+    r"Mẫu số[^:\d\n]*[:.]?\s*([A-Za-z0-9]+)",
     r"Serial\s*(?:No\.?)?\s*[:.]?\s*([A-Za-z0-9]+)",
 ]
 _NUMBER_PATTERNS = [
@@ -66,21 +66,21 @@ _DATE_PATTERNS = [
     r"Date\s*[:.]?\s*(\d{4})-(\d{2})-(\d{2})",
 ]
 _SUBTOTAL_PATTERNS = [
-    r"Cộng tiền hàng[^:\d]*[:.]?\s*([-\d.,]+)",
-    r"Tiền hàng[^:\d]*[:.]?\s*([-\d.,]+)",
-    r"Sub\s*Total[^:\d]*[:.]?\s*([-\d.,]+)",
+    r"Cộng tiền hàng[^:\d\n]*[:.]?\s*([-\d.,]+)",
+    r"Tiền hàng[^:\d\n]*[:.]?\s*([-\d.,]+)",
+    r"Sub\s*Total[^:\d\n]*[:.]?\s*([-\d.,]+)",
 ]
 _TAX_PATTERNS = [
-    r"Tiền thuế\s*GTGT[^:\d]*[:.]?\s*([-\d.,]+)",
-    r"Tiền thuế[^:\d]*[:.]?\s*([-\d.,]+)",
-    r"VAT\s*amount[^:\d]*[:.]?\s*([-\d.,]+)",
-    r"VAT\s*\(VND\)[^:\d]*[:.]?\s*([-\d.,]+)",
+    r"[Tt]iền thuế\s*GTGT[^:\d\n]*[:.]?\s*([-\d.,]+)",
+    r"[Tt]iền thuế[^:\d\n]*[:.]?\s*([-\d.,]+)",
+    r"VAT\s*amount[^:\d\n]*[:.]?\s*([-\d.,]+)",
+    r"VAT\s*\(VND\)[^:\d\n]*[:.]?\s*([-\d.,]+)",
 ]
 _TOTAL_PATTERNS = [
-    r"Tổng tiền thanh toán[^:\d]*[:.]?\s*([-\d.,]+)",
-    r"Tổng cộng tiền thanh toán[^:\d]*[:.]?\s*([-\d.,]+)",
-    r"Grand\s*[Tt]otal[^:\d]*[:.]?\s*([-\d.,]+)",
-    r"Total[^:\d]*[:.]?\s*\(?\s*VND\)?\s*[:.]?\s*([-\d.,]+)",
+    r"Tổng tiền thanh toán[^:\d\n]*[:.]?\s*([-\d.,]+)",
+    r"Tổng cộng tiền thanh toán[^:\d\n]*[:.]?\s*([-\d.,]+)",
+    r"Grand\s*[Tt]otal[^:\d\n]*[:.]?\s*([-\d.,]+)",
+    r"Total[^:\d\n]*[:.]?\s*\(?\s*VND\)?\s*[:.]?\s*([-\d.,]+)",
 ]
 _SELLER_NAME_PATTERNS = [
     r"Đơn vị bán\s*\(Seller\)\s*:?\s*(.+)",

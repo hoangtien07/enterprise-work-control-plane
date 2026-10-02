@@ -12,6 +12,7 @@ import json
 from decimal import Decimal
 
 from ewcp.kernel.evidence import CheckResult, StateCheck
+from ewcp.kernel.models import Deliverable
 from ewcp.kernel.outcome import OutcomeSpec
 
 from .model import Invoice, LedgerEntry
@@ -44,6 +45,7 @@ def build_checks(
     invoices: list[Invoice],
     books: list[LedgerEntry],
     result: ReconResult,
+    deliverables: tuple[Deliverable, ...] = (),
 ) -> list[StateCheck]:
     inv_by_src = {i.source_file: i for i in invoices}
     book_by_id = {e.row_id: e for e in books}
@@ -90,12 +92,19 @@ def build_checks(
                     tot_ok = False
                     tot_notes.append(f"unknown book ref {brid}")
                     continue
-                if row.status is ReconStatus.MATCHED and inv.total != e.total:
+                if row.status is ReconStatus.MATCHED and (
+                    inv.total != e.total or inv.tax != e.tax
+                ):
                     tot_ok = False
-                    tot_notes.append(f"{ref}: MATCHED but {inv.total}!={e.total}")
-                if row.status is ReconStatus.AMOUNT_MISMATCH and inv.total == e.total:
+                    tot_notes.append(
+                        f"{ref}: MATCHED but {inv.total}/{inv.tax}"
+                        f" != {e.total}/{e.tax}"
+                    )
+                if row.status is ReconStatus.AMOUNT_MISMATCH and (
+                    inv.total == e.total and inv.tax == e.tax
+                ):
                     tot_ok = False
-                    tot_notes.append(f"{ref}: MISMATCH but totals equal")
+                    tot_notes.append(f"{ref}: MISMATCH but amounts identical")
     if sum_reported != sum_input:
         tot_ok = False
         tot_notes.append(
@@ -130,7 +139,7 @@ def build_checks(
     ).encode()
     tr_detail = json.dumps({"notes": tr_notes}, ensure_ascii=False)
 
-    return [
+    checks = [
         _check("input_partition", part_ok, part_detail),
         _check("totals_match", tot_ok, tot_detail),
         _check(
@@ -138,3 +147,51 @@ def build_checks(
             evidence_hash=hashlib.sha256(inputs_canonical).hexdigest(),
         ),
     ]
+
+    if deliverables:
+        checks.append(_deliverable_integrity(deliverables, result))
+    return checks
+
+
+def _deliverable_integrity(
+    deliverables: tuple[Deliverable, ...],
+    result: ReconResult,
+) -> StateCheck:
+    """Re-verify the exported artifacts, not just the in-memory result:
+    every deliverable's file must exist and re-hash to its declared
+    sha256; the reconciliation JSON on disk must carry the same row
+    statuses as the in-memory result (catches post-export corruption)."""
+    import pathlib
+
+    ok = True
+    notes: list[str] = []
+    for d in deliverables:
+        p = pathlib.Path(d.uri)
+        if not p.exists():
+            ok = False
+            notes.append(f"{d.deliverable_id}: file missing at {d.uri}")
+            continue
+        actual = hashlib.sha256(p.read_bytes()).hexdigest()
+        if actual != d.sha256:
+            ok = False
+            notes.append(
+                f"{d.deliverable_id}: hash mismatch (tampered file)"
+            )
+        if d.kind == "reconciliation_json":
+            try:
+                disk_rows = json.loads(p.read_text())
+            except json.JSONDecodeError:
+                ok = False
+                notes.append(f"{d.deliverable_id}: unreadable json")
+                continue
+            disk_statuses = sorted(r["status"] for r in disk_rows)
+            mem_statuses = sorted(r.status.value for r in result.rows)
+            if disk_statuses != mem_statuses:
+                ok = False
+                notes.append(
+                    f"{d.deliverable_id}: disk rows diverge from result"
+                )
+    return _check(
+        "deliverable_integrity", ok,
+        json.dumps({"notes": notes}, ensure_ascii=False),
+    )
