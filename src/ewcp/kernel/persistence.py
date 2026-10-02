@@ -417,6 +417,20 @@ class SqliteStore:
             )
         ]
 
+    def delete_run(self, workrun_id: str) -> None:
+        """Remove a run and every dependent row (retention/delete).
+
+        Tenant scoping is the caller's job — this deletes by id only."""
+        with self._lock, self._conn:
+            for table in (
+                "workruns", "attempts", "bundles", "manifests",
+                "decisions", "ledger",
+            ):
+                self._conn.execute(
+                    f"DELETE FROM {table} WHERE workrun_id=?",
+                    (workrun_id,),
+                )
+
 
 class FileCAS:
     """Filesystem content-addressed store, partitioned per tenant.

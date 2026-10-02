@@ -187,3 +187,163 @@ def test_approve_after_fresh_app_rebuilds_pipeline(tmp_path):
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["status"] == "verified"
+
+
+# --- P0 demo hardening ------------------------------------------------------
+
+KEYS = {"k-a": "tenant-a", "k-b": "tenant-b"}
+
+
+@pytest.fixture()
+def keyed_client(tmp_path):
+    app = create_app(
+        store_dir=tmp_path / "store",
+        work_dir=tmp_path / "work",
+        tenant_keys=KEYS,
+    )
+    return TestClient(app)
+
+
+def _post_run_keyed(client, key="k-a"):
+    invoices_zip = _zip_of(FIX / "invoices")
+    books = (FIX / "books" / "misa_export.csv").read_bytes()
+    return client.post(
+        "/outcomes/invoice_recon/run",
+        headers={"X-Api-Key": key},
+        data={"mst_doanh_nghiep": "0300000001", "ky": "2025-09"},
+        files={
+            "invoices_zip": ("z.zip", invoices_zip, "application/zip"),
+            "books": ("b.csv", books, "text/csv"),
+        },
+    )
+
+
+def test_api_key_required_when_configured(keyed_client):
+    assert _post_run_keyed(keyed_client, key="").status_code == 401
+    assert _post_run_keyed(keyed_client, key="bogus").status_code == 401
+    assert _post_run_keyed(keyed_client).status_code == 200
+
+
+def test_tenant_derived_from_key_not_claimed(keyed_client):
+    """A forged tenant_id field cannot escape the key's tenant."""
+    invoices_zip = _zip_of(FIX / "invoices")
+    books = (FIX / "books" / "misa_export.csv").read_bytes()
+    r = keyed_client.post(
+        "/outcomes/invoice_recon/run",
+        headers={"X-Api-Key": "k-a"},
+        data={"tenant_id": "tenant-b", "mst_doanh_nghiep": "0300000001",
+              "ky": "2025-09"},
+        files={
+            "invoices_zip": ("z.zip", invoices_zip, "application/zip"),
+            "books": ("b.csv", books, "text/csv"),
+        },
+    )
+    assert r.status_code == 200
+    assert r.json()["tenant_id"] == "tenant-a"
+
+
+def test_cross_tenant_run_hidden(keyed_client):
+    wid = _post_run_keyed(keyed_client, "k-a").json()["workrun_id"]
+    h = {"X-Api-Key": "k-b"}
+    assert keyed_client.get(
+        f"/workruns/{wid}", headers=h).status_code == 404
+    assert keyed_client.post(
+        f"/workruns/{wid}/decisions", headers=h,
+        json={"decided_by": "x", "answer": "approve"}).status_code == 404
+    assert keyed_client.get(
+        f"/workruns/{wid}/manifest", headers=h).status_code == 404
+    did = _post_run_keyed(keyed_client, "k-a").json()["deliverables"][0]
+    assert keyed_client.get(
+        f"/workruns/{wid}/deliverables/{did['deliverable_id']}",
+        headers=h,
+    ).status_code == 404
+
+
+def test_delete_run_removes_everything(keyed_client, tmp_path):
+    h = {"X-Api-Key": "k-a"}
+    r = _post_run_keyed(keyed_client, "k-a")
+    wid = r.json()["workrun_id"]
+    assert keyed_client.get(f"/workruns/{wid}", headers=h).status_code == 200
+    # cross-tenant delete → hidden
+    assert keyed_client.delete(
+        f"/workruns/{wid}", headers={"X-Api-Key": "k-b"}).status_code == 404
+    assert keyed_client.delete(
+        f"/workruns/{wid}", headers=h).status_code == 204
+    assert keyed_client.get(f"/workruns/{wid}", headers=h).status_code == 404
+    assert keyed_client.get(
+        f"/workruns/{wid}/manifest", headers=h).status_code == 404
+
+
+@pytest.fixture()
+def capped_client(tmp_path):
+    app = create_app(
+        store_dir=tmp_path / "store",
+        work_dir=tmp_path / "work",
+        tenant_keys=KEYS,
+        max_books_bytes=1024,
+        max_zip_entries=3,
+        max_unpacked_bytes=1 << 20,
+    )
+    return TestClient(app)
+
+
+def _post_run_capped(client, zip_bytes, books=b"a,b\n1,2\n"):
+    return client.post(
+        "/outcomes/invoice_recon/run",
+        headers={"X-Api-Key": "k-a"},
+        data={"mst_doanh_nghiep": "0300000001", "ky": "2025-09"},
+        files={
+            "invoices_zip": ("z.zip", zip_bytes, "application/zip"),
+            "books": ("b.csv", books, "text/csv"),
+        },
+    )
+
+
+def test_upload_books_size_cap(capped_client):
+    invoices_zip = _zip_of(FIX / "invoices")
+    big_books = b"x" * 2048
+    r = _post_run_capped(capped_client, invoices_zip, books=big_books)
+    assert r.status_code == 413
+
+
+def test_upload_zip_bomb_cap(capped_client):
+    """Decompression-total cap: uncompressed size is checked, not bytes on
+    the wire."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("big.txt", "0" * (2 * 1024 * 1024))
+    assert _post_run_capped(capped_client, buf.getvalue()).status_code == 413
+
+
+def test_upload_zip_entry_cap(capped_client):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for i in range(5):
+            z.writestr(f"inv{i}.txt", "x")
+    assert _post_run_capped(capped_client, buf.getvalue()).status_code == 413
+
+
+def test_ingest_errors_surfaced(keyed_client):
+    r = _post_run_keyed(keyed_client, "k-a")
+    body = r.json()
+    assert "ingest_errors" in body and "skipped" in body
+    wid = body["workrun_id"]
+    # persisted — survives beyond the in-memory pipeline
+    got = keyed_client.get(
+        f"/workruns/{wid}", headers={"X-Api-Key": "k-a"}).json()
+    assert "ingest_errors" in got and "skipped" in got
+
+
+def test_rate_limit(tmp_path):
+    app = create_app(
+        store_dir=tmp_path / "store",
+        work_dir=tmp_path / "work",
+        tenant_keys=KEYS,
+        rate_limit="5/minute",
+    )
+    c = TestClient(app)
+    codes = [
+        c.get("/workruns", headers={"X-Api-Key": "k-a"}).status_code
+        for _ in range(6)
+    ]
+    assert 429 in codes

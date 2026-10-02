@@ -1,27 +1,46 @@
 """M-1 intake API — governed WorkRuns over HTTP.
 
 Endpoints:
-  POST /outcomes/invoice_recon/run   upload invoices zip + books csv -> run
-  GET  /workruns                   list runs (tenant-scoped)
-  GET  /workruns/{id}              run status + deliverables
-  GET  /workruns/{id}/deliverables/{did}  download a produced artifact
-  POST /workruns/{id}/decisions    human approval -> close -> manifest
-  GET  /workruns/{id}/manifest     sealed manifest once VERIFIED
+  POST   /outcomes/invoice_recon/run   upload invoices zip + books csv -> run
+  GET    /workruns                   list runs (tenant-scoped)
+  GET    /workruns/{id}              run status + deliverables + ingest errors
+  GET    /workruns/{id}/deliverables/{did}  download a produced artifact
+  POST   /workruns/{id}/decisions    human approval -> close -> manifest
+  GET    /workruns/{id}/manifest     sealed manifest once VERIFIED
+  DELETE /workruns/{id}              retention delete (run + artifacts)
 
-Everything stays inside the customer boundary (Q5): store + work dir on
-local disk, no external calls.
+P0 demo hardening (demo-council-2026-10):
+- Tenant auth: when `tenant_keys` (api_key -> tenant_id) is configured,
+  every endpoint derives the tenant from `X-Api-Key` — a claimed
+  tenant_id can never cross tenants (IDOR closed). With no keys the app
+  runs dev-mode: callers claim `tenant_id` as before.
+- Upload caps: per-file byte caps + zip entry count + total uncompressed
+  size (zip-bomb). Violations -> 413.
+- Rate limit: slowapi per api-key (fallback client IP).
+- Async execution: engine.run is dispatched on a worker thread so the
+  event loop is never blocked by ingest/recon CPU work. (Full
+  202-persist-before-dispatch is kernel-council cluster 3 — deferred.)
+- ingest_errors/skipped are persisted per run (run_summary.json) and
+  surfaced on run views — failures are visible, not silent.
 """
 from __future__ import annotations
 
 import hashlib
 import io
 import json
+import os
+import shutil
 import zipfile
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
+from slowapi.util import get_remote_address
+from starlette.concurrency import run_in_threadpool
 
 from ewcp.kernel.evidence import (
     CheckResult,
@@ -50,24 +69,6 @@ _DOC_SUFFIXES = {".xml", ".pdf", ".txt"}
 class DecisionIn(BaseModel):
     decided_by: str
     answer: str  # approve | reject | request_changes
-
-
-def _run_view(run) -> dict:
-    return {
-        "workrun_id": run.workrun_id,
-        "tenant_id": run.task.tenant_id,
-        "outcome_type": run.task.outcome_type,
-        "status": run.status.value,
-        "deliverables": [
-            {
-                "deliverable_id": d.deliverable_id,
-                "kind": d.kind,
-                "sha256": d.sha256,
-                "uri": d.uri,
-            }
-            for d in run.deliverables
-        ],
-    }
 
 
 def _manifest_view(m: VerificationManifest) -> dict:
@@ -114,24 +115,138 @@ def _approval_check(decision: HumanDecision) -> StateCheck:
     )
 
 
+def _tenant_keys_from_env() -> dict[str, str]:
+    """`EWCP_TENANT_KEYS` as JSON {"api_key": "tenant_id"} or a
+    comma-separated "key:tenant" list."""
+    raw = os.environ.get("EWCP_TENANT_KEYS", "").strip()
+    if not raw:
+        return {}
+    if raw.startswith("{"):
+        return dict(json.loads(raw))
+    return {
+        k.strip(): t.strip()
+        for k, t in (pair.split(":", 1) for pair in raw.split(","))
+    }
+
+
 def create_app(
     store_dir: Path | str = "var/ewcp",
     work_dir: Path | str = "var/work",
+    *,
+    tenant_keys: dict[str, str] | None = None,
+    rate_limit: str = "240/minute",
+    run_rate_limit: str = "30/minute",
+    max_zip_bytes: int = 50 * 1024 * 1024,
+    max_books_bytes: int = 10 * 1024 * 1024,
+    max_zip_entries: int = 1000,
+    max_unpacked_bytes: int = 200 * 1024 * 1024,
 ) -> FastAPI:
     store_dir = Path(store_dir)
     work_dir = Path(work_dir)
     store_dir.mkdir(parents=True, exist_ok=True)
     store = SqliteStore(store_dir / "runs.db")
+    if tenant_keys is None:
+        tenant_keys = _tenant_keys_from_env()
 
     outcomes = OutcomeRegistry()
     outcomes.register(SPEC)
     registry = ExecutorRegistry()
     engine = WorkRunEngine(registry, outcomes=outcomes, store=store)
 
-    app = FastAPI(title="EWCP intake", version="0.1")
+    app = FastAPI(title="EWCP intake", version="0.2")
     # pipelines hold ingest/recon context needed to build close() checks;
     # when absent (restart) decide() rebuilds it from the persisted inputs.
     app.state.pipelines = {}
+
+    # key_func param must be named `request` — slowapi inspects the
+    # signature to decide whether to pass it
+    limiter = Limiter(
+        key_func=lambda request: request.headers.get("x-api-key")
+        or get_remote_address(request),
+        default_limits=[rate_limit],
+    )
+    app.state.limiter = limiter
+    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+    app.add_middleware(SlowAPIMiddleware)
+
+    def _auth_tenant(request: Request) -> str | None:
+        """Authenticated tenant from X-Api-Key; None in dev mode (no keys
+        configured) where callers claim tenant_id themselves."""
+        if not tenant_keys:
+            return None
+        tenant = tenant_keys.get(request.headers.get("x-api-key", ""))
+        if tenant is None:
+            raise HTTPException(401, "missing or invalid X-Api-Key")
+        return tenant
+
+    def _load_scoped(workrun_id: str, request: Request):
+        """Load a run, hiding cross-tenant existence behind 404."""
+        try:
+            run = store.load_run(workrun_id)
+        except Exception:
+            raise HTTPException(404, f"unknown workrun {workrun_id}")
+        tenant = _auth_tenant(request)
+        if tenant is not None and run.task.tenant_id != tenant:
+            raise HTTPException(404, f"unknown workrun {workrun_id}")
+        return run
+
+    def _summary_path(task_id: str) -> Path:
+        return work_dir / task_id / "run_summary.json"
+
+    def _write_summary(task_id: str, pipeline: InvoiceReconPipeline) -> None:
+        """Persist ingest outcome so errors/skipped survive restarts and
+        are visible on the run view."""
+        p = _summary_path(task_id)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(
+            json.dumps(
+                {
+                    "ingest_errors": pipeline.ingest_errors,
+                    "skipped": pipeline.skipped,
+                    "n_invoices": len(pipeline.invoices),
+                    "n_book_rows": len(pipeline.books),
+                },
+                ensure_ascii=False,
+            )
+        )
+
+    def _run_view(run) -> dict:
+        view = {
+            "workrun_id": run.workrun_id,
+            "tenant_id": run.task.tenant_id,
+            "outcome_type": run.task.outcome_type,
+            "status": run.status.value,
+            "deliverables": [
+                {
+                    "deliverable_id": d.deliverable_id,
+                    "kind": d.kind,
+                    "sha256": d.sha256,
+                    "uri": d.uri,
+                }
+                for d in run.deliverables
+            ],
+            "ingest_errors": [],
+            "skipped": [],
+        }
+        p = _summary_path(run.task.task_id)
+        if p.is_file():
+            try:
+                summary = json.loads(p.read_text())
+                view["ingest_errors"] = summary.get("ingest_errors", [])
+                view["skipped"] = summary.get("skipped", [])
+                view["counts"] = {
+                    "invoices": summary.get("n_invoices", 0),
+                    "book_rows": summary.get("n_book_rows", 0),
+                }
+            except (OSError, json.JSONDecodeError):
+                pass
+        if run.status is TaskStatus.FAILED and run.receipt is not None:
+            throws = [
+                e for e in run.receipt.events if e.get("type") == "throw"
+            ]
+            if throws:
+                view["error"] = throws[-1].get("error")
+        return view
 
     def _rebuild_pipeline(run) -> InvoiceReconPipeline | None:
         """Reconstruct the ingest/recon context of a candidate run from
@@ -166,27 +281,51 @@ def create_app(
         )
 
     @app.post("/outcomes/invoice_recon/run")
+    @limiter.limit(run_rate_limit)
     async def run_invoice_recon(
-        tenant_id: str = Form(...),
+        request: Request,
+        tenant_id: str | None = Form(None),
         mst_doanh_nghiep: str = Form(...),
         ky: str = Form(...),
         invoices_zip: UploadFile = File(...),
         books: UploadFile = File(...),
     ):
+        tenant = _auth_tenant(request) or tenant_id
+        if not tenant:
+            raise HTTPException(
+                422, "tenant_id required when no api keys are configured"
+            )
         task = TaskRequest(
             intent=f"Đối soát hóa đơn kỳ {ky}",
             mode=TaskMode.GOVERNED_OUTCOME,
             outcome_type="invoice_recon",
-            tenant_id=tenant_id,
+            tenant_id=tenant,
             context={"mst_doanh_nghiep": mst_doanh_nghiep, "ky": ky},
         )
         run_input = work_dir / task.task_id / "input"
         inv_dir = run_input / "invoices"
         inv_dir.mkdir(parents=True)
 
-        zbytes = await invoices_zip.read()
+        zbytes = await invoices_zip.read(max_zip_bytes + 1)
+        if len(zbytes) > max_zip_bytes:
+            raise HTTPException(
+                413, f"invoices_zip exceeds {max_zip_bytes} bytes"
+            )
         try:
             with zipfile.ZipFile(io.BytesIO(zbytes)) as z:
+                infos = [
+                    i for i in z.infolist() if not i.filename.endswith("/")
+                ]
+                if len(infos) > max_zip_entries:
+                    raise HTTPException(
+                        413,
+                        f"invoices_zip has {len(infos)} entries "
+                        f"> cap {max_zip_entries}",
+                    )
+                if sum(i.file_size for i in infos) > max_unpacked_bytes:
+                    raise HTTPException(
+                        413, "invoices_zip uncompressed size exceeds cap"
+                    )
                 # index-prefixed basenames — two archive entries sharing a
                 # basename must not overwrite each other
                 i = 0
@@ -205,8 +344,11 @@ def create_app(
                 400, "invoices_zip: no .xml/.pdf/.txt invoices inside"
             )
 
+        bbytes = await books.read(max_books_bytes + 1)
+        if len(bbytes) > max_books_bytes:
+            raise HTTPException(413, f"books exceeds {max_books_bytes} bytes")
         books_path = run_input / "books.csv"
-        books_path.write_bytes(await books.read())
+        books_path.write_bytes(bbytes)
 
         pipeline = InvoiceReconPipeline(
             inv_dir, books_path, work_dir / task.task_id / "out"
@@ -218,32 +360,37 @@ def create_app(
         )
         registry.register(ExecutionStrategy.DETERMINISTIC, executor)
         try:
-            run = engine.run(task, ExecutionStrategy.DETERMINISTIC)
+            # worker thread — ingest/recon CPU must not stall the loop
+            run = await run_in_threadpool(
+                engine.run, task, ExecutionStrategy.DETERMINISTIC
+            )
         except Exception as exc:
             raise HTTPException(
                 422, f"pipeline failed: {type(exc).__name__}: {exc}"
             )
+        finally:
+            _write_summary(task.task_id, pipeline)
         app.state.pipelines[run.workrun_id] = pipeline
         return _run_view(run)
 
     @app.get("/workruns")
-    def list_runs(tenant_id: str):
-        return [_run_view(r) for r in store.list_runs(tenant_id)]
+    def list_runs(request: Request, tenant_id: str | None = None):
+        tenant = _auth_tenant(request) or tenant_id
+        if not tenant:
+            raise HTTPException(
+                422, "tenant_id required when no api keys are configured"
+            )
+        return [_run_view(r) for r in store.list_runs(tenant)]
 
     @app.get("/workruns/{workrun_id}")
-    def get_run(workrun_id: str):
-        try:
-            run = store.load_run(workrun_id)
-        except Exception:
-            raise HTTPException(404, f"unknown workrun {workrun_id}")
-        return _run_view(run)
+    def get_run(workrun_id: str, request: Request):
+        return _run_view(_load_scoped(workrun_id, request))
 
     @app.get("/workruns/{workrun_id}/deliverables/{deliverable_id}")
-    def get_deliverable(workrun_id: str, deliverable_id: str):
-        try:
-            run = store.load_run(workrun_id)
-        except Exception:
-            raise HTTPException(404, f"unknown workrun {workrun_id}")
+    def get_deliverable(
+        workrun_id: str, deliverable_id: str, request: Request
+    ):
+        run = _load_scoped(workrun_id, request)
         d = next(
             (x for x in run.deliverables
              if x.deliverable_id == deliverable_id),
@@ -261,11 +408,8 @@ def create_app(
         return FileResponse(p, filename=p.name)
 
     @app.post("/workruns/{workrun_id}/decisions")
-    def decide(workrun_id: str, body: DecisionIn):
-        try:
-            run = store.load_run(workrun_id)
-        except Exception:
-            raise HTTPException(404, f"unknown workrun {workrun_id}")
+    def decide(workrun_id: str, body: DecisionIn, request: Request):
+        run = _load_scoped(workrun_id, request)
         # decisions only exist on a candidate awaiting review — terminal
         # or in-flight runs cannot accumulate decisions
         if run.status is not TaskStatus.CANDIDATE_COMPLETE:
@@ -317,11 +461,23 @@ def create_app(
         return out
 
     @app.get("/workruns/{workrun_id}/manifest")
-    def manifest(workrun_id: str):
+    def manifest(workrun_id: str, request: Request):
+        run = _load_scoped(workrun_id, request)
         try:
-            return _manifest_view(store.load_manifest(workrun_id))
+            return _manifest_view(store.load_manifest(run.workrun_id))
         except Exception:
             raise HTTPException(404, f"no manifest for workrun {workrun_id}")
+
+    @app.delete("/workruns/{workrun_id}", status_code=204)
+    def delete_run(workrun_id: str, request: Request):
+        """Retention: drop the run's rows + persisted artifacts. Sealed
+        manifests go with the run — deletion is a tenant action, not an
+        audit escape hatch (tenant credentials are required to reach it)."""
+        run = _load_scoped(workrun_id, request)
+        store.delete_run(workrun_id)
+        app.state.pipelines.pop(workrun_id, None)
+        shutil.rmtree(work_dir / run.task.task_id, ignore_errors=True)
+        return Response(status_code=204)
 
     return app
 
@@ -329,7 +485,7 @@ def create_app(
 def main() -> None:  # pragma: no cover
     import uvicorn
 
-    uvicorn.run(create_app(), host="127.0.0.1", port=8080)
+    uvicorn.run(create_app(), host="0.0.0.0", port=8080)
 
 
 __all__ = ["create_app", "main"]
