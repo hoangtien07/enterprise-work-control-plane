@@ -75,13 +75,17 @@ class InvoiceReconPipeline:
         text-layer parser. Non-invoice docs land in `skipped` — never
         silently dropped."""
         invoices: list[Invoice] = []
-        for p in sorted(self.invoices_dir.glob("*.xml")):
+        # suffix filter is case-insensitive — uploads from Windows/macOS
+        # arrive as .XML/.PDF as often as lowercase
+        docs = sorted(
+            p for p in self.invoices_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in {".xml", ".pdf", ".txt"}
+        )
+        for p in (d for d in docs if d.suffix.lower() == ".xml"):
             invoices.append(parse_invoice_xml(p))
-        for p in sorted(self.invoices_dir.glob("*.pdf")) + sorted(
-            self.invoices_dir.glob("*.txt")
-        ):
+        for p in docs:
             sha = hashlib.sha256(p.read_bytes()).hexdigest()
-            if p.suffix == ".pdf":
+            if p.suffix.lower() == ".pdf":
                 from pypdf import PdfReader
 
                 text = "\n".join(
