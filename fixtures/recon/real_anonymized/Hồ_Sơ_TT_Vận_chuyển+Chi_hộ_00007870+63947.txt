@@ -1,30 +1,30 @@
 :
-200,000
-410,000
-410,000
-610,000
-610,000
+147.000
+301.350
+301.350
+448.350
+448.350
 0
-15,000
-15,000
-15,000
+11.025
+11.025
+11.025
 Total 
 (VND)
-200,000
-610,000
-22.40
-410,000
-410,000
-600,000
-600,000
+147.000
+448.350
+16
+301.350
+301.350
+441.000
+441.000
 0
 Amount (VND):
 Amount ($):
 7 PACKAGE
-89.000 KGS
+65,415 KGS
 0.000
 VAT(VND)
-15,000
+11.025
 Ex-Rate
 1.00
 Print User : Nguyễn Văn Mẫu
@@ -42,29 +42,29 @@ VND
 0.60
 Grand Total (VND):
 Total ($)
-7.40
-7.40
-14.80
-14.80
-22.40
-22.40
-190,000
+5
+5
+10
+10
+16
+16
+139.650
 :
 :
 :
 14.80Sub Total Phí chi hộ 0.00
-14.801 70001
+10,879 70001
 VND SHEET
 CONTTERMINAL HANDLING 
-CHARGE (70001) 410,000 0.00
+CHARGE (70001) 301.350 0.00
 6.80Sub Total Phí dịch vụ
 *Phí chi hộ
 0.60
 CUSTOMS SUPERVISOR 
-CHARGE 190,000 190,000
+CHARGE 139.650 139.650
 Invoice: HINV260500001
 *Phí dịch vụ
-6.80 0.601 00007001
+4 442 00007001
 Customs Date
 2026-03-15
 2026-03-10
@@ -80,13 +80,13 @@ Tax No
 Customs No
 Unit
 1/1
-21.30
-21.30
+15
+15
 QtyCurr
 Print Date : 2026-03-20 13:30:28
 Bank Information
 Chủ tài khoản  : CÔNG TY TNHH VẬN TẢI MẪU A 
-Số tài khoản    : 101-817-2029  (VND)
+Số tài khoản    : 999-000-0001  (VND)
 Tên ngân hàng: Ngân hàng TMCP Ngoại Thương Việt Nam – Chi nhánh Thanh Xuân 
 Sub Total
 Total
@@ -158,25 +158,25 @@ Thuế suất
 Tiền thuế
 (Tax Amount)
 1 2 3 4 5 6 = 4 x 5 7 8 = 6 x 7
-1 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+1 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 139,650 139,650 8% 11,025
  Số Bill: SEC9990000007
-2 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+2 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 139,650 139,650 8% 11,025
  Số Bill: SEC9990000008
-3 PHÍ HẢI QUAN GIÁM SÁT TỜ 1 190.000 190.000 8% 15.000
+3 PHÍ HẢI QUAN GIÁM SÁT TỜ 1 139,650 139,650 8% 11,025
  Số Bill: SAMP26040001
-4 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+4 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 139,650 139,650 8% 11,025
  Số Bill: HVSZ26047642
-5 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+5 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 139,650 139,650 8% 11,025
  Số Bill: HVSZ26050732
-6 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+6 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 139,650 139,650 8% 11,025
  Số Bill: HVGZ26044232
-7 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+7 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 139,650 139,650 8% 11,025
  Số Bill: HVGZ26051074
 8 PHÍ DỊCH VỤ KHAI BÁO HẢI
-QUAN LÔ 1 500.000 500.000 8% 40.000
-9 PHÍ DỊCH VỤ LÀM HÀNG LÔ 1 5.000.000 5.000.000 8% 400.000
+QUAN LÔ 1 367,500 367,500 8% 29,400
+9 PHÍ DỊCH VỤ LÀM HÀNG LÔ 1 3,675,000 3,675,000 8% 335.257
  Số Bill: 010526QDHPH2602895
-10 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+10 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 139,650 139,650 8% 11,025
 (Cần kiểm tra đối chiếu khi lập, giao, nhận hóa đơn)
 Giải pháp Hóa đơn Điện tử được cung cấp bởi Công ty Cổ phần Bkav - MST 0939444350 - ĐT 1900 545414 - http://ehoadon.vn
 Hóa đơn Điện tử (HĐĐT) được tra cứu trực tuyến tại http://tracuu.ehoadon.vn. Mã tra cứu HĐĐT này: TTMYBJQJZL6
@@ -216,18 +216,18 @@ Tiền thuế
 (Tax Amount)
 1 2 3 4 5 6 = 4 x 5 7 8 = 6 x 7
  Số Bill: HVGZ26051715
-11 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+11 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 139,650 139,650 8% 11,025
  Số Bill: HVSZ26054856
-12 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+12 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 139,650 139,650 8% 11,025
  Số Bill: HVSZ26054295
-13 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+13 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 139,650 139,650 8% 11,025
  Số Bill: HVSZ26054323
-14 PHÍ DỊCH VỤ LÀM HÀNG LÔ 1 4.000.000 4.000.000 8% 320.000
+14 PHÍ DỊCH VỤ LÀM HÀNG LÔ 1 2,940,000 2,940,000 8% 235,200
  Số Bill: SEC9990000009
 15 PHÍ DỊCH VỤ KHAI BÁO HẢI
-QUAN TỜ 1 500.000 500.000 8% 40.000
+QUAN TỜ 1 367,500 367,500 8% 29,400
  Số Bill: HWO26052978
-16 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+16 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 139,650 139,650 8% 11,025
  Số Bill: HVGZ26053995
 17
 PHÍ VẬN TẢI NỘI ĐỊA TUYẾN
@@ -236,7 +236,7 @@ PHÍ VẬN TẢI NỘI ĐỊA TUYẾN
 LẠCH HUYỆN (HICT)
 Biển kiểm soát phương tiện vận
 chuyển: 15H29771
-LÔ 1 2.700.000 2.700.000 8% 216.000
+LÔ 1 1,984,500 1,984,500 8% 158,760
  Số Bill: 9990000003
 (Cần kiểm tra đối chiếu khi lập, giao, nhận hóa đơn)
 Giải pháp Hóa đơn Điện tử được cung cấp bởi Công ty Cổ phần Bkav - MST 0939444350 - ĐT 1900 545414 - http://ehoadon.vn
@@ -278,15 +278,15 @@ Tiền thuế
 (Tax Amount)
 1 2 3 4 5 6 = 4 x 5 7 8 = 6 x 7
  
-Cộng tiền hàng (Sub total): 16.190.000
-Cộng tiền thuế GTGT (VAT amount): 1.304.000
-Tổng cộng tiền thanh toán (Total payment): 17.604.000
+Cộng tiền hàng (Sub total): 8.725.185
+Cộng tiền thuế GTGT (VAT amount): 702.757
+Tổng cộng tiền thanh toán (Total payment): 9.427.942
 Số tiền viết bằng chữ (Amount in words): Mười bảy triệu sáu trăm lẻ bốn nghìn đồng chẵn./.
 Người mua hàng (Buyer) Người bán hàng (Seller)
 Đã được ký điện tử bởi
 (Signed digitally by)
 CÔNG TY TNHH VẬN TẢI MẪU A
-Ngày ký: 02/06/2026
+Ngày ký: 05/03/2026
 (Cần kiểm tra đối chiếu khi lập, giao, nhận hóa đơn)
 Giải pháp Hóa đơn Điện tử được cung cấp bởi Công ty Cổ phần Bkav - MST 0939444350 - ĐT 1900 545414 - http://ehoadon.vn
 Hóa đơn Điện tử (HĐĐT) được tra cứu trực tuyến tại http://tracuu.ehoadon.vn. Mã tra cứu HĐĐT này: TTMYBJQJZL6
@@ -310,9 +310,9 @@ Số (No.): 70001
 :
 : : :
 :
-   Cộng tiền hàng (Total amount) : 380.000,00
-     Thuế suất GTGT (VAT rate) : 8% Tiền thuế GTGT (VAT amount) : 30.400,00
- Tổng tiền thanh toán (Grand total) : 410.000,00
+   Cộng tiền hàng (Total amount) : 279.300,00
+     Thuế suất GTGT (VAT rate) : 8% Tiền thuế GTGT (VAT amount) : 22.344,00
+ Tổng tiền thanh toán (Grand total) : 301.350,00
      Bằng chữ (In words) : Sau tram ba muoi tam nghin hai tram tam muoi dong
 HÓA ĐƠN GIÁ TRỊ GIA TĂNG (VAT INVOICE)
 Ngày(date) 28 tháng(month) 04 năm(year) 2026
@@ -331,10 +331,10 @@ Số lượng
 Thành tiền
 (Amount)
 (1) (2) (3) (4) (5) (6) = (4) x (5)
-1 Dich vu doi voi hang thong thuong, buu kien KG 100,00 1.360,00 136.000,00
-2 Dich vu luu kho hang thong thuong, buu kien KG/NGAY 100,00 850,00 85.000,00
-3 Dich vu luu kho hang thong thuong, buu kien KG/NGAY 100,00 850,00 85.000,00
-4 Dich vu phat hang le HAWB 1,00 285.000,00 285.000,00
+1 Dich vu doi voi hang thong thuong, buu kien KG 74,00 1.000,00 99.960,00
+2 Dich vu luu kho hang thong thuong, buu kien KG/NGAY 74,00 625,00 62.475,00
+3 Dich vu luu kho hang thong thuong, buu kien KG/NGAY 74,00 625,00 62.475,00
+4 Dich vu phat hang le HAWB 1,00 209.475,00 209.475,00
  
 Người mua hàng (Buyer) Người bán hàng (Seller)
 (Ký, ghi rõ họ tên)
@@ -355,7 +355,7 @@ Xuất bởi phần mềm EInvoice, Công ty TNHH Phát triển công nghệ Th�
 Signature Valid 
 Ký bởi: CÔNG TY CỔ PHẦN DỊCH VỤ HÀNG HÓA HÀNG
 KHÔNG VIỆT NAM
-Ký ngày: 28/04/2026
+Ký ngày: 15/03/2026
 <IMP>
 Số tờ khai /
 Số tờ khai tạm nhập tái xuất tương ứng
@@ -413,7 +413,7 @@ Chi tiết khai trị giá
 Mã lý do đề nghị BP Phân loại nộp thuế
 Tổng số dòng hàng của tờ khai
 0912345604 Số tờ khai đầu tiên
-28/04/2026 09:28:50 Thời hạn tái nhập/ tái xuất
+15/03/2026 10:15:30 Thời hạn tái nhập/ tái xuất
 Tên Công Ty TNHH Công Nghiệp Mẫu X
 1 Mã số hàng hóa đại diện của tờ khai 8301
 1/6
@@ -427,7 +427,7 @@ Mã bưu chính (+84)43
 0990000006
 Mã bưu chính
 Địa chỉ
-RM 1001-5,NO.218 DIEYUAN ROAD SHOUNAN STREET, YINZHOU DIST.,
+RM 1,NO.1 SAMPLE ROAD SAMPLE STREET, YINZHOU DIST.,
 SAMPLEPORT CITY, CHINA
 CN
   
@@ -443,13 +443,13 @@ Mã văn bản pháp quy khác MO
 A - CI-0000-SX
 20/04/2026
 KC
-Tổng trị giá hóa đơn A - EXW - USD - 2.309
-71.943.270
-Tổng hệ số phân bổ trị giá 2.309
+Tổng trị giá hóa đơn A - EXW - USD - 1,697
+52,878,303
+Tổng hệ số phân bổ trị giá 1,697
 3
 6
  - 
-A - VND - 11.609.100
+A - VND - 8,532,688
 D -  -  - 
 Mã phân loại Tổng hệ số phân bổ
 -
@@ -457,11 +457,11 @@ Mã phân loại Tổng hệ số phân bổ
 -
 -
 -
-24042026#&  Phương thức thanh toán TT.
+15032026#&  Phương thức thanh toán TT.
 Tên sắc thuế Tổng tiền thuế Số dòng tổng
-N  Thuế NK 15.893.574 VND 4 23.644.379
-V  Thuế GTGT 7.750.805 VND 4
-  VND USD 26.130
+N  Thuế NK 11,681,777 VND 4 17,378,619
+V  Thuế GTGT 5,696,842 VND 4
+  VND USD 19,206
   VND
   VND
   VND D 1
@@ -509,7 +509,7 @@ Tờ khai hàng hóa nhập khẩu (thông quan)
 0912345604 Số tờ khai đầu tiên
 1 Mã số hàng hóa đại diện của tờ khai 8301A12  1 [ 4 ]
 HQNOIBAI Mã bộ phận xử lý tờ khai 00
-28/04/2026 09:28:50 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+15/03/2026 10:15:30 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
  -  -  - 
 Hàng mới 100%.
 00159
@@ -525,8 +525,8 @@ Ngày Tên Nội dung
 /  /
 /  /
 Trưởng Hải quan cửa khẩu sân bay quốc tế Nội Bài
-28/04/2026  13:45:32
-28/04/2026  09:28:50
+15/03/2026  14:20:10
+15/03/2026  10:15:30
    /   /
    /   /
 /  /
@@ -585,7 +585,7 @@ Tờ khai hàng hóa nhập khẩu (thông quan)
 0912345604 Số tờ khai đầu tiên
 1 A12  1 [ 4 ] Mã số hàng hóa đại diện của tờ khai 8301
 HQNOIBAI Mã bộ phận xử lý tờ khai 00
-28/04/2026 09:28:50 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+15/03/2026 10:15:30 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
 <01>
 [  ]
 Khoá SWING HANDLE LOCK dùng cho tủ điện, chất liệu bằng thép mạ kẽm, mã sản phẩm APS-3199,hàng 
@@ -593,15 +593,15 @@ mới 100%
 50
 50
 900 18
-28.041.984,8419 VND
-560.839,696838
+206.108.588.588 VND
+412.217.177.176
 25%
-7.010.496,2105 VND CHINA
+51.527.147.147 VND CHINA
 VND
 Thuế GTGT VB245
-35.052.481,0524 VND
+257.635.735.735 VND
 8%
-2.804.198,4842 VND
+20.610.858.859 VND
 VND
 VND
 VND
@@ -666,23 +666,23 @@ Tờ khai hàng hóa nhập khẩu (thông quan)
 0912345604 Số tờ khai đầu tiên
 1 A12  1 [ 4 ] Mã số hàng hóa đại diện của tờ khai 8301
 HQNOIBAI Mã bộ phận xử lý tờ khai 00
-28/04/2026 09:28:50 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+15/03/2026 10:15:30 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
 <02>
 [  ]
 Thanh Clemon bộ phận của khoá swing handle lock, bằng thép mạ kẽm, mã của nhà cung cấp 208-
-9701,00-01150, không ren, dài 1150mm, mã sản phẩm APS-5793,hàng mới 100%.
+7.130,00-01150, không ren, dài 1150mm, mã sản phẩm APS-5793,hàng mới 100%.
 100
 100
-426 4,26
-13.273.206,1585 VND
-132.732,061585
+426 3
+97.558.065.265 VND
+97.558.065.265
 25%
-3.318.301,5396 VND CHINA
+24.389.516.316 VND CHINA
 VND
 Thuế GTGT VB245
-16.591.507,6981 VND
+121.947.581.581 VND
 8%
-1.327.320,6158 VND
+9.755.806.526 VND
 VND
 VND
 VND
@@ -747,23 +747,23 @@ Tờ khai hàng hóa nhập khẩu (thông quan)
 0912345604 Số tờ khai đầu tiên
 1 A12  1 [ 4 ] Mã số hàng hóa đại diện của tờ khai 8301
 HQNOIBAI Mã bộ phận xử lý tờ khai 00
-28/04/2026 09:28:50 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+15/03/2026 10:15:30 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
 <03>
 [  ]
 Long đen MKN-F3-402-00 , mã sản phẩm GCN-818, không có ren, chất liệu đồng C5191, đường kính 
 ngoài 26mm, đường kính trong 17mm. Hàng mới 100%
 100
 100
-180 1,8
-5.608.396,9684 VND
-56.083,969684
+180 1
+41.221.717.718 VND
+41.221.717.718
 10%
-560.839,6968 VND CHINA
+4.122.171.771 VND CHINA
 VND
 Thuế GTGT VB901
-6.169.236,6652 VND
+45.343.889.489 VND
 10%
-616.923,6665 VND
+4.534.388.949 VND
 VND
 VND
 VND
@@ -828,7 +828,7 @@ Tờ khai hàng hóa nhập khẩu (thông quan)
 0912345604 Số tờ khai đầu tiên
 1 A12  1 [ 4 ] Mã số hàng hóa đại diện của tờ khai 8301
 HQNOIBAI Mã bộ phận xử lý tờ khai 00
-28/04/2026 09:28:50 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+15/03/2026 10:15:30 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
 <04>
 [  ]
 Trục Taro (Trục truyền động) bằng thép, dùng truyền chuyển động quay và mô men xoắn cho mũi taro 
@@ -836,15 +836,15 @@ của máy taro, mã sản phẩm APS-5827,APS-5828,APS-5829, mới 100%
 11
 11
 803 73
-25.019.682,0312 VND
-2.274.516,548291
+183.894.662.929 VND
+1.671.769.662.994
 20%
-5.003.936,4062 VND CHINA
+36.778.932.586 VND CHINA
 VND
 Thuế GTGT VB901
-30.023.618,4374 VND
+220.673.595.515 VND
 10%
-3.002.361,8437 VND
+22.067.359.551 VND
 VND
 VND
 VND
@@ -861,7 +861,7 @@ VND
 112 PVG 00001111 HAWB NO.: SAMP26040001
  Shipper's Name and Address Shipper's Account Number  NOT NEGOTIABLE
 SHANGHAI SAMPLE TECHNOLOGY CO.,LTD
-RM 1001-5,NO.218 DIEYUAN ROAD,SHOUNAN STREET,YINZHOU 
+RM 1,NO.1 SAMPLE ROAD,SAMPLE STREET,YINZHOU 
 DIST.,SAMPLEPORT CITY,CHINA
  Air Waybill
  Issued by
@@ -897,7 +897,7 @@ RCP
 Gross kg  Rate Class Chargeable      
 Weight Rate   Charge Total Nature and Quantity of Goods                   
 (incl. Dimensions or Volume)Weight lb Commodity Item No.
-7 89.0 K 100.0 AS ARRANGED 
+7 65 K 74 AS ARRANGED 
 SWING HANDLE LOCK
 208-9701.00-01150,L1150, 
 DIRAK
@@ -906,7 +906,7 @@ CONNECTING ROD,RUIDAHUI
 DIM: 128*14*12*2
 86*14*12*2/38*29*20*2
 32*28*12*1
-VOL:  0.127 CBM
+VOL:  93 CBM
 Prepaid Weight Charge Collect  Other Charges
 AS ARRANGED 
 Valuation Charge
@@ -926,7 +926,7 @@ SAMP26040001at Destination
 AIR CARGO MANIFEST
 FLIGHT NO. / DATE: XX999/24APR DESTINATION： HANOI
 MAWB NO. Pkg(s) Weight(KG) Shipper Name and Address Consignee Name and Address Nature of goods
-999-00001111 7 89.00 SHEN ZHEN HARVEST INT'L FREIGHT 
+999-00001111 7 65.00 SHEN ZHEN HARVEST INT'L FREIGHT 
 CO.,LTD.
 RM 821 8TH FLOOR,LOGISTICS  
 BUILDING,BAO AN INT'T AIRPORT, 
@@ -942,10 +942,10 @@ CUS1HAN@HDGLOG.VN
 +84 9990000010
 CONSOLIDATION
 HAWB NO. Pkg(s) Weight(KG) Shipper Name and Address Consignee Name and Address Nature of goods
-SAMP26040001 7 89.00 SAMPLEPORT SAMPLE INDUSTRIAL 
+SAMP26040001 7 65.00 SAMPLEPORT SAMPLE INDUSTRIAL 
 TECHNOLOGY CO.,LTD
-RM 1001-5,NO.218 DIEYUAN 
-ROAD,SHOUNAN STREET,YINZHOU 
+RM 1,NO.1 SAMPLE 
+ROAD,SAMPLE STREET,YINZHOU 
 DIST.,SAMPLEPORT CITY,CHINA
 MAU X INDUSTRIAL COMPANY LIMITED
 ADDRESS: KENH GIANG INDUSTRIAL ZONE, 
@@ -957,9 +957,9 @@ SWING HANDLE LOCK
 208-9701.00-01150,L1150, DIRAK
 MKN-F3-402-00,COPPER
 CONNECTING ROD,RUIDAHUI
-TOTAL 7 89.00 
+TOTAL 7 65.00 
 SHANGHAI SAMPLE TECHNOLOGY CO.,LTD
-Rm 1001-5,No.218 Dieyuan Road,Shounan Street, Yinzhou Dist.,SamplePort City ，China    
+Rm 1,No.1 Sample Road,Sample Street, Yinzhou Dist.,SamplePort City ，China    
 Packing  List
 To:Ms.Sample CI No.:CI-0000-SX
 MAUX INDUSTRIAL CO.LTD Date: 2026-3-15
@@ -974,11 +974,11 @@ APS-5793 208-9701.00-01150 ， L1150, DIRAK 100 39 40 3 3BOX
 APS-3199 Swing handle lock 50 85 86
 4 4BOX              
 45*35*30CM
-GCN-818 MKN-F3-402-00,copper washer 100 1 1.5
+GCN-818 MKN-F3-402-00,copper washer 100 1 1
 APS-5827 
 APS-5828 
 APS-5829
-Connecting rod  ,RUIDAHUI 11 2 2.5
+Connecting rod  ,RUIDAHUI 11 2 1
 TOTAL: 261 127 130 7
 
 Fax:
@@ -1026,8 +1026,8 @@ Fax:
  Kính gửi:
  Số:
  GIẤY BÁO HÀNG ĐẾN/ARRIVAL NOTICE
- 100.000 KGS
- 89.000 KGS
+ 73,500 KGS
+ 65,415 KGS
  SAME AS AWB
  7 PACKAGES
  Khối lượng tính cước
@@ -1054,7 +1054,7 @@ Fax:
  
  
  Chủ tài khoản  : CÔNG TY TNHH VẬN TẢI MẪU A
- Số tài khoản    : 101-817-2029  (VND)
+ Số tài khoản    : 999-000-0001  (VND)
  Tên ngân hàng: Ngân hàng TMCP Ngoại Thương Việt Nam – Chi nhánh Thanh Xuân
  MAU A GLOBAL LOGISTICS - HAI PHONG OFFICE
  PHÒNG 1, TẦNG 1, TÒA NHÀ MẪU, ĐỊA CHỈ: SỐ 1 ĐƯỜNG MẪU, PHƯỜNG MẪU, THÀNH
@@ -1091,18 +1091,18 @@ NO. CODE NAME unit QUANTITY UNIT PRICE
 (USD/PCS)
  AMOUNT 
 (USD) PO
-1 APS-3199 Swing handle lock sets 50 10.5 540.00 1270228BT-NBM
+1 APS-3199 Swing handle lock sets 50 7 397.00 1270228BT-NBM
 2 APS-5793 208-9701.00-01150， L1150, 
-DIRAK pcs 100 2.50 250.00 1380318BT-NBM
+DIRAK pcs 100 1 184.00 1380318BT-NBM
 3 GCN-818 MKN-F3-402-00,copper 
 washer
-pcs 100 1.05 110.00 0200403BT-NBM
+pcs 100 1 81.00 0200403BT-NBM
 4
 APS-5827 
 APS-5828 
 APS-5829
-Connecting rod  ,RUIDAHUI pcs 11 43.0 480.00 2400326BT-NBM
-Total: 261 $1,400.00 
+Connecting rod  ,RUIDAHUI pcs 11 32 353.00 2400326BT-NBM
+Total: 261 $1.029 
 PRICE Term:  EXW.
 Payment Term:100% T/T .                                                                                                                         
 Origin of goods :China.
@@ -1112,6 +1112,6 @@ Bank Address：International Dept.,Floor 4th,No.518 East Zhongshan RD.,SamplePor
 SWIFT CODE ：ABOCCNBJ390
 Account Number：9990000005 
 Beneficiary Name :  SHANGHAI SAMPLE TECHNOLOGY CO.,LTD
-Beneficiary address : Rm 1001-5,No.218 Dieyuan Road,Shounan Street,                   
+Beneficiary address : Rm 1,No.1 Sample Road,Sample Street,                   
 Yinzhou Dist.,SamplePort City，China   
 

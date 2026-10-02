@@ -15,9 +15,9 @@ Số (No.): 70001
 :
 : : :
 :
-   Cộng tiền hàng (Total amount) : 380.000,00
-     Thuế suất GTGT (VAT rate) : 8% Tiền thuế GTGT (VAT amount) : 30.400,00
- Tổng tiền thanh toán (Grand total) : 410.000,00
+   Cộng tiền hàng (Total amount) : 577.998,00
+     Thuế suất GTGT (VAT rate) : 8% Tiền thuế GTGT (VAT amount) : 46.240,00
+ Tổng tiền thanh toán (Grand total) : 624.238,00
      Bằng chữ (In words) : Sau tram ba muoi tam nghin hai tram tam muoi dong
 HÓA ĐƠN GIÁ TRỊ GIA TĂNG (VAT INVOICE)
 Ngày(date) 28 tháng(month) 04 năm(year) 2026
@@ -36,10 +36,10 @@ Số lượng
 Thành tiền
 (Amount)
 (1) (2) (3) (4) (5) (6) = (4) x (5)
-1 Dich vu doi voi hang thong thuong, buu kien KG 100,00 1.360,00 136.000,00
-2 Dich vu luu kho hang thong thuong, buu kien KG/NGAY 100,00 850,00 85.000,00
-3 Dich vu luu kho hang thong thuong, buu kien KG/NGAY 100,00 850,00 85.000,00
-4 Dich vu phat hang le HAWB 1,00 285.000,00 285.000,00
+1 Dich vu doi voi hang thong thuong, buu kien KG 98,00 1.330,00 133.008,00
+2 Dich vu luu kho hang thong thuong, buu kien KG/NGAY 98,00 831,00 83.130,00
+3 Dich vu luu kho hang thong thuong, buu kien KG/NGAY 98,00 831,00 83.130,00
+4 Dich vu phat hang le HAWB 1,00 278.730,00 278.730,00
  
 Người mua hàng (Buyer) Người bán hàng (Seller)
 (Ký, ghi rõ họ tên)
@@ -60,4 +60,4 @@ Xuất bởi phần mềm EInvoice, Công ty TNHH Phát triển công nghệ Th�
 Signature Valid 
 Ký bởi: CÔNG TY CỔ PHẦN DỊCH VỤ HÀNG HÓA HÀNG
 KHÔNG VIỆT NAM
-Ký ngày: 28/04/2026
+Ký ngày: 15/03/2026

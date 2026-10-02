@@ -55,7 +55,7 @@ Chi tiết khai trị giá
 Mã lý do đề nghị BP Phân loại nộp thuế
 Tổng số dòng hàng của tờ khai
 0912345604 Số tờ khai đầu tiên
-28/04/2026 09:28:50 Thời hạn tái nhập/ tái xuất
+15/03/2026 10:15:30 Thời hạn tái nhập/ tái xuất
 Tên Công Ty TNHH Công Nghiệp Mẫu X
 1 Mã số hàng hóa đại diện của tờ khai 8301
 1/6
@@ -69,7 +69,7 @@ Mã bưu chính (+84)43
 0990000006
 Mã bưu chính
 Địa chỉ
-RM 1001-5,NO.218 DIEYUAN ROAD SHOUNAN STREET, YINZHOU DIST.,
+RM 1,NO.1 SAMPLE ROAD SAMPLE STREET, YINZHOU DIST.,
 SAMPLEPORT CITY, CHINA
 CN
   
@@ -99,7 +99,7 @@ Mã phân loại Tổng hệ số phân bổ
 -
 -
 -
-24042026#&  Phương thức thanh toán TT.
+15032026#&  Phương thức thanh toán TT.
 Tên sắc thuế Tổng tiền thuế Số dòng tổng
 N  Thuế NK 15.893.574 VND 4 23.644.379
 V  Thuế GTGT 7.750.805 VND 4
@@ -151,7 +151,7 @@ Tờ khai hàng hóa nhập khẩu (thông quan)
 0912345604 Số tờ khai đầu tiên
 1 Mã số hàng hóa đại diện của tờ khai 8301A12  1 [ 4 ]
 HQNOIBAI Mã bộ phận xử lý tờ khai 00
-28/04/2026 09:28:50 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+15/03/2026 10:15:30 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
  -  -  - 
 Hàng mới 100%.
 00159
@@ -167,8 +167,8 @@ Ngày Tên Nội dung
 /  /
 /  /
 Trưởng Hải quan cửa khẩu sân bay quốc tế Nội Bài
-28/04/2026  13:45:32
-28/04/2026  09:28:50
+15/03/2026  14:20:10
+15/03/2026  10:15:30
    /   /
    /   /
 /  /
@@ -227,7 +227,7 @@ Tờ khai hàng hóa nhập khẩu (thông quan)
 0912345604 Số tờ khai đầu tiên
 1 A12  1 [ 4 ] Mã số hàng hóa đại diện của tờ khai 8301
 HQNOIBAI Mã bộ phận xử lý tờ khai 00
-28/04/2026 09:28:50 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+15/03/2026 10:15:30 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
 <01>
 [  ]
 Khoá SWING HANDLE LOCK dùng cho tủ điện, chất liệu bằng thép mạ kẽm, mã sản phẩm APS-3199,hàng 
@@ -308,7 +308,7 @@ Tờ khai hàng hóa nhập khẩu (thông quan)
 0912345604 Số tờ khai đầu tiên
 1 A12  1 [ 4 ] Mã số hàng hóa đại diện của tờ khai 8301
 HQNOIBAI Mã bộ phận xử lý tờ khai 00
-28/04/2026 09:28:50 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+15/03/2026 10:15:30 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
 <02>
 [  ]
 Thanh Clemon bộ phận của khoá swing handle lock, bằng thép mạ kẽm, mã của nhà cung cấp 208-
@@ -389,7 +389,7 @@ Tờ khai hàng hóa nhập khẩu (thông quan)
 0912345604 Số tờ khai đầu tiên
 1 A12  1 [ 4 ] Mã số hàng hóa đại diện của tờ khai 8301
 HQNOIBAI Mã bộ phận xử lý tờ khai 00
-28/04/2026 09:28:50 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+15/03/2026 10:15:30 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
 <03>
 [  ]
 Long đen MKN-F3-402-00 , mã sản phẩm GCN-818, không có ren, chất liệu đồng C5191, đường kính 
@@ -470,7 +470,7 @@ Tờ khai hàng hóa nhập khẩu (thông quan)
 0912345604 Số tờ khai đầu tiên
 1 A12  1 [ 4 ] Mã số hàng hóa đại diện của tờ khai 8301
 HQNOIBAI Mã bộ phận xử lý tờ khai 00
-28/04/2026 09:28:50 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+15/03/2026 10:15:30 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
 <04>
 [  ]
 Trục Taro (Trục truyền động) bằng thép, dùng truyền chuyển động quay và mô men xoắn cho mũi taro 

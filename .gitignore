@@ -4,3 +4,4 @@ __pycache__/
 .pytest_cache/
 dist/
 .env
+scripts/anonymize_real_docs_maps.py

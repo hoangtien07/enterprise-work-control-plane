@@ -4,161 +4,259 @@ Anonymization: deterministic substitution of MST, company names, person
 names, amounts, invoice/doc numbers, dates, addresses, phones, bank
 accounts, flight/HAWB/customs numbers. Structure and field labels kept
 verbatim — parsers test against real layout, never real data.
+
+VAT-invoice arithmetic is kept consistent: line amounts are scaled by
+one ratio, tax is recomputed as rate*subtotal, total = subtotal+tax —
+a correct recon pipeline must not flag our own fixtures.
+
+The substitution maps (REAL/MONEY/DATES) contain ORIGINAL customer data
+and therefore MUST NOT be committed. They live in
+`anonymize_real_docs_maps.py` next to this script — gitignored, shipped
+only alongside the private source docs. Regeneration requires both.
 """
 import glob
+import hashlib
 import json
 import os
 import re
-import hashlib
+import sys
+
 from pypdf import PdfReader
 
-SRC = sorted(glob.glob('<ZIP_EXTRACT_DIR>/*.pdf'))
-OUT = '/home/ubuntu/repos/enterprise-work-control-plane/fixtures/recon/real_anonymized'
-os.makedirs(OUT, exist_ok=True)
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPT_DIR)
+try:
+    from anonymize_real_docs_maps import REAL, MONEY, DATES  # noqa: E501
+except ImportError:
+    sys.exit(
+        "anonymize_real_docs_maps.py missing — it holds ORIGINAL customer "
+        "data and is gitignored; keep it next to the private source docs."
+    )
+
+SRC_DIR = os.environ.get("ANON_SRC", "<ZIP_EXTRACT_DIR>")
+OUT = os.environ.get(
+    "ANON_OUT",
+    os.path.join(os.path.dirname(SCRIPT_DIR),
+                 "fixtures", "recon", "real_anonymized"),
+)
 
 # --- deterministic fake generators -----------------------------------------
 def fake_mst(real: str) -> str:
     d = int(hashlib.sha256(real.encode()).hexdigest(), 16)
     return f"09{d % 10**8:08d}"
 
-def fake_money(real: str) -> str:
-    # keep separator style, scramble digits but keep magnitude bucket
-    h = int(hashlib.sha256(real.encode()).hexdigest(), 16) % 7 + 3
-    digits = re.sub(r"\D", "", real)
-    if not digits:
-        return real
-    val = int(digits)
-    val = (val // 1000 * 1000) + (h * 137 % 900) * 1000
-    return re.sub(r"[\d.,]+", lambda m: f"{val:,}".replace(",", m.group(0)[-3] if len(m.group(0)) > 1 else ","), real, count=1)
+# Money tokens only: must contain a '.' or ',' separator and stand alone
+# (word-boundary) — bare digit runs are identifiers/dates, not money.
+_MONEY_TOKEN = re.compile(
+    r"(?<![\w.%/-])(?=\d[\d.,]*[.,])\d[\d.,]*\d(?![\w.,%])"
+)
+_LABELED_SUB = re.compile(r"Cộng tiền hàng[^:]*:\s*([\d.,]+)")
+_LABELED_TAX = re.compile(r"(?:Tiền thuế GTGT|Cộng tiền thuế GTGT)[^:]*:\s*([\d.,]+)")
+_LABELED_TOT = re.compile(
+    r"(?:Tổng\s+(?:cộng\s+)?tiền thanh toán|Tổng cộng tiền thanh toán)[^:]*:\s*([\d.,]+)"
+)
+_VAT_MARK = re.compile(r"HÓA ĐƠN GIÁ TRỊ GIA TĂNG|VAT INVOICE", re.I)
 
-REAL = {
-    # company names
-    "CÔNG TY TNHH CÔNG NGHIỆP BẢO TIÊN": "CÔNG TY TNHH SẢN XUẤT MẪU X",
-    "CONG TY TNHH CONG NGHIEP BAO TIEN": "CONG TY TNHH SAN XUAT MAU X",
-    "BAOTIEN INDUSTRIAL CO.LTD": "MAUX INDUSTRIAL CO.LTD",
-    "CÔNG TY TNHH TIẾP VẬN TOÀN CẦU HẢI ĐĂNG": "CÔNG TY TNHH VẬN TẢI MẪU A",
-    "HAI DANG GLOBAL LOGISTICS COMPANY LIMITED": "MAU A LOGISTICS COMPANY LIMITED",
-    "CÔNG TY CỔ PHẦN DỊCH VỤ HÀNG HÓA HÀNG KHÔNG VIỆT NAM": "CÔNG TY CP DỊCH VỤ MẪU B",
-    "NINGBO MEIDE INDUSTRIAL TECHNOLOGY CO.,LTD": "SHANGHAI SAMPLE TECHNOLOGY CO.,LTD",
-    "SHEN ZHEN HARVEST INT'L FREIGHT CO.,LTD": "SHENZHEN SAMPLE FREIGHT CO.,LTD",
-    # people
-    "Nguyễn Kim Khánh": "Nguyễn Văn Mẫu",
-    "Ms.Xuan": "Ms.Sample",
-    # identifiers
-    "0201311125": "0912345601", "0109451201": "0912345602",
-    "0106825508": "0912345603", "108190571640": "0912345604",
-    "0037CCAA5BA7D94FF9B1CFDAC19F89309E": "0011AABB22CC33DD44EE55FF66778899AA",
-    "HVWH26041037": "SAMP26040001", "11205218566": "99900001111",
-    "112-05218566": "999-00001111", "HINV260502987": "HINV260500001",
-    "CI-0420-BT": "CI-0000-SX", "CI-0420": "CI-0000", "CK287": "XX999",
-    "ANA26040150": "SMP26040001", "05218566": "00001111",
-    "63947": "70001", "00007870": "00007001",
-    "1018172029": "9990000001", "1018172150": "9990000002",
-    "02432076996": "0990000001", "989961256": "990000002",
-    # addresses
-    "Số 86 phố Trần Tử Bình, phường Nghĩa Đô, Thành phố Hà Nội, Việt Nam":
-        "Số 1 phố Mẫu, phường Mẫu, Thành phố Mẫu, Việt Nam",
-    "Cụm Công nghiệp Kênh Giang, Phường Lưu Kiếm, TP Hải Phòng, Việt Nam":
-        "Khu CN Mẫu, Phường Mẫu, TP Mẫu, Việt Nam",
-    "CUM CONG NGHIEP KENH GIANG, PHUONG LUU KIEM, THANH PHO HAI PHONG, VIET NAM":
-        "KHU CN MAU, PHUONG MAU, TP MAU, VIET NAM",
-    "Kenh Giang Industrial Zone , Luu Kiem ward, Hai Phong City, VietNam":
-        "Mau Industrial Zone, Mau ward, Mau City, VietNam",
-    "Rm 1001-5,No.218 Dieyuan Road,Shounan Street, Yinzhou Dist.,Ningbo City，China":
-        "Rm 1,No.1 Sample Road,Sample Dist.,Shanghai City,China",
-    "RM 1001-5,NO.218 DIEYUAN ROAD,SHOUNAN STREET,YINZHOU DIST.,NINGBO CITY,CHINA":
-        "RM 1,NO.1 SAMPLE ROAD,SAMPLE DIST.,SHANGHAI CITY,CHINA",
-    "Cảng hàng không Quốc tế Nội Bài, Xã Nội Bài, Thành phố Hà Nội, Việt Nam":
-        "Sân bay Mẫu, Xã Mẫu, Thành phố Mẫu, Việt Nam",
-    "PUDONG, CHINA": "SAMPLE PORT, CHINA",
-    "Ningbo": "SamplePort",
-    # catch-all variants (order matters — longer first)
-    "NINGBO MEIDE INDUSTRIAL TECHNOLOGY CO.,LTD": "SHANGHAI SAMPLE TECHNOLOGY CO.,LTD",
-    "BAOTIEN": "MAUX", "BAO TIEN": "MAU X", "Bảo Tiên": "Mẫu X",
-    "HAI DANG": "MAU A", "Hải Đăng": "Mẫu A",
-    "NINGBO": "SAMPLEPORT", "MEIDE": "SAMPLE", "Ningbo": "SamplePort",
-    "Nguyễn Thị Trang": "Nguyễn Thị Mẫu",
-    "0939444350": "0990000003", "0912780431": "0990000004",
-    "PHÒNG 507, TẦNG 5, TÒA NHÀ THÀNH ĐẠT 3 ĐỊA CHỈ: SỐ 4 ĐƯỜNG LÊ THÁNH TÔNG, PHƯỜNG NGÔ QUYỀN, THÀNH":
-        "PHÒNG 1, TẦNG 1, TÒA NHÀ MẪU, ĐỊA CHỈ: SỐ 1 ĐƯỜNG MẪU, PHƯỜNG MẪU, THÀNH",
-    "0813178744": "0990000005", "02253916255": "0990000006",
-    "122600042052151": "9990000003", "1202699900001111": "9990000004",
-    "39402014040019973": "9990000005", "91440300550329695": "9990000006",
-    "138538990": "9990000007", "138539060": "9990000008",
-    "138539270": "9990000009", "377674896": "9990000010",
-}
 
-# amounts seen -> fake (keep same formatting style)
-MONEY = {
-    "638.280": "410.000", "638,280": "410,000", "591.000": "380.000",
-    "47.280": "30.400", "324.000": "200.000", "324,000": "200,000",
-    "962.280": "610.000", "962,280": "610,000", "938.280": "600.000",
-    "938,280": "600,000", "300.000": "190.000", "300,000": "190,000",
-    "24.000": "15.000", "24,000": "15,000",
-    "36.50": "22.40", "12.29": "7.40", "24.21": "14.80", "11.38": "6.80",
-    "0.91": "0.60", "35.59": "21.30", "$2,309.00": "$1,400.00",
-    "2,309.00": "1,400.00",
-    "900.00": "540.00", "426.00": "250.00", "180.00": "110.00",
-    "803.00": "480.00", "18.0": "10.5", "4.26": "2.50", "1.8": "1.05",
-    "73.0": "43.0",
-}
-DATES = {
-    "28 tháng 04 năm 2026": "10 tháng 03 năm 2026",
-    "02  tháng (month)  06  năm (year)  2026": "05  tháng (month)  03  năm (year)  2026",
-    "25  tháng 04  năm 2026": "12  tháng 03  năm 2026",
-    "2026-04-28": "2026-03-15", "2026-04-24": "2026-03-10",
-    "24/04/2026": "15/03/2026", "2026-4-20": "2026-3-15",
-    "2026-06-03": "2026-03-20",
-    "Trần Tử Bình": "Mẫu",
-}
+def _num(token: str) -> int | None:
+    """Parse a VN/EN money token to an int — trailing `,NN`/`.NN` decimals
+    are dropped before digit extraction."""
+    s = re.sub(r"[.,]\d{1,2}$", "", token)
+    s = re.sub(r"[^\d]", "", s)
+    return int(s) if s else None
+
+
+def _fmt_like(token: str, value: int) -> str:
+    """Render value with the same separator style as the original token."""
+    if "," in token:  # VN style: dots thousands, comma decimals
+        if token.endswith(",00"):
+            return f"{value:,}".replace(",", ".") + ",00"
+        return f"{value:,}".replace(",", ".")
+    if "." in token:
+        if token.endswith(".00"):
+            return f"{value:,}.00"
+        return f"{value:,}"
+    return str(value)
+
+
+def _amount_of(line: str) -> str | None:
+    """The line-amount money token of an invoice row: last token, or the
+    token right before '%' when the row carries a tax rate."""
+    if "%" in line:
+        head = line.split("%", 1)[0]
+        toks = _MONEY_TOKEN.findall(head)
+        return toks[-1] if len(toks) >= 2 else None
+    toks = _MONEY_TOKEN.findall(line)
+    return toks[-1] if len(toks) >= 3 else None
+
+
+def _line_rows(text: str) -> list[tuple[int, str, str | None, str | None]]:
+    """(row_start, line, amount_token, tax_token) for invoice rows —
+    lines starting with a row number carrying money columns."""
+    rows = []
+    for m in re.finditer(r"^\s*\d+\s+\D.*$", text, re.M):
+        line = m.group(0)
+        amt = _amount_of(line)
+        if amt is None:
+            continue
+        tax = None
+        if "%" in line:
+            post = _MONEY_TOKEN.findall(line.split("%", 1)[1])
+            tax = post[0] if post else None
+        rows.append((m.start(), line, amt, tax))
+    return rows
+
+
+def _replace_token_at(text: str, start: int, old: str, new: str) -> str:
+    """Replace the first occurrence of `old` at/after `start`."""
+    idx = text.find(old, start)
+    return text if idx < 0 else text[:idx] + new + text[idx + len(old):]
+
+
+def scramble_vat(raw: str) -> str:
+    """Arithmetic-consistent anonymization for VAT invoice text.
+
+    Every money token scales by one deterministic factor; the labeled
+    subtotal is then DERIVED from the scaled line amounts (subtotal =
+    sum(lines) by construction), tax = round(sub*rate), total = sub+tax —
+    a correct recon pipeline must not flag our own fixtures.
+    """
+    if not _VAT_MARK.search(raw):
+        return raw
+    h = int(hashlib.sha256(raw.encode()).hexdigest(), 16)
+    factor = 0.6 + (h % 600) / 1000  # 0.6x–1.2x of original magnitude
+
+    m_sub, m_tax, m_tot = (
+        _LABELED_SUB.search(raw), _LABELED_TAX.search(raw),
+        _LABELED_TOT.search(raw))
+    rate = 0.0
+    if m_sub and m_tax:
+        raw_sub, raw_tax = _num(m_sub.group(1)), _num(m_tax.group(1))
+        if raw_sub and raw_tax is not None:
+            rate = raw_tax / raw_sub
+
+    def _scale(m):
+        v = _num(m.group(0))
+        return _fmt_like(m.group(0), int(round(v * factor))) if v else m.group(0)
+    out = _MONEY_TOKEN.sub(_scale, raw)
+
+    rows = _line_rows(out)
+    if rows and m_sub and m_tax and m_tot:
+        sub_total = sum(_num(a) or 0 for _, _, a, _ in rows)
+        tax_total = round(sub_total * rate)
+        grand = sub_total + tax_total
+        # relabel the (already scaled) labeled tokens to exact values
+        for pattern, value in (
+            (_LABELED_SUB, sub_total), (_LABELED_TAX, tax_total),
+            (_LABELED_TOT, grand),
+        ):
+            mm = pattern.search(out)
+            if mm:
+                out = (out[:mm.start(1)]
+                       + _fmt_like(mm.group(1), value)
+                       + out[mm.end(1):])
+        # line-level tax column: nudge largest so sum == labeled tax
+        tax_rows = [(pos, t) for pos, _, _, t in rows if t]
+        delta_t = tax_total - sum(_num(t) or 0 for _, t in tax_rows)
+        if tax_rows and delta_t:
+            pos, tok = max(tax_rows, key=lambda x: _num(x[1]) or 0)
+            out = _replace_token_at(
+                out, pos, tok, _fmt_like(tok, (_num(tok) or 0) + delta_t))
+    return out
+
 
 def scrub(text: str) -> str:
+    # Static maps first: originals -> fakes everywhere (VAT-invoice amounts
+    # get anonymized a second time by the scaler below — still consistent).
     for k, v in {**REAL, **MONEY, **DATES}.items():
         text = text.replace(k, v)
+    if _VAT_MARK.search(text):
+        # The scaler rewrites every remaining money token by one ratio and
+        # re-derives the labeled triple — keeps sub+tax==total and
+        # sum(lines)==subtotal. Applying MONEY afterwards instead would
+        # corrupt scaled tokens that collide with original keys.
+        text = scramble_vat(text)
     # generic: any remaining 10-11 digit MST-like run -> fake
     text = re.sub(r"\b01\d{8}\b", lambda m: fake_mst(m.group(0)), text)
     return text
 
-manifest = []
-for p in SRC:
-    name = os.path.basename(p)
-    if name.startswith("z777"):  # scanned, no text layer
-        manifest.append({"file": name, "skipped": "no text layer (scan)"})
-        continue
-    reader = PdfReader(p)
-    raw = "\n".join(pg.extract_text() or "" for pg in reader.pages)
-    clean = scrub(raw)
-    out_name = name.replace(".pdf", ".txt").replace(" ", "_")
-    with open(os.path.join(OUT, out_name), "w") as f:
-        f.write(clean)
-    manifest.append({
-        "file": name, "fixture": out_name, "pages": len(reader.pages),
-        "sha256": hashlib.sha256(clean.encode()).hexdigest()[:16],
-    })
 
-with open(os.path.join(OUT, "_manifest.json"), "w") as f:
-    json.dump(manifest, f, indent=2, ensure_ascii=False)
+def _leak_tokens() -> set[str]:
+    """Every original token, plus its digits-only form — catches the same
+    value written with different separators (1018172029 vs 101-817-2029)."""
+    toks = set()
+    for k in {**REAL, **MONEY, **DATES}:
+        toks.add(k)
+        # separator-variant coverage only for pure-digit keys — a normalized
+        # form of a text/date key collides inside unrelated digit runs
+        if k.isdigit() and len(k) >= 8:
+            toks.add(re.sub(r"\D", "", k))
+    return toks
 
-# leak check: flag only real tokens present in BOTH raw input and output
-leak_tokens = ["0201311125", "0109451201", "0106825508", "108190571640",
-               "BẢO TIÊN", "BAO TIEN", "BAOTIEN", "HẢI ĐĂNG", "HAI DANG",
-               "Ningbo", "NINGBO", "MEIDE", "Kim Khánh", "CI-0420",
-               "HVWH26041037", "638.280", "638,280", "05218566",
-               "Nguyễn Thị Trang", "0939444350", "0912780431",
-               "LÊ THÁNH TÔNG", "0813178744", "39402014040019973"]
-leaks = []
-for p in SRC:
-    name = os.path.basename(p)
-    if name.startswith("z777"):
-        continue
-    raw = "\n".join(pg.extract_text() or "" for pg in PdfReader(p).pages)
-    out_name = name.replace(".pdf", ".txt").replace(" ", "_")
-    out_path = os.path.join(OUT, out_name)
-    if not os.path.exists(out_path):
-        continue
-    t = open(out_path).read()
-    for tok in leak_tokens:
-        if tok in raw and tok in t:
-            leaks.append((out_name, tok))
-print("leaks:", leaks or "NONE")
-print("files:", len(os.listdir(OUT)))
+
+def main() -> None:
+    src = sorted(glob.glob(os.path.join(SRC_DIR, "*.pdf")))
+    if not src:
+        sys.exit(f"no source PDFs under {SRC_DIR!r} — refusing to touch {OUT}")
+    os.makedirs(OUT, exist_ok=True)
+
+    raws, cleaned = {}, {}
+    manifest = []
+    for p in src:
+        name = os.path.basename(p)
+        if name.startswith("z777"):  # scanned, no text layer
+            manifest.append({"file": name, "skipped": "no text layer (scan)"})
+            continue
+        raw = "\n".join(pg.extract_text() or "" for pg in PdfReader(p).pages)
+        clean = scrub(raw)
+        out_name = name.replace(".pdf", ".txt").replace(" ", "_")
+        with open(os.path.join(OUT, out_name), "w") as f:
+            f.write(clean)
+        raws[out_name], cleaned[out_name] = raw, clean
+        manifest.append({
+            "file": name, "fixture": out_name,
+            "pages": len(PdfReader(p).pages),
+            "sha256": hashlib.sha256(clean.encode()).hexdigest()[:16],
+        })
+    if not cleaned:
+        sys.exit("no PDFs produced text — manifest left untouched")
+
+    # leak check: flag a token only when the ORIGINAL raw text carried it —
+    # fake_mst/fake_money can generate strings equal to tokens that were
+    # never in this doc set (collision ≠ leak). Digit-normalized compare
+    # catches the same value written with different separators.
+    toks = _leak_tokens()
+    leaks = []
+    for name, clean in cleaned.items():
+        raw = raws[name]
+        raw_digits = re.sub(r"\D", "", raw)
+        clean_digits = re.sub(r"\D", "", clean)
+        for tok in toks:
+            if tok.isdigit() and len(tok) >= 8:
+                # pure-digit keys (accounts, MSTs): separator variants count
+                digits = re.sub(r"\D", "", tok)
+                if digits in raw_digits and digits in clean_digits:
+                    leaks.append((name, f"{tok} (digits-normalized)"))
+                continue
+            if "." in tok or "," in tok:
+                # money-shaped tokens: standalone occurrences only — a bare
+                # substring match trips inside longer digit runs
+                pat = re.compile(
+                    r"(?<![\d.,])" + re.escape(tok) + r"(?![\d.,])"
+                )
+                if pat.search(raw) and pat.search(clean):
+                    leaks.append((name, tok))
+            elif tok in raw and tok in clean:
+                leaks.append((name, tok))
+    if leaks:
+        print("LEAKS — fixtures rejected:", leaks)
+        sys.exit(1)
+
+    with open(os.path.join(OUT, "_manifest.json"), "w") as f:
+        json.dump(manifest, f, indent=2, ensure_ascii=False)
+    print("leaks: NONE")
+    print("files:", len(os.listdir(OUT)))
+
+
+if __name__ == "__main__":
+    main()

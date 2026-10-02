@@ -86,7 +86,7 @@ QtyCurr
 Print Date : 2026-03-20 13:30:28
 Bank Information
 Chủ tài khoản  : CÔNG TY TNHH VẬN TẢI MẪU A 
-Số tài khoản    : 101-817-2029  (VND)
+Số tài khoản    : 999-000-0001  (VND)
 Tên ngân hàng: Ngân hàng TMCP Ngoại Thương Việt Nam – Chi nhánh Thanh Xuân 
 Sub Total
 Total
