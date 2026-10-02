@@ -395,6 +395,17 @@ class SqliteStore:
             raise KernelError(f"unknown decision {decision_id!r}")
         return self._row_to_decision(row)
 
+    def list_decisions(self, workrun_id: str) -> list[HumanDecision]:
+        return [
+            self._row_to_decision(row)
+            for row in self._conn.execute(
+                "SELECT decision_id, workrun_id, prompt, options_json, status,"
+                " decided_by, answer, created_at, decided_at FROM decisions"
+                " WHERE workrun_id=? ORDER BY created_at",
+                (workrun_id,),
+            )
+        ]
+
     def list_pending_decisions(self, workrun_id: str) -> list[HumanDecision]:
         return [
             self._row_to_decision(row)
