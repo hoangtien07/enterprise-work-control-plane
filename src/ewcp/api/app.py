@@ -253,6 +253,19 @@ def create_app(
             "ingest_errors": [],
             "skipped": [],
         }
+        decided = next(
+            (
+                d
+                for d in store.list_decisions(run.workrun_id)
+                if d.status is DecisionStatus.DECIDED
+            ),
+            None,
+        )
+        if decided is not None:
+            view["decision"] = {
+                "answer": decided.answer,
+                "decided_by": decided.decided_by,
+            }
         p = _summary_path(run.task.task_id)
         if p.is_file():
             try:

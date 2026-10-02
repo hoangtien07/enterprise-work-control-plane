@@ -451,6 +451,23 @@ def test_ingest_errors_surfaced(keyed_client):
     assert "ingest_errors" in got and "skipped" in got
 
 
+def test_decision_surfaced_on_run_view(keyed_client):
+    h = {"X-Api-Key": "k-a"}
+    wid = _post_run_keyed(keyed_client, "k-a").json()["workrun_id"]
+    keyed_client.post(
+        f"/workruns/{wid}/decisions", headers=h,
+        json={"decided_by": "boss@cty.vn", "answer": "reject"},
+    )
+    got = keyed_client.get(f"/workruns/{wid}", headers=h).json()
+    assert got["decision"] == {"answer": "reject",
+                             "decided_by": "boss@cty.vn"}
+    # a second decision is still refused — the surfaced state is final
+    assert keyed_client.post(
+        f"/workruns/{wid}/decisions", headers=h,
+        json={"decided_by": "boss@cty.vn", "answer": "approve"},
+    ).status_code == 409
+
+
 def test_index_serves_demo_ui(client):
     r = client.get("/")
     assert r.status_code == 200

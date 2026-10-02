@@ -30,11 +30,13 @@
   .pill.verified{background:#123524;color:var(--ok)}
   .pill.candidate_complete{background:#3a2f10;color:var(--warn)}
   .pill.failed{background:#3a1515;color:var(--bad)}
+  .pill.approve{background:#123524;color:var(--ok)}
+  .pill.reject,.pill.request_changes{background:#3a1515;color:var(--bad)}
   .pill.other{background:#1c2733;color:var(--acc)}
   .mono{font-family:ui-monospace,monospace;font-size:12px;word-break:break-all}
   .err{color:var(--bad);font-size:13px;margin-top:8px;white-space:pre-wrap}
   .info{color:var(--mut);font-size:13px;margin-top:8px}
-  a{color:var(--acc)}
+  a{color:var(--acc);cursor:pointer}
   .run{cursor:pointer}
   .run:hover{background:#1a2129}
   .hidden{display:none}
@@ -51,7 +53,7 @@
   <div class="card">
     <h2>Đăng nhập</h2>
     <div class="row">
-      <div><label>API key (tenant)</label><input id="apikey" placeholder="vd: demo-key" autocomplete="off"></div>
+      <div><label>API key (tenant) — để trống nếu dev-mode: nhập tenant id</label><input id="apikey" placeholder="vd: demo-key" autocomplete="off"></div>
       <div><label>Người duyệt (email/tên)</label><input id="decidedby" placeholder="ketoan@cty.vn"></div>
     </div>
     <div class="info" id="who"></div>
@@ -98,9 +100,14 @@
 <script>
 const $ = id => document.getElementById(id);
 const KEY = () => $('apikey').value.trim();
-const hdr = () => ({'X-Api-Key': KEY()});
-$('apikey').value = localStorage.getItem('ewcp_key') || '';
-$('decidedby').value = localStorage.getItem('ewcp_by') || '';
+// dev-mode (no keys configured server-side): the same input claims a
+// tenant id; 'demo' when empty. Server ignores it when keys exist.
+const TENANT = () => KEY() || 'demo';
+const hdr = () => KEY() ? {'X-Api-Key': KEY()} : {};
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// sessionStorage — key must not outlive the tab on shared devices
+$('apikey').value = sessionStorage.getItem('ewcp_key') || '';
+$('decidedby').value = sessionStorage.getItem('ewcp_by') || '';
 let current = null;
 
 async function api(path, opts = {}) {
@@ -114,15 +121,25 @@ async function api(path, opts = {}) {
 }
 
 function pill(s) {
-  const cls = {verified:'verified',candidate_complete:'candidate_complete',failed:'failed'}[s] || 'other';
-  return `<span class="pill ${cls}">${s}</span>`;
+  const cls = {verified:'verified',candidate_complete:'candidate_complete',failed:'failed',PASS:'verified',approve:'approve',reject:'reject',request_changes:'reject'}[s] || 'other';
+  return `<span class="pill ${cls}">${esc(s)}</span>`;
+}
+
+async function downloadDeliverable(wid, did, ev) {
+  ev.preventDefault(); ev.stopPropagation();
+  const rr = await api(`/workruns/${wid}/deliverables/${did}`);
+  const blob = await rr.blob();
+  const u = URL.createObjectURL(blob);
+  const t = document.createElement('a'); t.href = u;
+  t.download = rr.headers.get('content-disposition')?.match(/filename="?([^";]+)/)?.[1] || did;
+  t.click();
 }
 
 async function loadRuns() {
-  localStorage.setItem('ewcp_key', KEY());
+  sessionStorage.setItem('ewcp_key', KEY());
   try {
-    const runs = await (await api('/workruns')).json();
-    $('who').textContent = 'Tenant đăng nhập thành công — ' + (runs[0]?.tenant_id || 'chưa có run nào');
+    const runs = await (await api('/workruns?tenant_id=' + encodeURIComponent(TENANT()))).json();
+    $('who').textContent = 'Tenant đăng nhập thành công — ' + esc(runs[0]?.tenant_id || TENANT());
     $('runsBody').innerHTML = '';
     $('runsEmpty').style.display = runs.length ? 'none' : 'block';
     $('runsTbl').classList.toggle('hidden', !runs.length);
@@ -130,11 +147,13 @@ async function loadRuns() {
       const tr = document.createElement('tr');
       tr.className = 'run';
       tr.innerHTML = `<td>${pill(r.status)}</td>
-        <td class="mono">${r.workrun_id.slice(0,8)}…</td>
-        <td>${r.counts ? r.counts.invoices + ' / ' + r.counts.book_rows : '—'}</td>
+        <td class="mono">${esc(r.workrun_id.slice(0,8))}…</td>
+        <td>${r.counts ? esc(r.counts.invoices) + ' / ' + esc(r.counts.book_rows) : '—'}</td>
         <td>${(r.ingest_errors||[]).length + (r.skipped||[]).length}</td>
-        <td>${r.deliverables.map(d => `<a href="/workruns/${r.workrun_id}/deliverables/${d.deliverable_id}" data-keyed> ${d.kind}</a>`).join('<br>')}</td>`;
+        <td>${r.deliverables.map(d => `<a data-wid="${esc(r.workrun_id)}" data-did="${esc(d.deliverable_id)}" href="#">${esc(d.kind)}</a>`).join('<br>')}</td>`;
       tr.onclick = e => { if (!e.target.closest('a')) openRun(r.workrun_id); };
+      tr.querySelectorAll('a[data-did]').forEach(a =>
+        a.addEventListener('click', ev => downloadDeliverable(a.dataset.wid, a.dataset.did, ev)));
       $('runsBody').appendChild(tr);
     }
   } catch (e) { $('who').textContent = 'Lỗi: ' + e.message; }
@@ -144,21 +163,21 @@ async function openRun(wid) {
   current = wid;
   const r = await (await api('/workruns/' + wid)).json();
   $('detail').classList.remove('hidden');
-  const errs = [...(r.ingest_errors||[]), ...(r.skipped||[]).map(s=>'skipped: '+s)];
+  const errs = [...(r.ingest_errors||[]), ...(r.skipped||[]).map(s=>'skipped: '+s)].map(esc);
+  const decided = r.decision ? `<tr><th>Đã quyết định</th><td>${pill(r.decision.answer)} bởi ${esc(r.decision.decided_by)}</td></tr>` : '';
   $('detBody').innerHTML = `
     <table><tr><th>Trạng thái</th><td>${pill(r.status)}</td></tr>
-    <tr><th>WorkRun</th><td class="mono">${r.workrun_id}</td></tr>
-    ${r.error ? `<tr><th>Lỗi</th><td class="err">${r.error}</td></tr>` : ''}
+    <tr><th>WorkRun</th><td class="mono">${esc(r.workrun_id)}</td></tr>
+    ${decided}
+    ${r.error ? `<tr><th>Lỗi</th><td class="err">${esc(r.error)}</td></tr>` : ''}
     ${errs.length ? `<tr><th>Ingest</th><td>${errs.join('<br>')}</td></tr>` : ''}
-    <tr><th>Deliverables</th><td>${r.deliverables.map(d => `<a class="dl" data-did="${d.deliverable_id}" href="#">${d.kind} (${d.sha256.slice(0,10)}…)</a>`).join('<br>')}</td></tr></table>`;
-  document.querySelectorAll('.dl').forEach(a => a.onclick = async ev => {
-    ev.preventDefault();
-    const rr = await api(`/workruns/${wid}/deliverables/${a.dataset.did}`);
-    const blob = await rr.blob();
-    const u = URL.createObjectURL(blob);
-    const t = document.createElement('a'); t.href = u; t.download = rr.headers.get('content-disposition')?.match(/filename="?([^";]+)/)?.[1] || a.dataset.did; t.click();
-  });
-  $('btnApprove').disabled = $('btnReject').disabled = r.status !== 'candidate_complete';
+    <tr><th>Deliverables</th><td>${r.deliverables.map(d => `<a class="dl" data-did="${esc(d.deliverable_id)}" href="#">${esc(d.kind)} (${esc(d.sha256.slice(0,10))}…)</a>`).join('<br>')}</td></tr></table>`;
+  document.querySelectorAll('.dl').forEach(a =>
+    a.addEventListener('click', ev => downloadDeliverable(wid, a.dataset.did, ev)));
+  // decided decision is final — server 409s a second one, so the UI
+  // must not invite it
+  const actionable = r.status === 'candidate_complete' && !r.decision;
+  $('btnApprove').disabled = $('btnReject').disabled = !actionable;
   try {
     const m = await (await api(`/workruns/${wid}/manifest`)).json();
     showManifest(m);
@@ -168,12 +187,13 @@ async function openRun(wid) {
 function showManifest(m) {
   $('manifest').classList.remove('hidden');
   $('mfHash').textContent = 'manifest_hash: ' + m.manifest_hash;
-  $('mfBody').innerHTML = m.checks.map(c => `<tr><td>${c.name}</td><td>${pill(c.result)}</td><td class="mono">${c.detail||''}</td><td class="mono">${c.validator_ref}</td></tr>`).join('');
+  $('mfBody').innerHTML = m.checks.map(c => `<tr><td>${esc(c.name)}</td><td>${pill(c.result)}</td><td class="mono">${esc(c.detail||'')}</td><td class="mono">${esc(c.validator_ref)}</td></tr>`).join('');
 }
 
 $('btnRun').onclick = async () => {
   $('runErr').textContent = '';
   const fd = new FormData();
+  fd.append('tenant_id', TENANT());
   fd.append('mst_doanh_nghiep', $('mst').value.trim());
   fd.append('ky', $('ky').value.trim());
   fd.append('invoices_zip', $('zip').files[0] || new Blob());
@@ -192,13 +212,13 @@ $('apikey').onchange = loadRuns;
 $('btnApprove').onclick = () => decide('approve');
 $('btnReject').onclick = () => decide('reject');
 async function decide(answer) {
-  localStorage.setItem('ewcp_by', $('decidedby').value.trim());
+  sessionStorage.setItem('ewcp_by', $('decidedby').value.trim());
   $('detErr').textContent = '';
   try {
-    const r = await (await api(`/workruns/${current}/decisions`, {
+    await api(`/workruns/${current}/decisions`, {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({decided_by: $('decidedby').value.trim() || 'demo', answer})
-    })).json();
+    });
     await loadRuns(); openRun(current);
   } catch (e) { $('detErr').textContent = e.message; }
 }
