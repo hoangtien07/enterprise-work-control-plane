@@ -64,6 +64,8 @@ from ewcp.outcomes.invoice_recon.spec import SPEC, build_checks
 from ewcp.runtime.deterministic import DeterministicExecutor
 
 _DOC_SUFFIXES = {".xml", ".pdf", ".txt"}
+# headroom for multipart boundaries/headers when pre-checking Content-Length
+_MULTIPART_OVERHEAD = 1024 * 1024
 
 
 class DecisionIn(BaseModel):
@@ -140,6 +142,7 @@ def create_app(
     max_books_bytes: int = 10 * 1024 * 1024,
     max_zip_entries: int = 1000,
     max_unpacked_bytes: int = 200 * 1024 * 1024,
+    require_auth: bool | None = None,
 ) -> FastAPI:
     store_dir = Path(store_dir)
     work_dir = Path(work_dir)
@@ -147,11 +150,22 @@ def create_app(
     store = SqliteStore(store_dir / "runs.db")
     if tenant_keys is None:
         tenant_keys = _tenant_keys_from_env()
+    if require_auth is None:
+        require_auth = os.environ.get("EWCP_REQUIRE_AUTH", "").lower() in {
+            "1", "true", "yes",
+        }
+    if require_auth and not tenant_keys:
+        # a keyed deploy with a forgotten env would silently run fully
+        # open — refuse to boot instead
+        raise RuntimeError(
+            "require_auth is set but no tenant keys are configured"
+        )
 
     outcomes = OutcomeRegistry()
     outcomes.register(SPEC)
-    registry = ExecutorRegistry()
-    engine = WorkRunEngine(registry, outcomes=outcomes, store=store)
+    engine = WorkRunEngine(
+        ExecutorRegistry(), outcomes=outcomes, store=store
+    )
 
     app = FastAPI(title="EWCP intake", version="0.2")
     # pipelines hold ingest/recon context needed to build close() checks;
@@ -159,10 +173,15 @@ def create_app(
     app.state.pipelines = {}
 
     # key_func param must be named `request` — slowapi inspects the
-    # signature to decide whether to pass it
+    # signature to decide whether to pass it. Only *valid* keys get a
+    # per-key bucket — bogus/rotating keys share the client-IP bucket,
+    # so they can't mint fresh quotas to brute-force or bypass limits.
     limiter = Limiter(
-        key_func=lambda request: request.headers.get("x-api-key")
-        or get_remote_address(request),
+        key_func=lambda request: (
+            request.headers.get("x-api-key")
+            if request.headers.get("x-api-key") in tenant_keys
+            else get_remote_address(request)
+        ),
         default_limits=[rate_limit],
     )
     app.state.limiter = limiter
@@ -295,6 +314,59 @@ def create_app(
             raise HTTPException(
                 422, "tenant_id required when no api keys are configured"
             )
+        # cheap pre-check before multipart parsing spools the body
+        cl = request.headers.get("content-length")
+        try:
+            if cl is not None and int(cl) > (
+                max_zip_bytes + max_books_bytes + _MULTIPART_OVERHEAD
+            ):
+                raise HTTPException(
+                    413, "request body exceeds upload caps"
+                )
+        except ValueError:
+            pass
+
+        # validate everything before touching disk — a rejected upload
+        # must leave no orphaned input files behind
+        zbytes = await invoices_zip.read(max_zip_bytes + 1)
+        if len(zbytes) > max_zip_bytes:
+            raise HTTPException(
+                413, f"invoices_zip exceeds {max_zip_bytes} bytes"
+            )
+        bbytes = await books.read(max_books_bytes + 1)
+        if len(bbytes) > max_books_bytes:
+            raise HTTPException(413, f"books exceeds {max_books_bytes} bytes")
+        try:
+            z = zipfile.ZipFile(io.BytesIO(zbytes))
+        except zipfile.BadZipFile as exc:
+            raise HTTPException(400, f"invoices_zip: not a zip ({exc})")
+        with z:
+            infos = [
+                i for i in z.infolist() if not i.filename.endswith("/")
+            ]
+            if len(infos) > max_zip_entries:
+                raise HTTPException(
+                    413,
+                    f"invoices_zip has {len(infos)} entries "
+                    f"> cap {max_zip_entries}",
+                )
+            if sum(i.file_size for i in infos) > max_unpacked_bytes:
+                raise HTTPException(
+                    413, "invoices_zip uncompressed size exceeds cap"
+                )
+            doc_entries = [
+                n for n in z.namelist()
+                if not n.endswith("/")
+                and Path(n).suffix.lower() in _DOC_SUFFIXES
+            ]
+            if not doc_entries:
+                raise HTTPException(
+                    400, "invoices_zip: no .xml/.pdf/.txt invoices inside"
+                )
+            # read payloads into memory before any writes — caps already
+            # bound the total so the transient footprint is bounded
+            payloads = [(n, z.read(n)) for n in doc_entries]
+
         task = TaskRequest(
             intent=f"Đối soát hóa đơn kỳ {ky}",
             mode=TaskMode.GOVERNED_OUTCOME,
@@ -305,48 +377,10 @@ def create_app(
         run_input = work_dir / task.task_id / "input"
         inv_dir = run_input / "invoices"
         inv_dir.mkdir(parents=True)
-
-        zbytes = await invoices_zip.read(max_zip_bytes + 1)
-        if len(zbytes) > max_zip_bytes:
-            raise HTTPException(
-                413, f"invoices_zip exceeds {max_zip_bytes} bytes"
-            )
-        try:
-            with zipfile.ZipFile(io.BytesIO(zbytes)) as z:
-                infos = [
-                    i for i in z.infolist() if not i.filename.endswith("/")
-                ]
-                if len(infos) > max_zip_entries:
-                    raise HTTPException(
-                        413,
-                        f"invoices_zip has {len(infos)} entries "
-                        f"> cap {max_zip_entries}",
-                    )
-                if sum(i.file_size for i in infos) > max_unpacked_bytes:
-                    raise HTTPException(
-                        413, "invoices_zip uncompressed size exceeds cap"
-                    )
-                # index-prefixed basenames — two archive entries sharing a
-                # basename must not overwrite each other
-                i = 0
-                for name in z.namelist():
-                    if name.endswith("/"):
-                        continue
-                    base = Path(name).name
-                    if Path(base).suffix.lower() not in _DOC_SUFFIXES:
-                        continue
-                    (inv_dir / f"{i:04d}-{base}").write_bytes(z.read(name))
-                    i += 1
-        except zipfile.BadZipFile as exc:
-            raise HTTPException(400, f"invoices_zip: not a zip ({exc})")
-        if not any(inv_dir.iterdir()):
-            raise HTTPException(
-                400, "invoices_zip: no .xml/.pdf/.txt invoices inside"
-            )
-
-        bbytes = await books.read(max_books_bytes + 1)
-        if len(bbytes) > max_books_bytes:
-            raise HTTPException(413, f"books exceeds {max_books_bytes} bytes")
+        # index-prefixed basenames — two archive entries sharing a
+        # basename must not overwrite each other
+        for i, (name, data) in enumerate(payloads):
+            (inv_dir / f"{i:04d}-{Path(name).name}").write_bytes(data)
         books_path = run_input / "books.csv"
         books_path.write_bytes(bbytes)
 
@@ -358,11 +392,18 @@ def create_app(
             gateway=CapabilityGateway(),
             grant=_grant(task, pipeline),
         )
-        registry.register(ExecutionStrategy.DETERMINISTIC, executor)
+        # per-request registry + engine — mutating a shared registry here
+        # lets a concurrent upload replace this request's executor before
+        # its engine.run dispatches (cross-wired runs/artifacts)
+        req_registry = ExecutorRegistry()
+        req_registry.register(ExecutionStrategy.DETERMINISTIC, executor)
+        req_engine = WorkRunEngine(
+            req_registry, outcomes=outcomes, store=store
+        )
         try:
             # worker thread — ingest/recon CPU must not stall the loop
             run = await run_in_threadpool(
-                engine.run, task, ExecutionStrategy.DETERMINISTIC
+                req_engine.run, task, ExecutionStrategy.DETERMINISTIC
             )
         except Exception as exc:
             raise HTTPException(
@@ -474,9 +515,11 @@ def create_app(
         manifests go with the run — deletion is a tenant action, not an
         audit escape hatch (tenant credentials are required to reach it)."""
         run = _load_scoped(workrun_id, request)
+        # files first, rows second — if removal fails the run still
+        # exists so the delete can be retried (no silent orphans)
+        shutil.rmtree(work_dir / run.task.task_id)
         store.delete_run(workrun_id)
         app.state.pipelines.pop(workrun_id, None)
-        shutil.rmtree(work_dir / run.task.task_id, ignore_errors=True)
         return Response(status_code=204)
 
     return app
