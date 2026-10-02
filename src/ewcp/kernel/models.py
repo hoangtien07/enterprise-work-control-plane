@@ -11,8 +11,12 @@ import uuid
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import Enum
+from typing import TYPE_CHECKING
 
 from .errors import InvalidTransition
+
+if TYPE_CHECKING:
+    from .evidence import EvidenceBundle, ExecutionReceipt
 
 
 class TaskMode(Enum):
@@ -79,6 +83,9 @@ class WorkRun:
     workrun_id: str = field(default_factory=lambda: f"wr-{uuid.uuid4().hex[:12]}")
     _status: TaskStatus = TaskStatus.RECEIVED
     attempts: list[Attempt] = field(default_factory=list)
+    receipt: "ExecutionReceipt | None" = None
+    deliverables: list["Deliverable"] = field(default_factory=list)
+    bundle: "EvidenceBundle | None" = None
 
     @property
     def status(self) -> TaskStatus:

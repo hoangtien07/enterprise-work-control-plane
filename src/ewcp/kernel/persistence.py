@@ -26,10 +26,17 @@ from pathlib import Path
 from typing import Any
 
 from .errors import CapabilityDenied, KernelError
-from .evidence import CheckResult, StateCheck, VerificationManifest
+from .evidence import (
+    CheckResult,
+    EvidenceBundle,
+    ExecutionReceipt,
+    StateCheck,
+    VerificationManifest,
+)
 from .models import (
     Attempt,
     DecisionStatus,
+    Deliverable,
     HumanDecision,
     SpendEntry,
     TaskMode,
@@ -44,7 +51,13 @@ CREATE TABLE IF NOT EXISTS workruns (
     tenant_id TEXT NOT NULL,
     task_json TEXT NOT NULL,
     status TEXT NOT NULL,
+    receipt_json TEXT,
+    deliverables_json TEXT,
     updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bundles (
+    workrun_id TEXT PRIMARY KEY,
+    bundle_json TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS attempts (
     workrun_id TEXT NOT NULL,
@@ -131,6 +144,59 @@ def _checks_from_json(raw: str) -> tuple[StateCheck, ...]:
     )
 
 
+def _receipt_to_json(receipt: ExecutionReceipt | None) -> str | None:
+    if receipt is None:
+        return None
+    return json.dumps(
+        {"attempt_id": receipt.attempt_id, "events": receipt.events}
+    )
+
+
+def _receipt_from_json(raw: str | None) -> ExecutionReceipt | None:
+    if raw is None:
+        return None
+    d = json.loads(raw)
+    return ExecutionReceipt(attempt_id=d["attempt_id"], events=d["events"])
+
+
+def _deliverables_to_json(deliverables: list[Deliverable]) -> str:
+    return json.dumps(
+        [
+            [d.deliverable_id, d.sha256, d.kind, d.uri]
+            for d in deliverables
+        ]
+    )
+
+
+def _deliverables_from_json(raw: str | None) -> list[Deliverable]:
+    if not raw:
+        return []
+    return [
+        Deliverable(deliverable_id=r[0], sha256=r[1], kind=r[2], uri=r[3])
+        for r in json.loads(raw)
+    ]
+
+
+def _bundle_to_json(bundle: EvidenceBundle) -> str:
+    return json.dumps(
+        {
+            "receipt": json.loads(_receipt_to_json(bundle.receipt)),
+            "deliverable_ids": bundle.deliverable_ids,
+            "traces": bundle.traces,
+        },
+        sort_keys=True,
+    )
+
+
+def _bundle_from_json(raw: str) -> EvidenceBundle:
+    d = json.loads(raw)
+    return EvidenceBundle(
+        receipt=_receipt_from_json(json.dumps(d["receipt"])),
+        deliverable_ids=d["deliverable_ids"],
+        traces=d["traces"],
+    )
+
+
 class SqliteStore:
     """Recoverable entity store. One connection, one writer thread per
     instance — serialization lives in the gateway's keyed locks, not here."""
@@ -149,13 +215,16 @@ class SqliteStore:
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT OR REPLACE INTO workruns"
-                " (workrun_id, tenant_id, task_json, status, updated_at)"
-                " VALUES (?,?,?,?,?)",
+                " (workrun_id, tenant_id, task_json, status, receipt_json,"
+                "  deliverables_json, updated_at)"
+                " VALUES (?,?,?,?,?,?,?)",
                 (
                     run.workrun_id,
                     run.task.tenant_id,
                     _task_to_json(run.task),
                     run.status.value,
+                    _receipt_to_json(run.receipt),
+                    _deliverables_to_json(run.deliverables),
                     time.time(),
                 ),
             )
@@ -173,7 +242,8 @@ class SqliteStore:
 
     def load_run(self, workrun_id: str) -> WorkRun:
         row = self._conn.execute(
-            "SELECT task_json, status FROM workruns WHERE workrun_id=?",
+            "SELECT task_json, status, receipt_json, deliverables_json"
+            " FROM workruns WHERE workrun_id=?",
             (workrun_id,),
         ).fetchone()
         if row is None:
@@ -182,6 +252,8 @@ class SqliteStore:
             task=_task_from_json(row[0]),
             workrun_id=workrun_id,
             _status=TaskStatus(row[1]),
+            receipt=_receipt_from_json(row[2]),
+            deliverables=_deliverables_from_json(row[3]),
         )
         run.attempts.extend(
             Attempt(attempt_id=a_id, seq=seq, status=TaskStatus(st))
@@ -203,6 +275,25 @@ class SqliteStore:
                 (tenant_id,),
             )
         ]
+
+    # --- EvidenceBundle ---
+
+    def save_bundle(self, bundle: EvidenceBundle, workrun_id: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO bundles (workrun_id, bundle_json)"
+                " VALUES (?,?)",
+                (workrun_id, _bundle_to_json(bundle)),
+            )
+
+    def load_bundle(self, workrun_id: str) -> EvidenceBundle:
+        row = self._conn.execute(
+            "SELECT bundle_json FROM bundles WHERE workrun_id=?",
+            (workrun_id,),
+        ).fetchone()
+        if row is None:
+            raise KernelError(f"no bundle for workrun {workrun_id!r}")
+        return _bundle_from_json(row[0])
 
     # --- VerificationManifest ---
 

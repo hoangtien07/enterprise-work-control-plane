@@ -12,7 +12,12 @@ executor that raises leaves the run FAILED (M-C).
 
 from __future__ import annotations
 
-from .evidence import StateCheck, VerificationManifest
+from .evidence import (
+    EvidenceBundle,
+    ExecutionReceipt,
+    StateCheck,
+    VerificationManifest,
+)
 from .errors import (
     CandidateCompletionOnly,
     KernelError,
@@ -42,24 +47,44 @@ class WorkRunEngine:
         return list(self._runs)
 
     def run(self, task: TaskRequest, strategy: ExecutionStrategy) -> WorkRun:
-        """Execute one attempt via the strategy's executor."""
+        """Execute one attempt via the strategy's executor.
+
+        The engine authors the attempt's ExecutionReceipt — kernel-observed
+        events (dispatch, signal, terminal, throw), never executor
+        self-report. Executors may declare Deliverables via the completion
+        signal; close() assembles the EvidenceBundle."""
         if task.mode is TaskMode.GOVERNED_OUTCOME:
             self._require_outcome(task.outcome_type)  # boundary check (M-A)
         run = WorkRun(task=task)
         attempt = run.start_attempt()
         executor = self._registry.dispatch(strategy)  # UnregisteredStrategy if absent
+        receipt = ExecutionReceipt(attempt_id=attempt.attempt_id)
+        run.receipt = receipt
+        receipt.events.append(
+            {"type": "dispatch", "strategy": strategy.value, "seq": attempt.seq}
+        )
 
-        def candidate_complete() -> None:
+        def candidate_complete(deliverables: tuple = ()) -> None:
             # An executor may *signal* completion; it cannot *close* the run.
             attempt.status = TaskStatus.CANDIDATE_COMPLETE
             if run.status is TaskStatus.RUNNING:
                 run._transition(TaskStatus.CANDIDATE_COMPLETE)
+            run.deliverables.extend(deliverables)
+            receipt.events.append(
+                {"type": "candidate_signal", "deliverables": len(run.deliverables)}
+            )
 
         try:
             status = executor.execute(task, candidate_complete)
-        except Exception:
+        except Exception as exc:
+            receipt.events.append(
+                {"type": "throw", "error": type(exc).__name__}
+            )
             attempt.status = TaskStatus.FAILED
             run._transition(TaskStatus.FAILED)
+            receipt.events.append(
+                {"type": "terminal", "status": run.status.value}
+            )
             self._runs.append(run)
             self._persist(run)
             raise
@@ -71,6 +96,7 @@ class WorkRunEngine:
             run._transition(status)  # terminal beats candidate signal
         elif run.status is not TaskStatus.CANDIDATE_COMPLETE:
             run._transition(status)
+        receipt.events.append({"type": "terminal", "status": run.status.value})
         self._runs.append(run)
         self._persist(run)
         return run
@@ -96,6 +122,13 @@ class WorkRunEngine:
                 )
         manifest = VerificationManifest.seal(run.workrun_id, checks)
         run._transition(TaskStatus.VERIFIED)
+        run.bundle = EvidenceBundle(
+            receipt=run.receipt
+            if run.receipt is not None
+            else ExecutionReceipt(attempt_id=run.attempts[-1].attempt_id),
+            deliverable_ids=[d.deliverable_id for d in run.deliverables],
+            traces=[manifest.manifest_hash],
+        )
         self._persist(run, manifest=manifest)
         return manifest
 
@@ -113,6 +146,8 @@ class WorkRunEngine:
         self._store.save_run(run)
         if manifest is not None:
             self._store.save_manifest(manifest)
+        if run.bundle is not None:
+            self._store.save_bundle(run.bundle, run.workrun_id)
 
     def _require_outcome(self, outcome_type: str | None):
         if self._outcomes is None:
