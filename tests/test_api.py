@@ -451,6 +451,30 @@ def test_ingest_errors_surfaced(keyed_client):
     assert "ingest_errors" in got and "skipped" in got
 
 
+def test_retention_sweep_on_run(tmp_path):
+    """retention_days=0 → every prior run is swept on the next POST."""
+    app = create_app(
+        store_dir=tmp_path / "store",
+        work_dir=tmp_path / "work",
+        tenant_keys=KEYS,
+        retention_days=0,
+    )
+    c = TestClient(app)
+    wid1 = _post_run_keyed(c, "k-a").json()["workrun_id"]
+    _post_run_keyed(c, "k-a")
+    h = {"X-Api-Key": "k-a"}
+    assert c.get(f"/workruns/{wid1}", headers=h).status_code == 404
+    # negative disables sweeping entirely
+    app2 = create_app(
+        store_dir=tmp_path / "s2", work_dir=tmp_path / "w2",
+        tenant_keys=KEYS, retention_days=-1,
+    )
+    c2 = TestClient(app2)
+    wid2 = _post_run_keyed(c2, "k-a").json()["workrun_id"]
+    _post_run_keyed(c2, "k-a")
+    assert c2.get(f"/workruns/{wid2}", headers=h).status_code == 200
+
+
 def test_decision_surfaced_on_run_view(keyed_client):
     h = {"X-Api-Key": "k-a"}
     wid = _post_run_keyed(keyed_client, "k-a").json()["workrun_id"]

@@ -9,8 +9,10 @@ PORT = "8080"
 EWCP_STORE_DIR = "/data/store"
 EWCP_WORK_DIR = "/data/work"
 EWCP_TENANT_KEYS = '{"ewcp-demo-7f3a": "demo"}'
+EWCP_REQUIRE_AUTH = "1"
+EWCP_RETENTION_DAYS = "7"
 
-[mounts]
+[[mounts]]
 source = "ewcp_data"
 destination = "/data"
 

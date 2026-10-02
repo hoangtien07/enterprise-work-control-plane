@@ -431,6 +431,17 @@ class SqliteStore:
                     (workrun_id,),
                 )
 
+    def stale_runs(self, cutoff_epoch: float) -> list[tuple[str, str]]:
+        """Runs last updated before `cutoff_epoch` as (workrun_id,
+        task_id) pairs — for retention sweeps that remove artifacts
+        first and rows second."""
+        with self._lock:
+            return self._conn.execute(
+                "SELECT workrun_id, json_extract(task_json,'$.task_id')"
+                " FROM workruns WHERE updated_at < ?",
+                (cutoff_epoch,),
+            ).fetchall()
+
 
 class FileCAS:
     """Filesystem content-addressed store, partitioned per tenant.

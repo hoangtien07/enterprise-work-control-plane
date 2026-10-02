@@ -30,6 +30,7 @@ import io
 import json
 import os
 import shutil
+import time
 import zipfile
 from pathlib import Path
 
@@ -142,6 +143,7 @@ def create_app(
     max_books_bytes: int = 10 * 1024 * 1024,
     max_zip_entries: int = 1000,
     max_unpacked_bytes: int = 200 * 1024 * 1024,
+    retention_days: int | None = None,
     require_auth: bool | None = None,
 ) -> FastAPI:
     store_dir = Path(store_dir)
@@ -160,6 +162,8 @@ def create_app(
         raise RuntimeError(
             "require_auth is set but no tenant keys are configured"
         )
+    if retention_days is None:
+        retention_days = int(os.environ.get("EWCP_RETENTION_DAYS", "30"))
 
     outcomes = OutcomeRegistry()
     outcomes.register(SPEC)
@@ -333,6 +337,20 @@ def create_app(
             raise HTTPException(
                 422, "tenant_id required when no api keys are configured"
             )
+        if retention_days >= 0:
+            # demo/public instances have no operator to empty the volume —
+            # sweep runs past retention so uploads can never fill the disk.
+            # artifacts first, rows second: a removal failure keeps the run
+            # deletable on the next sweep instead of orphaning its files
+            cutoff = time.time() - retention_days * 86400
+            for wid, tid in store.stale_runs(cutoff):
+                try:
+                    shutil.rmtree(work_dir / tid)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    continue
+                store.delete_run(wid)
         # cheap pre-check before multipart parsing spools the body
         cl = request.headers.get("content-length")
         try:
