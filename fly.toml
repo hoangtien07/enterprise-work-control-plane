@@ -1,0 +1,22 @@
+# Fly.io config for the public demo (PR #9 condition: eval-only, keys on).
+# Tenant gate key lives in [env] — demo-grade credential, rotate by editing
+# here and redeploying; real customer secrets belong in `fly secrets`.
+app = "ewcp-demo"
+primary_region = "sin"
+
+[env]
+PORT = "8080"
+EWCP_STORE_DIR = "/data/store"
+EWCP_WORK_DIR = "/data/work"
+EWCP_TENANT_KEYS = '{"ewcp-demo-7f3a": "demo"}'
+
+[mounts]
+source = "ewcp_data"
+destination = "/data"
+
+[http_service]
+internal_port = 8080
+force_https = true
+auto_stop_machines = "off"
+auto_start_machines = true
+min_machines_running = 1
