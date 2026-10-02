@@ -80,7 +80,43 @@ tích hợp thêm tính năng cho vbse / 4. Cứ làm đi không hỏi /
   amend); OCR scan vẫn non-goal. Đã ẩn danh →
   `fixtures/recon/real_anonymized/`.
 
+## Founder answers 2026-10-02 (batch 2 — demo pivot + code strategy)
+
+Verbatim founder: "1. data khách thật lên cloud vendor giai đoạn đầu
+không phải data nhạy cảm / 2. hãy tìm chiến lược code phù hợp, không để
+AI tự vẽ tính năng. Cái tôi cần là sự ổn định và độ trưởng thành, không
+vẽ lại bánh xe, được phép copy thoải mái…" + "bỏ qua các skill độc hại,
+bỏ qua zalo bot, phần định giá sản phẩm cũng không phải chưa có sẵn
+trong opensource… council chuyên gia để tìm kiếm đủ data để kết luận
+phần đầu chúng ta cần clone những repo hoặc kết hợp những gì".
+
+- **Q5-amend-2 — non-sensitive data lên cloud được phép giai đoạn đầu.**
+  Data khách thật KHÔNG nhạy cảm (theo đánh giá founder) được phép lên
+  cloud vendor ở giai đoạn đầu; data nhạy cảm vẫn giữ boundary "không
+  rời tenant" của Q5. Phân loại sensitive/non-sensitive = quyết định
+  của founder per tenant, ghi ở `DataExportPolicy`/tenant config.
+- **Q12-amend-2 — maturity-first.** Founder siết thêm: ưu tiên ổn định
+  + độ trưởng thành; copy OSS thoải mái trong phạm vi license; feature
+  mới phải map về spec/decision, không AI tự vẽ. Hệ quả: rule R1–R5
+  trong `docs/strategy/DEPENDENCY_STRATEGY.md` là binding.
+- **Q13 — clone-council verdict = KERNEL-THIN + DEPS** (không fork
+  platform nào làm base). Sau verify ~30 repo: governed-layer
+  (verify-end-state + sealed evidence + per-run grants + VN-domain)
+  không repo OSS nào mở — mọi vendor giữ closed/EE; commodity adopt
+  deps. OpenClaw = reference patterns only (founder bỏ qua skill-độc-hại
+  và Zalo bot — hai lý do đó không còn là reject-drivers; reject đứng
+  trên stack/ontology/CVEs). Chi tiết:
+  `docs/reviews/dependency-council-2026-10/`.
+- **Mở — C2 Odoo-module path**: chỉ kích hoạt nếu founder chủ động
+  pivot installed base sang DN-dùng-Odoo (LGPL cho phép module
+  proprietary). Không chọn mặc định.
+- **Mở — DBOS spike S3**: durable-exec dep candidate (MIT, SQLite
+  default) — cần spike kill-9 recovery trước adopt; nếu không spike,
+  cụm 3 kernel-council build custom.
+
 ## Trạng thái
 
-Tất cả 11 câu: QUYẾT ĐỊNH. Batch 2026-10-02: 5 mục trên QUYẾT ĐỊNH.
-Mục còn mở nằm trong `docs/NEXT.md` (execution queue), không nằm ở đây.
+Tất cả 11 câu: QUYẾT ĐỊNH. Batch 2026-10-02: 5 mục đầu QUYẾT ĐỊNH;
+batch 2: Q5-amend-2 + Q12-amend-2 + Q13 QUYẾT ĐỊNH, C2 + DBOS-spike
+MỞ (chờ founder). Mục còn mở nằm trong `docs/NEXT.md` (execution
+queue), không nằm ở đây.
