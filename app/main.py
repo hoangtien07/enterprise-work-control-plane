@@ -1,7 +1,7 @@
-"""Deploy entrypoint — `uvicorn main:app`.
+"""Deploy entrypoint — `uvicorn app.main:app`.
 
 Dirs and tenant keys come from env (see fly.toml); local defaults keep
-`uvicorn main:app` working out of the box in dev mode (no keys).
+`uvicorn app.main:app` working out of the box in dev mode (no keys).
 """
 import os
 
