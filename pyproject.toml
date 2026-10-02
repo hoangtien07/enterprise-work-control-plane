@@ -7,7 +7,7 @@ name = "ewcp"
 version = "0.0.1"
 description = "Enterprise Work Control Plane — execution agent for business work with governed outcomes"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["pypdf>=6,<7"]
 
 [project.scripts]
 ewcp = "ewcp.cli:main"
