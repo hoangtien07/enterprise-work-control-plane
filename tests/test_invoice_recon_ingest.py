@@ -1,0 +1,163 @@
+"""Ingest tests — XML NĐ123, PDF text-layer, books CSV.
+
+Parser contract (skill add-ingest-parser): canonical output only, errors
+carry filename+location, no silent row drops.
+"""
+import csv
+import hashlib
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from ewcp.outcomes.invoice_recon.ingest.books import parse_books_csv
+from ewcp.outcomes.invoice_recon.ingest.classify import DocType, classify
+from ewcp.outcomes.invoice_recon.ingest.pdf_parser import parse_pdf_text
+from ewcp.outcomes.invoice_recon.ingest.xml_parser import parse_invoice_xml
+
+FIX = Path(__file__).parent.parent / "fixtures" / "recon"
+REAL = FIX / "real_anonymized"
+
+
+def _sha(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+# ---- XML -----------------------------------------------------------------
+
+def test_xml_parse_fields():
+    inv = parse_invoice_xml(FIX / "invoices" / "inv_001.xml")
+    assert inv.seller.mst == "0100000001"
+    assert inv.buyer.mst == "0300000001"
+    assert inv.serial == "1C25TAA" and inv.number == "0000101"
+    assert inv.date == "2025-09-05"
+    assert inv.subtotal == Decimal("1000000")
+    assert inv.tax == Decimal("100000") and inv.total == Decimal("1100000")
+    assert len(inv.lines) == 1 and inv.lines[0].amount == Decimal("1000000")
+    assert inv.source_sha256 == _sha(FIX / "invoices" / "inv_001.xml")
+
+
+def test_xml_malformed_reports_filename(tmp_path):
+    bad = tmp_path / "broken.xml"
+    bad.write_text("<HDon><DLHDon><TTChung>")  # unclosed
+    with pytest.raises(Exception) as exc:
+        parse_invoice_xml(bad)
+    assert "broken.xml" in str(exc.value)
+
+
+def test_xml_missing_required_field(tmp_path):
+    f = tmp_path / "nomst.xml"
+    f.write_text(
+        "<HDon><DLHDon><TTChung><SHDon>1</SHDon>"
+        "<NgayLap>2025-09-01</NgayLap></TTChung>"
+        "<NBan><Ten>X</Ten></NBan><NMua/><LHHDon/>"
+        "<TToan><TgTCThue>1</TgTCThue><TgTThue>0</TgTThue>"
+        "<TgTTTBSo>1</TgTTTBSo></TToan></DLHDon></HDon>"
+    )
+    with pytest.raises(Exception) as exc:
+        parse_invoice_xml(f)
+    assert "nomst.xml" in str(exc.value)
+
+
+# ---- doc-type classifier ---------------------------------------------------
+
+@pytest.mark.parametrize(
+    "fname,expected",
+    [
+        ("00007870.txt", DocType.VAT_INVOICE),
+        ("63947.txt", DocType.VAT_INVOICE),
+        ("DEBIT.txt", DocType.DEBIT_NOTE),
+        ("ANA26040150.txt", DocType.ARRIVAL_NOTICE),
+        ("CI_空运.txt", DocType.COMMERCIAL_INVOICE),
+        ("PKL_空运.txt", DocType.PACKING_LIST),
+        ("HVWH26041037_HAWB_MANIFEST.txt", DocType.MANIFEST),
+        ("ToKhaiHQ7N_QDTQ_108190571640.txt", DocType.CUSTOMS_DECL),
+    ],
+)
+def test_classify_real_docs(fname, expected):
+    text = (REAL / fname).read_text()
+    assert classify(text) is expected
+
+
+# ---- PDF text-layer parser -------------------------------------------------
+
+def test_pdf_vat_invoice_63947():
+    text = (REAL / "63947.txt").read_text()
+    doc = parse_pdf_text(text, source_file="63947.pdf", sha256="x" * 64)
+    assert doc.doc_type is DocType.VAT_INVOICE
+    inv = doc.invoice
+    # anonymized fixture values (script xáo số hiệu + số tiền)
+    assert inv.serial == "1K26TAC" and inv.number == "70001"
+    assert inv.date == "2026-04-28"
+    assert inv.seller.mst.isdigit() and len(inv.seller.mst) >= 10
+    assert inv.buyer.mst == "0912345601"
+    assert inv.subtotal == Decimal("380000")
+    assert inv.tax == Decimal("30400") and inv.total == Decimal("410000")
+    assert inv.currency == "VND"
+
+
+def test_pdf_vat_invoice_00007870():
+    text = (REAL / "00007870.txt").read_text()
+    doc = parse_pdf_text(text, source_file="00007870.pdf", sha256="x" * 64)
+    assert doc.doc_type is DocType.VAT_INVOICE
+    inv = doc.invoice
+    assert inv.seller.mst == "0912345602"
+    assert inv.buyer.mst == "0912345601"  # labeled MST, not the phone number
+    assert inv.date == "2026-03-05"  # anonymized
+    assert inv.total > 0
+
+
+def test_pdf_debit_note_fields():
+    text = (REAL / "DEBIT.txt").read_text()
+    doc = parse_pdf_text(text, source_file="DEBIT.pdf", sha256="x" * 64)
+    assert doc.doc_type is DocType.DEBIT_NOTE
+    inv = doc.invoice
+    assert inv.number  # debit note number extracted
+    assert inv.total > 0
+
+
+def test_pdf_supporting_doc_not_recon():
+    text = (REAL / "PKL_空运.txt").read_text()
+    doc = parse_pdf_text(text, source_file="PKL.pdf", sha256="x" * 64)
+    assert doc.doc_type is DocType.PACKING_LIST
+    assert doc.invoice is None
+
+
+def test_pdf_no_text_layer_flags():
+    doc = parse_pdf_text("", source_file="scan.pdf", sha256="x" * 64)
+    assert doc.doc_type is DocType.UNKNOWN and doc.invoice is None
+    assert doc.errors
+
+
+# ---- books CSV -------------------------------------------------------------
+
+def test_books_parse():
+    with open(FIX / "books" / "misa_export.csv") as f:
+        entries = parse_books_csv(f, source_file="misa_export.csv")
+    assert len(entries) == 6
+    e = entries[0]
+    assert e.mst_vendor == "0100000001" and e.number == "0000101"
+    assert e.total == Decimal("1100000") and e.date == "2025-09-05"
+
+
+def test_books_header_aliases(tmp_path):
+    f = tmp_path / "alt.csv"
+    f.write_text(
+        "stt,mst,so hoa don,serial,ngay,truoc thue,vat,tong,note\n"
+        "1,0100000001,0000101,1C25TAA,2025-09-05,1000000,100000,1100000,x\n"
+    )
+    with open(f) as fh:
+        entries = parse_books_csv(fh, source_file="alt.csv")
+    assert len(entries) == 1 and entries[0].number == "0000101"
+
+
+def test_books_bad_row_reported(tmp_path):
+    f = tmp_path / "bad.csv"
+    f.write_text(
+        "stt,mst_ncc,so_hd,ky_hieu,ngay_hd,tien_hang,tien_thue,tong_tien,ghi_chu\n"
+        "1,0100000001,0000101,1C25TAA,not-a-date,abc,def,ghi,row bad\n"
+    )
+    with open(f) as fh:
+        with pytest.raises(Exception) as exc:
+            parse_books_csv(fh, source_file="bad.csv")
+    assert "bad.csv" in str(exc.value)
