@@ -120,3 +120,19 @@ Tất cả 11 câu: QUYẾT ĐỊNH. Batch 2026-10-02: 5 mục đầu QUYẾT Đ
 batch 2: Q5-amend-2 + Q12-amend-2 + Q13 QUYẾT ĐỊNH, C2 + DBOS-spike
 MỞ (chờ founder). Mục còn mở nằm trong `docs/NEXT.md` (execution
 queue), không nằm ở đây.
+
+## Batch 3 — demo phase (founder, 2026-10-02)
+
+- **Q14 — license gate tạm waived cho demo nội bộ.** Founder:
+  "nếu đã opensource thì tạm bỏ qua lisence, triển khai demo để
+  chứng minh dự án khả thi đã". Demo chạy nội bộ/trên infra riêng
+  không cấu thành phát hành → rule R3 (AGPL/SSPL/SUL…) không chặn
+  việc *chạy* component cho demo. **Giới hạn**: waiver chỉ áp cho
+  giai đoạn demo; trước khi ship cho khách, mọi dependency/copy
+  phải lại qua R3 — vùng ảnh hưởng ghi trong
+  `DEPENDENCY_STRATEGY.md` (các hàng rejected-vì-license không tự
+  động được un-reject; chỉ là không chặn demo).
+- **Q15 — deploy demo public.** Demo cloud lên public URL (tenant
+  api-key + caps + rate limit + delete, PR #11) để founder đưa
+  khách thử. TLS ở layer infra. Đây là eval-demo; exit criteria
+  "khách muốn data thật" → dedicated instance (PR #9 điều kiện 5).
