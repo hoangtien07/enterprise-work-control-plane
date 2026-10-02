@@ -451,6 +451,12 @@ def test_ingest_errors_surfaced(keyed_client):
     assert "ingest_errors" in got and "skipped" in got
 
 
+def test_index_serves_demo_ui(client):
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "EWCP" in r.text and "invoice" not in r.headers["content-type"]
+
+
 def test_rate_limit(tmp_path):
     app = create_app(
         store_dir=tmp_path / "store",

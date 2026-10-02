@@ -188,6 +188,12 @@ def create_app(
     app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
     app.add_middleware(SlowAPIMiddleware)
 
+    @app.get("/", include_in_schema=False)
+    def index():
+        return FileResponse(
+            Path(__file__).parent / "static" / "index.html"
+        )
+
     def _auth_tenant(request: Request) -> str | None:
         """Authenticated tenant from X-Api-Key; None in dev mode (no keys
         configured) where callers claim tenant_id themselves."""
