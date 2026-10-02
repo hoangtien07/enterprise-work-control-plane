@@ -1,0 +1,100 @@
+112 PVG 00001111 HAWB NO.: SAMP26040001
+ Shipper's Name and Address Shipper's Account Number  NOT NEGOTIABLE
+SHANGHAI SAMPLE TECHNOLOGY CO.,LTD
+RM 1001-5,NO.218 DIEYUAN ROAD,SHOUNAN STREET,YINZHOU 
+DIST.,SAMPLEPORT CITY,CHINA
+ Air Waybill
+ Issued by
+SHENZHEN SAMPLE FREIGHT CO.,LTD.
+ Copies 1, 2 and 3 of this Air Waybill are originals and have the same validity.
+ Consignee's Name and Address Consignee's Account Number
+It is agreed that the goods described herein are accepted in apparent good order and condition (except as noted) 
+for  carriage  SUBJECT  TO  THE  CONDITIONS  OF  CONTRACT  ON  THE   REVERSE  HEREOF.  ALL  GOODS  MAY  BE 
+CARRIED  BY  ANY  OTHER  MEANS  INCLUDING  ROAD  OR  ANY  OTHER  CARRIER  UNLESS  SPECIFIC  CONTRARY 
+INSTRUCTIONS  ARE  GIVEN  HEREON  BY  THE  SHIPPER,  AND  SHIPPER  AGREES  THAT  THE  SHIPMENT  MAY  BE 
+CARRIED  VIA  INTERMEDIATE  STOPPING  PLACES  WHICH  THE  CARRIER  DEEMS  APPROPRIATE.  THE  SHIPPER'S 
+ATTENTION IS DRAWN TO THE NOTICE CONCERNING CARRIER'S LIMITATION OF LIABILITY. Shipper may increase 
+such limitation of liability by declaring a higher value for carriage and paying a supplemental charge if required.
+MAU X INDUSTRIAL COMPANY LIMITED
+ADDRESS: KENH GIANG INDUSTRIAL ZONE, LUU KIEM WARD, HAI 
+PHONG CITY, VIETNAM
+MS. XUAN +84 990000002 
+EMAIL: INFO@MAUX.COM.VN
+ISSUING Carrier's Agent Name and City  Accountion Information
+ FREIGHT COLLECT
+ Agent's IATA Code  Account No.
+ Airport of Departure (Addr. of First Carrier) and Requested Routing
+SHANGHAI 
+ To  By First Carrier Routing and Destination  to  by  to  by Currency CHGS WT/VAL Other Declared Value for Carriage Declared Value for CustomsCode PPD COLL PPD COLL
+HAN CK USD cc cc N.V.D AS PER INV.
+Airport of Destination Flight/Date Amount of Insurance INSURANCE - If Carrier offers insurance,  and such insurance is requested in accordance  with 
+the  conditions  thereof,  indicate  amount  to  be  insured  in  figures  in  box  marked  "Amount  of 
+Insurance."HANOI XX999/24APR XXX
+ Handling Information
+No of 
+Pieces 
+RCP
+Gross kg  Rate Class Chargeable      
+Weight Rate   Charge Total Nature and Quantity of Goods                   
+(incl. Dimensions or Volume)Weight lb Commodity Item No.
+7 89.0 K 100.0 AS ARRANGED 
+SWING HANDLE LOCK
+208-9701.00-01150,L1150, 
+DIRAK
+MKN-F3-402-00,COPPER
+CONNECTING ROD,RUIDAHUI
+DIM: 128*14*12*2
+86*14*12*2/38*29*20*2
+32*28*12*1
+VOL:  0.127 CBM
+Prepaid Weight Charge Collect  Other Charges
+AS ARRANGED 
+Valuation Charge
+Tax
+Total other Charges Due Agent Shipper  certifies  that  the  particulars  on  the  face  hereof  are  correct  and  that  insofar  as  any  part  of  the  consignment  contains  dangerous  goods, 
+such part is properly described by name and is in proper condition for carriage by air according to the applicable Dangerous Goods Regulations.
+Total other Charges Due Carrier
+AS ARRANGED 
+Signature of Shipper or his Agent
+Total Prepaid Total Collect
+AS ARRANGED 
+Currency Conversion Rates CC Charges in Dest. Currency
+Executed on (date) at (place) SHANGHAISignature of Issuing Carrier or its A
+For Carrier's Use only Charges at Destination Total Collect Charges
+SAMP26040001at Destination
+2026/4/24
+AIR CARGO MANIFEST
+FLIGHT NO. / DATE: XX999/24APR DESTINATION： HANOI
+MAWB NO. Pkg(s) Weight(KG) Shipper Name and Address Consignee Name and Address Nature of goods
+999-00001111 7 89.00 SHEN ZHEN HARVEST INT'L FREIGHT 
+CO.,LTD.
+RM 821 8TH FLOOR,LOGISTICS  
+BUILDING,BAO AN INT'T AIRPORT, 
+SHENZHEN,CHINA
+T:86-755-2777 0792 
+USCI9990000006L
+MAU A GLOBAL LOGISTICS COMPANY 
+LIMITED
+86 TRAN TU BINH STREET, NGHIA DO 
+WARD, HA NOI, VIET NAM
+MR HUYN
+CUS1HAN@HDGLOG.VN  
++84 9990000010
+CONSOLIDATION
+HAWB NO. Pkg(s) Weight(KG) Shipper Name and Address Consignee Name and Address Nature of goods
+SAMP26040001 7 89.00 SAMPLEPORT SAMPLE INDUSTRIAL 
+TECHNOLOGY CO.,LTD
+RM 1001-5,NO.218 DIEYUAN 
+ROAD,SHOUNAN STREET,YINZHOU 
+DIST.,SAMPLEPORT CITY,CHINA
+MAU X INDUSTRIAL COMPANY LIMITED
+ADDRESS: KENH GIANG INDUSTRIAL ZONE, 
+LUU KIEM WARD, HAI PHONG CITY, 
+VIETNAM
+MS. XUAN +84 990000002 
+EMAIL: INFO@MAUX.COM.VN
+SWING HANDLE LOCK
+208-9701.00-01150,L1150, DIRAK
+MKN-F3-402-00,COPPER
+CONNECTING ROD,RUIDAHUI
+TOTAL 7 89.00 

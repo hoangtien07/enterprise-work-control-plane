@@ -1,0 +1,126 @@
+:
+200,000
+410,000
+410,000
+610,000
+610,000
+0
+15,000
+15,000
+15,000
+Total 
+(VND)
+200,000
+610,000
+22.40
+410,000
+410,000
+600,000
+600,000
+0
+Amount (VND):
+Amount ($):
+7 PACKAGE
+89.000 KGS
+0.000
+VAT(VND)
+15,000
+Ex-Rate
+1.00
+Print User : Nguyễn Văn Mẫu
+G/Weight
+CBM
+Container
+Commercial Inv.
+CI-0000-SX
+Amount 
+(VND)
+:
+:
+:
+VND
+0.60
+Grand Total (VND):
+Total ($)
+7.40
+7.40
+14.80
+14.80
+22.40
+22.40
+190,000
+:
+:
+:
+14.80Sub Total Phí chi hộ 0.00
+14.801 70001
+VND SHEET
+CONTTERMINAL HANDLING 
+CHARGE (70001) 410,000 0.00
+6.80Sub Total Phí dịch vụ
+*Phí chi hộ
+0.60
+CUSTOMS SUPERVISOR 
+CHARGE 190,000 190,000
+Invoice: HINV260500001
+*Phí dịch vụ
+6.80 0.601 00007001
+Customs Date
+2026-03-15
+2026-03-10
+HA NOI
+HA NOI
+Amount ($) VAT($)
+M B/L No
+E.T.A
+P.O.D
+Delivery
+Tax No
+0912345604
+Customs No
+Unit
+1/1
+21.30
+21.30
+QtyCurr
+Print Date : 2026-03-20 13:30:28
+Bank Information
+Chủ tài khoản  : CÔNG TY TNHH VẬN TẢI MẪU A 
+Số tài khoản    : 101-817-2029  (VND)
+Tên ngân hàng: Ngân hàng TMCP Ngoại Thương Việt Nam – Chi nhánh Thanh Xuân 
+Sub Total
+Total
+Chín trăm sáu mươi hai nghìn, hai trăm tám mươi đồng chẵn.
+0.60
+Fare Name Unit 
+Price
+MAU A LOGISTICS COMPANY LIMITED
+Số 1 phố Mẫu, phường Mẫu, Thành phố Mẫu, Việt Nam
+HJOB26042233
+HINV260500001
+CỤM CÔNG NGHIỆP KÊNH GIANG, PHƯỜNG LƯU KIẾM, TP HẢI PHÒNG, VIỆT NAM
+PUDONG
+CK0287 / 24APR
+CÔNG TY TNHH SẢN XUẤT MẪU X
+Billing Date
+Work Order
+:
+2026-05-01
+HWO26042557
+Package
+Remark:
+:
+P.O.L
+VSL / VOY
+:
+:
+Invoice
+Job No
+Address
+DEBIT NOTE
+:
+:
+:
+E.T.D :
+House B/L
+Customer

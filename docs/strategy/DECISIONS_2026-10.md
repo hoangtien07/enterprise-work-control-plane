@@ -55,7 +55,32 @@ hệ quả. Thay đổi các mục này = decision mới, sửa ở đây.
   audit ≥1 falsifier kích hoạt hoặc mâu thuẫn bị bắt, ghi vào PR
   (counter trong PR description). Mục tiêu chống inventory-v2 (T22).
 
+## Founder answers 2026-10-02 (trả lời batch câu hỏi M-0.5 → M-1)
+
+Verbatim founder (ruasky): "1. Clone features tôi đang hiểu là phải
+code lại từ đầu. Tại sao không phải là chọn repo base? / 2. Data test
+trong đính kèm / 3. Làm invoice trước rồi build sản phẩm cụ thể mới
+tích hợp thêm tính năng cho vbse / 4. Cứ làm đi không hỏi /
+5. M1 thiết kế"
+
+- **Q12-resolved (base strategy)**: clone features = copy pattern đã
+  proven implement trên kiến trúc riêng + commodity components qua
+  library — không adopt/fork base repo. Founder đã hiểu khác niệm này
+  (code lại từ đầu ≠ clone features); giải thích đã gửi, không còn
+  tranh luận. Kernel + governed layer vẫn custom.
+- **Invoice-first → VBSE sau**: build invoice_recon outcome pack trước;
+  tính năng VBSE (đối soát back-office, báo cáo) tích hợp sau khi sản
+  phẩm cụ thể chạy được — không làm VBSE ngay.
+- **VBSE = autonomous**: "cứ làm đi không hỏi" cho VBSE work items.
+- **M-1 được duyệt**: DataExportPolicy thiết kế ở M-1 (không chốt trước).
+- **Data test = batch PDF thật** (đính kèm `108190571640 Ningbo.zip`):
+  11 file = hóa đơn GTGT PDF (bản thể hiện HĐĐT), debit note, CI/PKL
+  ngoại tệ, HAWB manifest, tờ khai HQ, hồ sơ thanh toán — **không có
+  XML**. Hệ quả: spec 001 ingest phải thêm path PDF text-layer (đã
+  amend); OCR scan vẫn non-goal. Đã ẩn danh →
+  `fixtures/recon/real_anonymized/`.
+
 ## Trạng thái
 
-Tất cả 11 câu: QUYẾT ĐỊNH. Không còn blocker founder cho M-0.5.
+Tất cả 11 câu: QUYẾT ĐỊNH. Batch 2026-10-02: 5 mục trên QUYẾT ĐỊNH.
 Mục còn mở nằm trong `docs/NEXT.md` (execution queue), không nằm ở đây.

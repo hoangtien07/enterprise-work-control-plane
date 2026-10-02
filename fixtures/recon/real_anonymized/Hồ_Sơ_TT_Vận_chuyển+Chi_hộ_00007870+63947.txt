@@ -1,0 +1,1117 @@
+:
+200,000
+410,000
+410,000
+610,000
+610,000
+0
+15,000
+15,000
+15,000
+Total 
+(VND)
+200,000
+610,000
+22.40
+410,000
+410,000
+600,000
+600,000
+0
+Amount (VND):
+Amount ($):
+7 PACKAGE
+89.000 KGS
+0.000
+VAT(VND)
+15,000
+Ex-Rate
+1.00
+Print User : Nguyễn Văn Mẫu
+G/Weight
+CBM
+Container
+Commercial Inv.
+CI-0000-SX
+Amount 
+(VND)
+:
+:
+:
+VND
+0.60
+Grand Total (VND):
+Total ($)
+7.40
+7.40
+14.80
+14.80
+22.40
+22.40
+190,000
+:
+:
+:
+14.80Sub Total Phí chi hộ 0.00
+14.801 70001
+VND SHEET
+CONTTERMINAL HANDLING 
+CHARGE (70001) 410,000 0.00
+6.80Sub Total Phí dịch vụ
+*Phí chi hộ
+0.60
+CUSTOMS SUPERVISOR 
+CHARGE 190,000 190,000
+Invoice: HINV260500001
+*Phí dịch vụ
+6.80 0.601 00007001
+Customs Date
+2026-03-15
+2026-03-10
+HA NOI
+HA NOI
+Amount ($) VAT($)
+M B/L No
+E.T.A
+P.O.D
+Delivery
+Tax No
+0912345604
+Customs No
+Unit
+1/1
+21.30
+21.30
+QtyCurr
+Print Date : 2026-03-20 13:30:28
+Bank Information
+Chủ tài khoản  : CÔNG TY TNHH VẬN TẢI MẪU A 
+Số tài khoản    : 101-817-2029  (VND)
+Tên ngân hàng: Ngân hàng TMCP Ngoại Thương Việt Nam – Chi nhánh Thanh Xuân 
+Sub Total
+Total
+Chín trăm sáu mươi hai nghìn, hai trăm tám mươi đồng chẵn.
+0.60
+Fare Name Unit 
+Price
+MAU A LOGISTICS COMPANY LIMITED
+Số 1 phố Mẫu, phường Mẫu, Thành phố Mẫu, Việt Nam
+HJOB26042233
+HINV260500001
+CỤM CÔNG NGHIỆP KÊNH GIANG, PHƯỜNG LƯU KIẾM, TP HẢI PHÒNG, VIỆT NAM
+PUDONG
+CK0287 / 24APR
+CÔNG TY TNHH SẢN XUẤT MẪU X
+Billing Date
+Work Order
+:
+2026-05-01
+HWO26042557
+Package
+Remark:
+:
+P.O.L
+VSL / VOY
+:
+:
+Invoice
+Job No
+Address
+DEBIT NOTE
+:
+:
+:
+E.T.D :
+House B/L
+Customer
+
+HÓA ĐƠN GIÁ TRỊ GIA TĂNG
+(VAT INVOICE)
+Ngày (day)  05  tháng (month)  03  năm (year)  2026
+Mã của Cơ quan thuế: 0011AABB22CC33DD44EE55FF66778899AA
+Đơn vị bán (Seller): CÔNG TY TNHH VẬN TẢI MẪU A
+Mã số thuế (Tax Code): 0912345602
+Địa chỉ (Address): Số 1 phố Mẫu, phường Mẫu, Thành phố Mẫu, Việt Nam
+Điện thoại (Tel): 0990000001
+Số tài khoản (Account No.): 9990000001 (VND); 9990000002 (USD) tại Ngân hàng TMCP Ngoại Thương
+Việt Nam – CN Thanh Xuân
+Họ tên người mua hàng (Buyer):
+Tên đơn vị (Co. name): CÔNG TY TNHH SẢN XUẤT MẪU X
+Mã số thuế (Tax Code): 0912345601
+Địa chỉ (Address): Khu CN Mẫu, Phường Mẫu, TP Mẫu, Việt Nam
+Hình thức thanh toán (Pay. method): Tiền mặt/Chuyển khoản
+Số tài khoản (Account No.):
+STT
+(No.)
+Tên hàng hóa, dịch vụ
+(Description)
+ĐVT
+(Unit)
+SL
+(Quantity)
+Đơn giá
+(Unit Price)
+Thành tiền
+(Amount)
+Thuế suất
+(Tax Rate)
+Tiền thuế
+(Tax Amount)
+1 2 3 4 5 6 = 4 x 5 7 8 = 6 x 7
+1 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+ Số Bill: SEC9990000007
+2 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+ Số Bill: SEC9990000008
+3 PHÍ HẢI QUAN GIÁM SÁT TỜ 1 190.000 190.000 8% 15.000
+ Số Bill: SAMP26040001
+4 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+ Số Bill: HVSZ26047642
+5 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+ Số Bill: HVSZ26050732
+6 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+ Số Bill: HVGZ26044232
+7 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+ Số Bill: HVGZ26051074
+8 PHÍ DỊCH VỤ KHAI BÁO HẢI
+QUAN LÔ 1 500.000 500.000 8% 40.000
+9 PHÍ DỊCH VỤ LÀM HÀNG LÔ 1 5.000.000 5.000.000 8% 400.000
+ Số Bill: 010526QDHPH2602895
+10 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+(Cần kiểm tra đối chiếu khi lập, giao, nhận hóa đơn)
+Giải pháp Hóa đơn Điện tử được cung cấp bởi Công ty Cổ phần Bkav - MST 0939444350 - ĐT 1900 545414 - http://ehoadon.vn
+Hóa đơn Điện tử (HĐĐT) được tra cứu trực tuyến tại http://tracuu.ehoadon.vn. Mã tra cứu HĐĐT này: TTMYBJQJZL6
+Mẫu số - Ký hiệu (Serial No.): 1C26THD
+Số (Invoice No.): 00007001
+HÓA ĐƠN GIÁ TRỊ GIA TĂNG
+(VAT INVOICE)
+Ngày (day)  05  tháng (month)  03  năm (year)  2026
+Mã của Cơ quan thuế: 0011AABB22CC33DD44EE55FF66778899AA
+Đơn vị bán (Seller): CÔNG TY TNHH VẬN TẢI MẪU A
+Mã số thuế (Tax Code): 0912345602
+Địa chỉ (Address): Số 1 phố Mẫu, phường Mẫu, Thành phố Mẫu, Việt Nam
+Điện thoại (Tel): 0990000001
+Số tài khoản (Account No.): 9990000001 (VND); 9990000002 (USD) tại Ngân hàng TMCP Ngoại Thương
+Việt Nam – CN Thanh Xuân
+Họ tên người mua hàng (Buyer):
+Tên đơn vị (Co. name): CÔNG TY TNHH SẢN XUẤT MẪU X
+Mã số thuế (Tax Code): 0912345601
+Địa chỉ (Address): Khu CN Mẫu, Phường Mẫu, TP Mẫu, Việt Nam
+Hình thức thanh toán (Pay. method): Tiền mặt/Chuyển khoản
+Số tài khoản (Account No.):
+STT
+(No.)
+Tên hàng hóa, dịch vụ
+(Description)
+ĐVT
+(Unit)
+SL
+(Quantity)
+Đơn giá
+(Unit Price)
+Thành tiền
+(Amount)
+Thuế suất
+(Tax Rate)
+Tiền thuế
+(Tax Amount)
+1 2 3 4 5 6 = 4 x 5 7 8 = 6 x 7
+ Số Bill: HVGZ26051715
+11 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+ Số Bill: HVSZ26054856
+12 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+ Số Bill: HVSZ26054295
+13 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+ Số Bill: HVSZ26054323
+14 PHÍ DỊCH VỤ LÀM HÀNG LÔ 1 4.000.000 4.000.000 8% 320.000
+ Số Bill: SEC9990000009
+15 PHÍ DỊCH VỤ KHAI BÁO HẢI
+QUAN TỜ 1 500.000 500.000 8% 40.000
+ Số Bill: HWO26052978
+16 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 190.000 190.000 8% 15.000
+ Số Bill: HVGZ26053995
+17
+PHÍ VẬN TẢI NỘI ĐỊA TUYẾN
+ĐƯỜNG MEDLOG MINH PHUONG
+→ LƯU KIẾM, HẢI PHÒNG →
+LẠCH HUYỆN (HICT)
+Biển kiểm soát phương tiện vận
+chuyển: 15H29771
+LÔ 1 2.700.000 2.700.000 8% 216.000
+ Số Bill: 9990000003
+(Cần kiểm tra đối chiếu khi lập, giao, nhận hóa đơn)
+Giải pháp Hóa đơn Điện tử được cung cấp bởi Công ty Cổ phần Bkav - MST 0939444350 - ĐT 1900 545414 - http://ehoadon.vn
+Hóa đơn Điện tử (HĐĐT) được tra cứu trực tuyến tại http://tracuu.ehoadon.vn. Mã tra cứu HĐĐT này: TTMYBJQJZL6
+Mẫu số - Ký hiệu (Serial No.): 1C26THD
+Số (Invoice No.): 00007001
+[Tiep theo trang truoc - Trang 2/3]
+HÓA ĐƠN GIÁ TRỊ GIA TĂNG
+(VAT INVOICE)
+Ngày (day)  05  tháng (month)  03  năm (year)  2026
+Mã của Cơ quan thuế: 0011AABB22CC33DD44EE55FF66778899AA
+Đơn vị bán (Seller): CÔNG TY TNHH VẬN TẢI MẪU A
+Mã số thuế (Tax Code): 0912345602
+Địa chỉ (Address): Số 1 phố Mẫu, phường Mẫu, Thành phố Mẫu, Việt Nam
+Điện thoại (Tel): 0990000001
+Số tài khoản (Account No.): 9990000001 (VND); 9990000002 (USD) tại Ngân hàng TMCP Ngoại Thương
+Việt Nam – CN Thanh Xuân
+Họ tên người mua hàng (Buyer):
+Tên đơn vị (Co. name): CÔNG TY TNHH SẢN XUẤT MẪU X
+Mã số thuế (Tax Code): 0912345601
+Địa chỉ (Address): Khu CN Mẫu, Phường Mẫu, TP Mẫu, Việt Nam
+Hình thức thanh toán (Pay. method): Tiền mặt/Chuyển khoản
+Số tài khoản (Account No.):
+STT
+(No.)
+Tên hàng hóa, dịch vụ
+(Description)
+ĐVT
+(Unit)
+SL
+(Quantity)
+Đơn giá
+(Unit Price)
+Thành tiền
+(Amount)
+Thuế suất
+(Tax Rate)
+Tiền thuế
+(Tax Amount)
+1 2 3 4 5 6 = 4 x 5 7 8 = 6 x 7
+ 
+Cộng tiền hàng (Sub total): 16.190.000
+Cộng tiền thuế GTGT (VAT amount): 1.304.000
+Tổng cộng tiền thanh toán (Total payment): 17.604.000
+Số tiền viết bằng chữ (Amount in words): Mười bảy triệu sáu trăm lẻ bốn nghìn đồng chẵn./.
+Người mua hàng (Buyer) Người bán hàng (Seller)
+Đã được ký điện tử bởi
+(Signed digitally by)
+CÔNG TY TNHH VẬN TẢI MẪU A
+Ngày ký: 02/06/2026
+(Cần kiểm tra đối chiếu khi lập, giao, nhận hóa đơn)
+Giải pháp Hóa đơn Điện tử được cung cấp bởi Công ty Cổ phần Bkav - MST 0939444350 - ĐT 1900 545414 - http://ehoadon.vn
+Hóa đơn Điện tử (HĐĐT) được tra cứu trực tuyến tại http://tracuu.ehoadon.vn. Mã tra cứu HĐĐT này: TTMYBJQJZL6
+Mẫu số - Ký hiệu (Serial No.): 1C26THD
+Số (Invoice No.): 00007001
+[Tiep theo trang truoc - Trang 3/3]
+Sân bay Mẫu, Xã Mẫu, Thành phố Mẫu, Việt Nam
+0912345603
+CONG TY TNHH SAN XUAT MAU X
+KHU CN MAU, PHUONG MAU, TP MAU, VIET NAM
+0912345601
+999-00001111  - SAMP26040001
+Trang 1/1
+CÔNG TY CP DỊCH VỤ MẪU B
+:
+:
+Ký hiệu (Serial) : 1K26TAC
+Số (No.): 70001
+:
+:
+:
+: : :
+:
+   Cộng tiền hàng (Total amount) : 380.000,00
+     Thuế suất GTGT (VAT rate) : 8% Tiền thuế GTGT (VAT amount) : 30.400,00
+ Tổng tiền thanh toán (Grand total) : 410.000,00
+     Bằng chữ (In words) : Sau tram ba muoi tam nghin hai tram tam muoi dong
+HÓA ĐƠN GIÁ TRỊ GIA TĂNG (VAT INVOICE)
+Ngày(date) 28 tháng(month) 04 năm(year) 2026
+(BẢN THỂ HIỆN CỦA HÓA ĐƠN ĐIỆN TỬ)
+(EINVOICE DISPLAY VERSION)
+STT
+(No.)
+Tên hàng hóa, dịch vụ
+(Description)
+Đơn vị tính
+(Unit)
+Số lượng
+(Quantity)
+Đơn giá
+(Unit price)
+Thành tiền
+(Amount)
+(1) (2) (3) (4) (5) (6) = (4) x (5)
+1 Dich vu doi voi hang thong thuong, buu kien KG 100,00 1.360,00 136.000,00
+2 Dich vu luu kho hang thong thuong, buu kien KG/NGAY 100,00 850,00 85.000,00
+3 Dich vu luu kho hang thong thuong, buu kien KG/NGAY 100,00 850,00 85.000,00
+4 Dich vu phat hang le HAWB 1,00 285.000,00 285.000,00
+ 
+Người mua hàng (Buyer) Người bán hàng (Seller)
+(Ký, ghi rõ họ tên)
+(Sign, full name)
+(Ký, ghi rõ họ tên)
+(Sign, full name)
+ 
+Địa chỉ (Address)
+Mã số thuế (Tax code)
+Tên khách hàng (Customer's name)
+Địa chỉ (Address)
+Mã số thuế (Tax code)
+CCCD (ID No.) Số hộ chiếu (Passport No.) Mã ĐVCQHVNSNN (Budget Relationship Unit Code)
+Số vận đơn (AWB)
+Mã nhận hóa đơn: CC648E164C tra cứu tại: http://acsv-tracuu.einvoice.com.vn
+(Cần kiểm tra, đối chiếu khi lập, giao nhận hóa đơn )
+Xuất bởi phần mềm EInvoice, Công ty TNHH Phát triển công nghệ Thái Sơn - MST: 0912780431 - www.einvoice.vn
+Signature Valid 
+Ký bởi: CÔNG TY CỔ PHẦN DỊCH VỤ HÀNG HÓA HÀNG
+KHÔNG VIỆT NAM
+Ký ngày: 28/04/2026
+<IMP>
+Số tờ khai /
+Số tờ khai tạm nhập tái xuất tương ứng
+Mã phân loại kiểm tra Mã loại hình
+Tên cơ quan Hải quan tiếp nhận tờ khai
+Ngày đăng ký Ngày thay đổi đăng ký
+Người nhập khẩu
+Số điện thoại
+Người ủy thác nhập khẩu
+Mã
+Tên
+Người xuất khẩu
+Mã
+Tên
+Mã nước
+Người ủy thác xuất khẩu
+Đại lý Hải quan Mã nhân viên Hải quan
+Số vận đơn Địa điểm lưu kho
+1 Địa điểm dỡ hàng
+2 Địa điểm xếp hàng
+3 Phương tiện vận chuyển
+4
+5 Ngày hàng đến
+Số lượng PK Ký hiệu và số hiệu
+Tổng trọng lượng hàng (Gross) KGM
+Số lượng container
+Số hóa đơn
+Số tiếp nhận hóa đơn điện tử
+Ngày phát hành
+Phương thức thanh toán
+Tổng trị giá tính thuế
+ - 
+Mã kết quả kiểm tra nội dung
+Giấy phép nhập khẩu
+1 - 2 - -
+4 - 5 -
+Mã phân loại khai trị giá
+Khai trị giá tổng hợp - -
+Các khoản điều chỉnh
+Phí vận chuyển
+Phí bảo hiểm
+Mã tên Trị giá khoản điều chỉnh
+1 - -
+2 - -
+3 - -
+4 - -
+5 - -
+Chi tiết khai trị giá
+1 Tổng tiền thuế phải nộp VND
+2 Số tiền bảo lãnh VND
+3 Tỷ giá tính thuế -
+4 -
+5 -
+6 Mã xác định thời hạn nộp thuế Người nộp thuế
+Mã lý do đề nghị BP Phân loại nộp thuế
+Tổng số dòng hàng của tờ khai
+0912345604 Số tờ khai đầu tiên
+28/04/2026 09:28:50 Thời hạn tái nhập/ tái xuất
+Tên Công Ty TNHH Công Nghiệp Mẫu X
+1 Mã số hàng hóa đại diện của tờ khai 8301
+1/6
+SHANGHAI SAMPLE TECHNOLOGY CO.,LTD
+Mã bộ phận xử lý tờ khai 00
+A12  1 [ 4 ]
+HQNOIBAI
+Mã 0912345601
+Mã bưu chính (+84)43
+Địa chỉ Cụm Công nghiệp Kênh Giang, Phường Lưu Kiếm, Thành phố Hải Phòng, Việt Nam.
+0990000006
+Mã bưu chính
+Địa chỉ
+RM 1001-5,NO.218 DIEYUAN ROAD SHOUNAN STREET, YINZHOU DIST.,
+SAMPLEPORT CITY, CHINA
+CN
+  
+01B1A03 CTCP DVHH HK ACSV
+SAMP26040001 VNHAN HA NOI
+CNPVG PUDONG
+CK0287/24APR
+15/03/2026
+7
+##9990000004##89
+Ngày được phép nhập kho đầu tiên
+Mã văn bản pháp quy khác MO        
+A - CI-0000-SX
+20/04/2026
+KC
+Tổng trị giá hóa đơn A - EXW - USD - 2.309
+71.943.270
+Tổng hệ số phân bổ trị giá 2.309
+3
+6
+ - 
+A - VND - 11.609.100
+D -  -  - 
+Mã phân loại Tổng hệ số phân bổ
+-
+-
+-
+-
+-
+24042026#&  Phương thức thanh toán TT.
+Tên sắc thuế Tổng tiền thuế Số dòng tổng
+N  Thuế NK 15.893.574 VND 4 23.644.379
+V  Thuế GTGT 7.750.805 VND 4
+  VND USD 26.130
+  VND
+  VND
+  VND D 1
+A
+Tổng số trang của tờ khai 6 4
+*0912345604*
+Tờ khai hàng hóa nhập khẩu (thông quan)
+<IMP>
+Số tờ khai /
+Số tờ khai tạm nhập tái xuất tương ứng
+Mã phân loại kiểm tra Mã loại hình
+Tên cơ quan Hải quan tiếp nhận tờ khai
+Ngày đăng ký
+Số đính kèm khai báo điện tử 1 2 3
+Phần ghi chú
+Số quản lý của nội bộ doanh nghiệp Số quản lý người sử dụng
+Phân loại chỉ thị của Hải quan
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+Mục thông báo của Hải quan
+Tên trưởng đơn vị Hải quan
+Ngày cấp phép
+Ngày hoàn thành kiểm tra
+Phân loại thẩm tra sau thông quan
+Ngày phê duyệt BP
+Ngày hoàn thành kiểm tra BP
+Số ngày mong đợi đến khi cấp phép nhập khẩu
+Tổng số tiền thuế chậm nộp
+Dành cho VAT hàng hóa đặc biệt
+Thời hạn cho phép vận chuyển bảo thuế (khởi hành)
+Thông tin trung chuyển 1 ~
+2 ~
+3 ~
+Địa điểm đích cho vận chuyển bảo thuế
+2/6
+Tờ khai hàng hóa nhập khẩu (thông quan)
+0912345604 Số tờ khai đầu tiên
+1 Mã số hàng hóa đại diện của tờ khai 8301A12  1 [ 4 ]
+HQNOIBAI Mã bộ phận xử lý tờ khai 00
+28/04/2026 09:28:50 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+ -  -  - 
+Hàng mới 100%.
+00159
+Ngày Tên Nội dung
+/  /
+/  /
+/  /
+/  /
+/  /
+/  /
+/  /
+/  /
+/  /
+/  /
+Trưởng Hải quan cửa khẩu sân bay quốc tế Nội Bài
+28/04/2026  13:45:32
+28/04/2026  09:28:50
+   /   /
+   /   /
+/  /
+/  / /  /
+/  / /  /
+Địa điểm Ngày đến Ngày khởi hành
+/  / /  /
+<IMP>
+Số tờ khai /
+Số tờ khai tạm nhập tái xuất tương ứng
+Mã phân loại kiểm tra Mã loại hình
+Tên cơ quan Hải quan tiếp nhận tờ khai
+Ngày đăng ký
+Mã số hàng hóa 83014090 Mã quản lý riêng Mã phân loại tái xác nhận giá
+Mô tả hàng hóa
+Số lượng (1) SET
+Số của mục khai khoản điều chỉnh                Số lượng (2) PCE 
+Trị giá hóa đơn Đơn giá hóa đơn USD SET 
+Thuế nhập khẩu
+Trị giá tính thuế(S) Trị giá tính thuế(M) -
+Số lượng tính thuế Đơn giá tính thuế - VND - SET 
+Thuế suất A - Mã áp dụng thuế tuyệt đối
+Số tiền thuế Nước xuất xứ CN - - B01
+Số tiền miễn giảm Mã ngoài hạn ngạch
+Số thứ tự của dòng hàng trên tờ khai tạm nhập tái xuất tương ứng
+Danh mục miễn thuế nhập khẩu -
+Miễn / Giảm / Không chịu thuế nhập khẩu
+Thuế và thu khác
+1 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+2 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+3 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+4 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+5 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+3/6
+Tờ khai hàng hóa nhập khẩu (thông quan)
+0912345604 Số tờ khai đầu tiên
+1 A12  1 [ 4 ] Mã số hàng hóa đại diện của tờ khai 8301
+HQNOIBAI Mã bộ phận xử lý tờ khai 00
+28/04/2026 09:28:50 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+<01>
+[  ]
+Khoá SWING HANDLE LOCK dùng cho tủ điện, chất liệu bằng thép mạ kẽm, mã sản phẩm APS-3199,hàng 
+mới 100%
+50
+50
+900 18
+28.041.984,8419 VND
+560.839,696838
+25%
+7.010.496,2105 VND CHINA
+VND
+Thuế GTGT VB245
+35.052.481,0524 VND
+8%
+2.804.198,4842 VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+<IMP>
+Số tờ khai /
+Số tờ khai tạm nhập tái xuất tương ứng
+Mã phân loại kiểm tra Mã loại hình
+Tên cơ quan Hải quan tiếp nhận tờ khai
+Ngày đăng ký
+Mã số hàng hóa 83016000 Mã quản lý riêng Mã phân loại tái xác nhận giá
+Mô tả hàng hóa
+Số lượng (1) PCE
+Số của mục khai khoản điều chỉnh                Số lượng (2) PCE 
+Trị giá hóa đơn Đơn giá hóa đơn USD PCE 
+Thuế nhập khẩu
+Trị giá tính thuế(S) Trị giá tính thuế(M) -
+Số lượng tính thuế Đơn giá tính thuế - VND - PCE 
+Thuế suất A - Mã áp dụng thuế tuyệt đối
+Số tiền thuế Nước xuất xứ CN - - B01
+Số tiền miễn giảm Mã ngoài hạn ngạch
+Số thứ tự của dòng hàng trên tờ khai tạm nhập tái xuất tương ứng
+Danh mục miễn thuế nhập khẩu -
+Miễn / Giảm / Không chịu thuế nhập khẩu
+Thuế và thu khác
+1 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+2 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+3 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+4 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+5 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+4/6
+Tờ khai hàng hóa nhập khẩu (thông quan)
+0912345604 Số tờ khai đầu tiên
+1 A12  1 [ 4 ] Mã số hàng hóa đại diện của tờ khai 8301
+HQNOIBAI Mã bộ phận xử lý tờ khai 00
+28/04/2026 09:28:50 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+<02>
+[  ]
+Thanh Clemon bộ phận của khoá swing handle lock, bằng thép mạ kẽm, mã của nhà cung cấp 208-
+9701,00-01150, không ren, dài 1150mm, mã sản phẩm APS-5793,hàng mới 100%.
+100
+100
+426 4,26
+13.273.206,1585 VND
+132.732,061585
+25%
+3.318.301,5396 VND CHINA
+VND
+Thuế GTGT VB245
+16.591.507,6981 VND
+8%
+1.327.320,6158 VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+<IMP>
+Số tờ khai /
+Số tờ khai tạm nhập tái xuất tương ứng
+Mã phân loại kiểm tra Mã loại hình
+Tên cơ quan Hải quan tiếp nhận tờ khai
+Ngày đăng ký
+Mã số hàng hóa 74152100 Mã quản lý riêng Mã phân loại tái xác nhận giá
+Mô tả hàng hóa
+Số lượng (1) PCE
+Số của mục khai khoản điều chỉnh                Số lượng (2) PCE 
+Trị giá hóa đơn Đơn giá hóa đơn USD PCE 
+Thuế nhập khẩu
+Trị giá tính thuế(S) Trị giá tính thuế(M) -
+Số lượng tính thuế Đơn giá tính thuế - VND - PCE 
+Thuế suất A - Mã áp dụng thuế tuyệt đối
+Số tiền thuế Nước xuất xứ CN - - B01
+Số tiền miễn giảm Mã ngoài hạn ngạch
+Số thứ tự của dòng hàng trên tờ khai tạm nhập tái xuất tương ứng
+Danh mục miễn thuế nhập khẩu -
+Miễn / Giảm / Không chịu thuế nhập khẩu
+Thuế và thu khác
+1 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+2 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+3 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+4 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+5 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+5/6
+Tờ khai hàng hóa nhập khẩu (thông quan)
+0912345604 Số tờ khai đầu tiên
+1 A12  1 [ 4 ] Mã số hàng hóa đại diện của tờ khai 8301
+HQNOIBAI Mã bộ phận xử lý tờ khai 00
+28/04/2026 09:28:50 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+<03>
+[  ]
+Long đen MKN-F3-402-00 , mã sản phẩm GCN-818, không có ren, chất liệu đồng C5191, đường kính 
+ngoài 26mm, đường kính trong 17mm. Hàng mới 100%
+100
+100
+180 1,8
+5.608.396,9684 VND
+56.083,969684
+10%
+560.839,6968 VND CHINA
+VND
+Thuế GTGT VB901
+6.169.236,6652 VND
+10%
+616.923,6665 VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+<IMP>
+Số tờ khai /
+Số tờ khai tạm nhập tái xuất tương ứng
+Mã phân loại kiểm tra Mã loại hình
+Tên cơ quan Hải quan tiếp nhận tờ khai
+Ngày đăng ký
+Mã số hàng hóa 84831090 Mã quản lý riêng Mã phân loại tái xác nhận giá
+Mô tả hàng hóa
+Số lượng (1) PCE
+Số của mục khai khoản điều chỉnh                Số lượng (2) PCE 
+Trị giá hóa đơn Đơn giá hóa đơn USD PCE 
+Thuế nhập khẩu
+Trị giá tính thuế(S) Trị giá tính thuế(M) -
+Số lượng tính thuế Đơn giá tính thuế - VND - PCE 
+Thuế suất A - Mã áp dụng thuế tuyệt đối
+Số tiền thuế Nước xuất xứ CN - - B01
+Số tiền miễn giảm Mã ngoài hạn ngạch
+Số thứ tự của dòng hàng trên tờ khai tạm nhập tái xuất tương ứng
+Danh mục miễn thuế nhập khẩu -
+Miễn / Giảm / Không chịu thuế nhập khẩu
+Thuế và thu khác
+1 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+2 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+3 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+4 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+5 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+6/6
+Tờ khai hàng hóa nhập khẩu (thông quan)
+0912345604 Số tờ khai đầu tiên
+1 A12  1 [ 4 ] Mã số hàng hóa đại diện của tờ khai 8301
+HQNOIBAI Mã bộ phận xử lý tờ khai 00
+28/04/2026 09:28:50 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+<04>
+[  ]
+Trục Taro (Trục truyền động) bằng thép, dùng truyền chuyển động quay và mô men xoắn cho mũi taro 
+của máy taro, mã sản phẩm APS-5827,APS-5828,APS-5829, mới 100%
+11
+11
+803 73
+25.019.682,0312 VND
+2.274.516,548291
+20%
+5.003.936,4062 VND CHINA
+VND
+Thuế GTGT VB901
+30.023.618,4374 VND
+10%
+3.002.361,8437 VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+112 PVG 00001111 HAWB NO.: SAMP26040001
+ Shipper's Name and Address Shipper's Account Number  NOT NEGOTIABLE
+SHANGHAI SAMPLE TECHNOLOGY CO.,LTD
+RM 1001-5,NO.218 DIEYUAN ROAD,SHOUNAN STREET,YINZHOU 
+DIST.,SAMPLEPORT CITY,CHINA
+ Air Waybill
+ Issued by
+SHENZHEN SAMPLE FREIGHT CO.,LTD.
+ Copies 1, 2 and 3 of this Air Waybill are originals and have the same validity.
+ Consignee's Name and Address Consignee's Account Number
+It is agreed that the goods described herein are accepted in apparent good order and condition (except as noted) 
+for  carriage  SUBJECT  TO  THE  CONDITIONS  OF  CONTRACT  ON  THE   REVERSE  HEREOF.  ALL  GOODS  MAY  BE 
+CARRIED  BY  ANY  OTHER  MEANS  INCLUDING  ROAD  OR  ANY  OTHER  CARRIER  UNLESS  SPECIFIC  CONTRARY 
+INSTRUCTIONS  ARE  GIVEN  HEREON  BY  THE  SHIPPER,  AND  SHIPPER  AGREES  THAT  THE  SHIPMENT  MAY  BE 
+CARRIED  VIA  INTERMEDIATE  STOPPING  PLACES  WHICH  THE  CARRIER  DEEMS  APPROPRIATE.  THE  SHIPPER'S 
+ATTENTION IS DRAWN TO THE NOTICE CONCERNING CARRIER'S LIMITATION OF LIABILITY. Shipper may increase 
+such limitation of liability by declaring a higher value for carriage and paying a supplemental charge if required.
+MAU X INDUSTRIAL COMPANY LIMITED
+ADDRESS: KENH GIANG INDUSTRIAL ZONE, LUU KIEM WARD, HAI 
+PHONG CITY, VIETNAM
+MS. XUAN +84 990000002 
+EMAIL: INFO@MAUX.COM.VN
+ISSUING Carrier's Agent Name and City  Accountion Information
+ FREIGHT COLLECT
+ Agent's IATA Code  Account No.
+ Airport of Departure (Addr. of First Carrier) and Requested Routing
+SHANGHAI 
+ To  By First Carrier Routing and Destination  to  by  to  by Currency CHGS WT/VAL Other Declared Value for Carriage Declared Value for CustomsCode PPD COLL PPD COLL
+HAN CK USD cc cc N.V.D AS PER INV.
+Airport of Destination Flight/Date Amount of Insurance INSURANCE - If Carrier offers insurance,  and such insurance is requested in accordance  with 
+the  conditions  thereof,  indicate  amount  to  be  insured  in  figures  in  box  marked  "Amount  of 
+Insurance."HANOI XX999/24APR XXX
+ Handling Information
+No of 
+Pieces 
+RCP
+Gross kg  Rate Class Chargeable      
+Weight Rate   Charge Total Nature and Quantity of Goods                   
+(incl. Dimensions or Volume)Weight lb Commodity Item No.
+7 89.0 K 100.0 AS ARRANGED 
+SWING HANDLE LOCK
+208-9701.00-01150,L1150, 
+DIRAK
+MKN-F3-402-00,COPPER
+CONNECTING ROD,RUIDAHUI
+DIM: 128*14*12*2
+86*14*12*2/38*29*20*2
+32*28*12*1
+VOL:  0.127 CBM
+Prepaid Weight Charge Collect  Other Charges
+AS ARRANGED 
+Valuation Charge
+Tax
+Total other Charges Due Agent Shipper  certifies  that  the  particulars  on  the  face  hereof  are  correct  and  that  insofar  as  any  part  of  the  consignment  contains  dangerous  goods, 
+such part is properly described by name and is in proper condition for carriage by air according to the applicable Dangerous Goods Regulations.
+Total other Charges Due Carrier
+AS ARRANGED 
+Signature of Shipper or his Agent
+Total Prepaid Total Collect
+AS ARRANGED 
+Currency Conversion Rates CC Charges in Dest. Currency
+Executed on (date) at (place) SHANGHAISignature of Issuing Carrier or its A
+For Carrier's Use only Charges at Destination Total Collect Charges
+SAMP26040001at Destination
+2026/4/24
+AIR CARGO MANIFEST
+FLIGHT NO. / DATE: XX999/24APR DESTINATION： HANOI
+MAWB NO. Pkg(s) Weight(KG) Shipper Name and Address Consignee Name and Address Nature of goods
+999-00001111 7 89.00 SHEN ZHEN HARVEST INT'L FREIGHT 
+CO.,LTD.
+RM 821 8TH FLOOR,LOGISTICS  
+BUILDING,BAO AN INT'T AIRPORT, 
+SHENZHEN,CHINA
+T:86-755-2777 0792 
+USCI9990000006L
+MAU A GLOBAL LOGISTICS COMPANY 
+LIMITED
+86 TRAN TU BINH STREET, NGHIA DO 
+WARD, HA NOI, VIET NAM
+MR HUYN
+CUS1HAN@HDGLOG.VN  
++84 9990000010
+CONSOLIDATION
+HAWB NO. Pkg(s) Weight(KG) Shipper Name and Address Consignee Name and Address Nature of goods
+SAMP26040001 7 89.00 SAMPLEPORT SAMPLE INDUSTRIAL 
+TECHNOLOGY CO.,LTD
+RM 1001-5,NO.218 DIEYUAN 
+ROAD,SHOUNAN STREET,YINZHOU 
+DIST.,SAMPLEPORT CITY,CHINA
+MAU X INDUSTRIAL COMPANY LIMITED
+ADDRESS: KENH GIANG INDUSTRIAL ZONE, 
+LUU KIEM WARD, HAI PHONG CITY, 
+VIETNAM
+MS. XUAN +84 990000002 
+EMAIL: INFO@MAUX.COM.VN
+SWING HANDLE LOCK
+208-9701.00-01150,L1150, DIRAK
+MKN-F3-402-00,COPPER
+CONNECTING ROD,RUIDAHUI
+TOTAL 7 89.00 
+SHANGHAI SAMPLE TECHNOLOGY CO.,LTD
+Rm 1001-5,No.218 Dieyuan Road,Shounan Street, Yinzhou Dist.,SamplePort City ，China    
+Packing  List
+To:Ms.Sample CI No.:CI-0000-SX
+MAUX INDUSTRIAL CO.LTD Date: 2026-3-15
+Kenh Giang Industrial Zone , Luu Kiem ward, Hai 
+Phong City, VietNam
+Tel:（+84）990000002
+CODE DESCRIPTION QTY
+（PCS）NW. KG GW. 
+KG BOX SIZE
+APS-5793 208-9701.00-01150 ， L1150, DIRAK 100 39 40 3 3BOX  
+126*16*16CM
+APS-3199 Swing handle lock 50 85 86
+4 4BOX              
+45*35*30CM
+GCN-818 MKN-F3-402-00,copper washer 100 1 1.5
+APS-5827 
+APS-5828 
+APS-5829
+Connecting rod  ,RUIDAHUI 11 2 2.5
+TOTAL: 261 127 130 7
+
+Fax:
+ Email:
+ P.I.C:
+ CÔNG TY TNHH SẢN XUẤT MẪU X
+ SMP26040001
+ Ngày 12  tháng 03  năm 2026
+ Số 1 phố Mẫu, phường Mẫu, Thành phố Mẫu, Việt Nam
+ MAU A LOGISTICS COMPANY LIMITED
+ / And make the payment for the following charges:
+ * Và thanh toán các khoản sau
+ / Identification Card
+ -Giấy chứng minh nhân dân
+ /Letter of recommendation.
+ -Giấy giới thiệu
+ / Pls bring the following documents when picking up the D/O:
+ * Khi nhận lệnh, xin Quý khách mang theo
+ KHO ACS ( HAN) - 01B1A03
+ :
+ Kho (Warehouse)
+ SAMP26040001
+ :
+ Vận đơn phụ (HAWB No.)
+ HANOI, VIETNAM
+ :
+ Đến (To)
+ 99900001111
+ :
+ Vận đơn chủ (MAWB No.)
+ SAMPLE PORT, CHINA
+ :
+ Từ (From)
+ 15/03/2026
+ :
+ Ngày đến (ETA)
+ XX999
+ :
+ Chuyến (Flight No.)
+ SHANGHAI SAMPLE TECHNOLOGY CO.,LTD
+ :
+ Người gửi (Shipper)
+ We would like to inform your import shipment with the below details:
+ Chúng tôi xin trân trọng thông báo lô hàng nhập của Quý công ty với chi tiết sau:
+ Kính gửi:
+ Số:
+ GIẤY BÁO HÀNG ĐẾN/ARRIVAL NOTICE
+ 100.000 KGS
+ 89.000 KGS
+ SAME AS AWB
+ 7 PACKAGES
+ Khối lượng tính cước
+ (C.Weight)
+ Khối lượng
+ (G.Weight )
+ Tên hàng
+ (Description)
+ Số lượng
+ (Quantity)
+ VAT(USD)
+ Amount(USD)
+ Qty
+ Rate
+ Curr
+ Charges
+ 
+ Phone:
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ Chủ tài khoản  : CÔNG TY TNHH VẬN TẢI MẪU A
+ Số tài khoản    : 101-817-2029  (VND)
+ Tên ngân hàng: Ngân hàng TMCP Ngoại Thương Việt Nam – Chi nhánh Thanh Xuân
+ MAU A GLOBAL LOGISTICS - HAI PHONG OFFICE
+ PHÒNG 1, TẦNG 1, TÒA NHÀ MẪU, ĐỊA CHỈ: SỐ 1 ĐƯỜNG MẪU, PHƯỜNG MẪU, THÀNH
+ PHỐ HẢI PHÒNG
+ ATTN:  MS THẢO : 0990000005
+ HPH@HDGLOG.VN
+ / Place to pick up the D/O:
+ * Địa chỉ lấy giấy ủy quyền tại
+ You can pay in VND by applying the selling exchange rate of Vietcombank at the payment time
+ * Quý khách thanh toán bằng chuyển khoản theo chi tiết tài khoản
+ /Our banking information:
+ * Quý khách có thể thanh toán bằng tiền VNĐ theo tỷ giá bán ra của Vietcombank tại thời điểm thanh toán /
+ 
+ * Ngày nhận ủy quyền
+ / Date to get the D/O:
+ 
+ Total(USD)
+ 
+ *Lưu ý: Quý khách vui lòng sắp xếp lấy hàng sớm nhất ngay sau khi hàng đến để tránh phát sinh phí lưu kho.
+ 1/1
+ Print Date : 2026-04-25 09:37:38
+ Print User : Nguyễn Thị Mẫu
+
+SHANGHAI SAMPLE TECHNOLOGY CO.,LTD
+Rm 1,No.1 Sample Road,Sample Dist.,Shanghai City,China    
+Commercial Invoice
+To:
+MAUX INDUSTRIAL CO.LTD
+CI No.: CI-0000-SX
+Date:  2026-3-15
+Kenh Giang Industrial Zone , Luu Kiem ward, Hai 
+Phong City, VietNam
+NO. CODE NAME unit QUANTITY UNIT PRICE 
+(USD/PCS)
+ AMOUNT 
+(USD) PO
+1 APS-3199 Swing handle lock sets 50 10.5 540.00 1270228BT-NBM
+2 APS-5793 208-9701.00-01150， L1150, 
+DIRAK pcs 100 2.50 250.00 1380318BT-NBM
+3 GCN-818 MKN-F3-402-00,copper 
+washer
+pcs 100 1.05 110.00 0200403BT-NBM
+4
+APS-5827 
+APS-5828 
+APS-5829
+Connecting rod  ,RUIDAHUI pcs 11 43.0 480.00 2400326BT-NBM
+Total: 261 $1,400.00 
+PRICE Term:  EXW.
+Payment Term:100% T/T .                                                                                                                         
+Origin of goods :China.
+PLEASE TRANSFER THE MONEY TO THE BANK AS FOLLOW
+Beneficiary Bank: Agricultural Bank of China ,SamplePort Branch 
+Bank Address：International Dept.,Floor 4th,No.518 East Zhongshan RD.,SamplePort China 
+SWIFT CODE ：ABOCCNBJ390
+Account Number：9990000005 
+Beneficiary Name :  SHANGHAI SAMPLE TECHNOLOGY CO.,LTD
+Beneficiary address : Rm 1001-5,No.218 Dieyuan Road,Shounan Street,                   
+Yinzhou Dist.,SamplePort City，China   
+

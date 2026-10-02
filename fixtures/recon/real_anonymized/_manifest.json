@@ -1,0 +1,60 @@
+[
+  {
+    "file": "00007870.pdf",
+    "fixture": "00007870.txt",
+    "pages": 3,
+    "sha256": "5156474c6255b370"
+  },
+  {
+    "file": "63947.pdf",
+    "fixture": "63947.txt",
+    "pages": 1,
+    "sha256": "ecd075d14d357d11"
+  },
+  {
+    "file": "ANA26040150.pdf",
+    "fixture": "ANA26040150.txt",
+    "pages": 1,
+    "sha256": "07ece89b427d80b6"
+  },
+  {
+    "file": "CI 空运.pdf",
+    "fixture": "CI_空运.txt",
+    "pages": 1,
+    "sha256": "8a8ed7ce53359450"
+  },
+  {
+    "file": "DEBIT.pdf",
+    "fixture": "DEBIT.txt",
+    "pages": 1,
+    "sha256": "07b2842e1eb20ae5"
+  },
+  {
+    "file": "HVWH26041037 HAWB MANIFEST.pdf",
+    "fixture": "HVWH26041037_HAWB_MANIFEST.txt",
+    "pages": 2,
+    "sha256": "cf1cccca83ca1bbf"
+  },
+  {
+    "file": "Hồ Sơ TT Vận chuyển+Chi hộ 00007870+63947.pdf",
+    "fixture": "Hồ_Sơ_TT_Vận_chuyển+Chi_hộ_00007870+63947.txt",
+    "pages": 17,
+    "sha256": "b2d54f22d7097a62"
+  },
+  {
+    "file": "PKL 空运.pdf",
+    "fixture": "PKL_空运.txt",
+    "pages": 1,
+    "sha256": "d8b1087fc2669b1f"
+  },
+  {
+    "file": "ToKhaiHQ7N_QDTQ_108190571640.pdf",
+    "fixture": "ToKhaiHQ7N_QDTQ_108190571640.txt",
+    "pages": 6,
+    "sha256": "1326b01dffe24f3f"
+  },
+  {
+    "file": "z7772979331666_33693ebc118213874105ebe7045574f3.pdf",
+    "skipped": "no text layer (scan)"
+  }
+]
