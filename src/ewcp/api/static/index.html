@@ -302,7 +302,7 @@ document.getElementById("vbtn").onclick = async () => {
     out.innerHTML = `<div class="verdict ${j.verdict === "PASS" ? "pass" : "fail"}">${esc(j.verdict)}</div>` +
       (j.artifacts || []).map(a =>
         `<div class="info">${a.ok ? "✅" : "❌"} ${esc(a.name)} — ` +
-        `${a.ok ? "khớp" : `hash lệch: <span class="mono">${esc((a.got_sha256 || "?").slice(0, 16))}…</span>`}</div>`
+        `${a.ok ? "khớp" : a.missing ? "chưa upload file này" : `hash lệch: <span class="mono">${esc((a.got_sha256 || "?").slice(0, 16))}…</span>`}</div>`
       ).join("") +
       `<div class="info">Manifest: ${j.manifest_ok ? "✅ hash khớp" : "❌ hash lệch"}</div>`;
   } catch (e) {

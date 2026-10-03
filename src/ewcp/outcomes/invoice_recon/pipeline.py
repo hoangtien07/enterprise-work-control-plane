@@ -88,7 +88,7 @@ class InvoiceReconPipeline:
         )
         for p in (d for d in docs if d.suffix.lower() == ".xml"):
             invoices.append(parse_invoice_xml(p))
-        for p in docs:
+        for p in (d for d in docs if d.suffix.lower() != ".xml"):
             sha = hashlib.sha256(p.read_bytes()).hexdigest()
             if p.suffix.lower() == ".pdf":
                 from pypdf import PdfReader

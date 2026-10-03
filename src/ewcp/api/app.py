@@ -1088,6 +1088,9 @@ def create_app(
                     "expected_sha256": want_sha,
                     "got_sha256": got[1] if got else None,
                     "ok": bool(got and got[1] == want_sha),
+                    # distinct from a digest mismatch: nothing to compare
+                    # when the file simply was not uploaded
+                    "missing": got is None,
                 }
             )
         # manifest_hash recomputed over the sealed view's canonical form
