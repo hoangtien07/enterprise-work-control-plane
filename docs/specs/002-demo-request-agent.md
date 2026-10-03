@@ -1,6 +1,6 @@
 # Spec 002 — Demo: request-agent (gửi yêu cầu → hệ thống hoàn thành)
 
-Status: DRAFT — chờ founder chốt các mục OPEN trước khi implement.
+Status: ACCEPTED — founder chốt 5 OPEN 2026-10-02 (§6). Implement.
 Parent spec: `001-mvp0-invoice-recon.md` (outcome pack đầu tiên).
 Decision inputs: `docs/strategy/DECISIONS_2026-10.md` (Q14 license waived,
 Q15 public demo = eval-only, exit = dedicated instance).
@@ -28,18 +28,23 @@ Actor: người dùng non-IT (vai trò "kế toán trưởng" của tenant demo)
 2. `POST /tasks {intent, files[]}` → tạo `TaskRequest(mode=GOVERNED_OUTCOME)`
    → **router** map intent → outcome đăng ký + kiểm tra input bắt buộc
    của outcome đó (mỗi outcome spec khai báo `requires_inputs`).
-   - Router V1: rule/keyword trên intent (ghi rõ trong UI:
-     "bước 1 hiểu yêu cầu — bản demo dùng keyword; LLM router là
-     phase sau"). [OPEN-1: founder chốt rule-router vs LLM-router]
+   - Router = LLM (Gemini qua `LLMGateway` seam, budget-capped + ledger;
+     egress = chỉ intent text, file bytes không bao giờ ra ngoài —
+     xem DECISIONS batch 4). Output router phải nằm trong outcome
+     registry (invariant 6) — parse JSON schema cứng, không được
+     thì rơi về keyword-match, cuối cùng là hỏi lại user.
 3. **Ask-back** (khác biệt với upload-form): nếu thiếu input bắt buộc,
    task vào `AWAITING_INPUT` — UI hiện câu hỏi trong thread của task:
    "Thiếu sổ kế toán (.csv) — upload tại đây". User bổ sung file →
-   resume → chạy tiếp. [OPEN-2: các loại hỏi lại khác ngoài
-   missing-input: xác nhận giá trị bất thường? chọn option?]
+   resume → chạy tiếp. Ask-back đủ 3 loại (founder chốt):
+   `missing_input` (thiếu file), `anomaly_confirm` (giá trị bất
+   thường — vd hóa đơn lệch lớn so với sổ → "xác nhận đúng?"),
+   `option_choice` (có lệch → chọn: giữ và trình duyệt / sửa sổ
+   chạy lại / bỏ qua dòng lệch).
 4. Chạy governed run (đã có): ingest → recon → export. UI poll
    status — hiển thị mức summary: "Đang đọc 5 hóa đơn…", "Đang đối
    soát với sổ…" (step-name mapping, không hiện raw log).
-   [OPEN-3: step-trace như Devin hay chỉ summary — ảnh hưởng effort]
+   (founder chốt summary-level cho non-IT, không step-trace).
 5. `CANDIDATE_COMPLETE` → hiện kết quả + **validator checks**
    (đã có) + nút Duyệt / Từ chối / Yêu cầu sửa (đã có 3 answer).
    - `request_changes` + note → quay lại bước 3 (user sửa file,
@@ -55,8 +60,8 @@ Actor: người dùng non-IT (vai trò "kế toán trưởng" của tenant demo)
 
 LÀM:
 - `POST /tasks` intake tự do (intent + file tuỳ chọn), tenant-scoped.
-- Router V1 rule-based (intent keyword → outcome_type + slot điền
-  form rút gọn còn input còn thiếu).
+- Router LLM qua LLMGateway seam (egress = intent text only; fallback
+  keyword → hỏi lại user khi không map được).
 - `AWAITING_INPUT` + `POST /tasks/{id}/inputs` (bổ sung file → resume).
 - UI task-thread: ô yêu cầu → câu hỏi ask-back → progress summary →
   kết quả + checks → quyết định → evidence card.
@@ -64,7 +69,8 @@ LÀM:
 - Re-run sau `request_changes` (attempt linkage cùng task_id).
 
 KHÔNG LÀM (ghi rõ trong demo là phase sau):
-- LLM trong loop (router, summary, đề xuất) — egress decision ở M-2.
+- LLM ngoài router (summary writer, đề xuất lệch tự sinh…) — chỉ
+  router call trong demo; nới rộng egress là decision riêng.
 - Multi-outcome (outcome pack #2 = bank↔GL, chờ spec + fixture sao kê).
 - Live step-log streaming (SSE) — poll 2s đủ cho demo.
 - Concurrent multi-user UX, RBAC chi tiết.
@@ -97,14 +103,13 @@ KHÔNG LÀM (ghi rõ trong demo là phase sau):
   không status code, mọi nhãn tiếng Việt.
 - AC6: demo kịch bản chạy hết < 3 phút trên instance Fly shared-cpu.
 
-## 6. OPEN — cần founder chốt (trước implement)
+## 6. RESOLVED (founder, 2026-10-02)
 
-- OPEN-1 Router: keyword/rule (đủ demo, honest-labeled) hay LLM
-  router ngay (cần egress decision + key + budget UI)?
-- OPEN-2 Ask-back ngoài missing-input có gì nữa: xác nhận giá trị
-  bất thường, chọn phương án xử lý lệch?
-- OPEN-3 UI trong lúc chạy: summary-label hay step-trace như Devin?
-- OPEN-4 Người xem demo đầu tiên là ai (kế toán / prospect / investor)
-  → chọn độ sâu hiển thị manifest.
-- OPEN-5 Demo có đủ với 1 outcome duy nhất? (đề xuất: đủ — show vòng
-  đời; outcome #2 làm sau khi có data sao kê thật.)
+- OPEN-1 → **LLM router ngay** (egress decision DECISIONS batch 4;
+  key repo-scoped, chỉ intent text ra ngoài).
+- OPEN-2 → **Đủ 3 loại**: missing_input + anomaly_confirm +
+  option_choice (bỏ qua / sửa sổ / xử lý thủ công).
+- OPEN-3 → **Summary-level labels** (non-IT), không step-trace.
+- OPEN-4 → **Nhà đầu tư**: storytelling mạnh, manifest/evidence
+  hiển thị nổi bật.
+- OPEN-5 → **Đủ 1 outcome** — show vòng đời governed; outcome #2 sau.
