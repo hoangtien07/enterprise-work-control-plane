@@ -32,6 +32,8 @@ import os
 import shutil
 import time
 import zipfile
+from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -55,14 +57,19 @@ from ewcp.kernel.models import (
     TaskMode,
     TaskRequest,
     TaskStatus,
+    WorkRun,
 )
 from ewcp.kernel.outcome import OutcomeRegistry
 from ewcp.kernel.persistence import SqliteStore
 from ewcp.kernel.run import WorkRunEngine
 from ewcp.kernel.strategy import ExecutionStrategy, ExecutorRegistry
 from ewcp.outcomes.invoice_recon.pipeline import InvoiceReconPipeline, _res
+from ewcp.outcomes.invoice_recon.recon.match import ReconStatus
 from ewcp.outcomes.invoice_recon.spec import SPEC, build_checks
 from ewcp.runtime.deterministic import DeterministicExecutor
+from ewcp.runtime.gemini_client import GeminiClient
+from ewcp.runtime.llm_gateway import BudgetGuard, LLMGateway
+from ewcp.runtime.router import route_intent
 
 _DOC_SUFFIXES = {".xml", ".pdf", ".txt"}
 # headroom for multipart boundaries/headers when pre-checking Content-Length
@@ -71,7 +78,8 @@ _MULTIPART_OVERHEAD = 1024 * 1024
 
 class DecisionIn(BaseModel):
     decided_by: str
-    answer: str  # approve | reject | request_changes
+    answer: str  # approve | reject | request_changes, or an ask-back option
+    decision_id: str | None = None  # answering a specific pending decision
 
 
 def _manifest_view(m: VerificationManifest) -> dict:
@@ -145,6 +153,9 @@ def create_app(
     max_unpacked_bytes: int = 200 * 1024 * 1024,
     retention_days: int | None = None,
     require_auth: bool | None = None,
+    llm_api_key: str | None = None,
+    llm_model: str = "gemini-3.5-flash",
+    llm_budget_usd: float = 0.50,
 ) -> FastAPI:
     store_dir = Path(store_dir)
     work_dir = Path(work_dir)
@@ -169,6 +180,24 @@ def create_app(
     outcomes.register(SPEC)
     engine = WorkRunEngine(
         ExecutorRegistry(), outcomes=outcomes, store=store
+    )
+
+    # LLM intent router (spec 002): egress = intent text only, every call
+    # metered through LLMGateway with a per-task budget cap (invariant 7).
+    # No key → keyword fallback only; the gateway never sees file bytes.
+    llm_key = llm_api_key or os.environ.get("EWCP_LLM_API_KEY")
+    llm_gateway = None
+    if llm_key:
+        llm_gateway = LLMGateway(
+            client=GeminiClient(api_key=llm_key),
+            price_per_1k_tokens_usd=Decimal(
+                os.environ.get("EWCP_LLM_PRICE_PER_1K", "0.0004")
+            ),
+            store=store,
+        )
+    llm_model = os.environ.get("EWCP_LLM_MODEL", llm_model)
+    llm_budget = Decimal(
+        os.environ.get("EWCP_LLM_BUDGET_USD", str(llm_budget_usd))
     )
 
     app = FastAPI(title="EWCP intake", version="0.2")
@@ -239,18 +268,44 @@ def create_app(
             )
         )
 
+    _STEP_LABELS = {
+        "received": "Đã nhận yêu cầu",
+        "running": "Đang xử lý…",
+        "awaiting_input": "Chờ thêm đầu vào",
+        "awaiting_approval": "Chờ phê duyệt",
+        "candidate_complete": "Kết quả chờ duyệt",
+        "verified": "Đã xác minh và niêm phong",
+        "failed": "Lỗi",
+        "cancelled": "Đã hủy",
+    }
+
     def _run_view(run) -> dict:
         view = {
             "workrun_id": run.workrun_id,
             "tenant_id": run.task.tenant_id,
             "outcome_type": run.task.outcome_type,
             "status": run.status.value,
+            "step_label": _STEP_LABELS.get(
+                run.status.value, run.status.value
+            ),
+            "intent": run.task.intent,
+            "thread_id": run.task.context.get("thread_id"),
+            "pending_questions": [
+                {
+                    "decision_id": d.decision_id,
+                    "kind": d.kind,
+                    "prompt": d.prompt,
+                    "options": list(d.options),
+                }
+                for d in store.list_pending_decisions(run.workrun_id)
+            ],
             "deliverables": [
                 {
                     "deliverable_id": d.deliverable_id,
                     "kind": d.kind,
                     "sha256": d.sha256,
                     "uri": d.uri,
+                    "name": Path(d.uri).name if d.uri else "",
                 }
                 for d in run.deliverables
             ],
@@ -290,6 +345,154 @@ def create_app(
                 view["error"] = throws[-1].get("error")
         return view
 
+    def _read_zip_payloads(zbytes: bytes) -> list[tuple[str, bytes]]:
+        """Validate caps + read invoice docs out of an uploaded zip.
+        Everything stays in memory until all checks pass — a rejected
+        upload leaves no orphaned input files behind."""
+        if len(zbytes) > max_zip_bytes:
+            raise HTTPException(
+                413, f"invoices_zip exceeds {max_zip_bytes} bytes"
+            )
+        try:
+            z = zipfile.ZipFile(io.BytesIO(zbytes))
+        except zipfile.BadZipFile as exc:
+            raise HTTPException(400, f"invoices_zip: not a zip ({exc})")
+        with z:
+            infos = [i for i in z.infolist() if not i.filename.endswith("/")]
+            if len(infos) > max_zip_entries:
+                raise HTTPException(
+                    413,
+                    f"invoices_zip has {len(infos)} entries "
+                    f"> cap {max_zip_entries}",
+                )
+            if sum(i.file_size for i in infos) > max_unpacked_bytes:
+                raise HTTPException(
+                    413, "invoices_zip uncompressed size exceeds cap"
+                )
+            doc_entries = [
+                n
+                for n in z.namelist()
+                if not n.endswith("/")
+                and Path(n).suffix.lower() in _DOC_SUFFIXES
+            ]
+            if not doc_entries:
+                raise HTTPException(
+                    400, "invoices_zip: no .xml/.pdf/.txt invoices inside"
+                )
+            return [(n, z.read(n)) for n in doc_entries]
+
+    def _write_inputs(
+        task_id: str, payloads: list[tuple[str, bytes]], bbytes: bytes | None
+    ) -> None:
+        """Persist provided inputs into the task's input dir. Files are
+        additive across uploads (ask-back supplies only the missing
+        slot), so existing entries are kept — a re-upload of the same
+        slot overwrites it via its index-prefixed name."""
+        run_input = work_dir / task_id / "input"
+        inv_dir = run_input / "invoices"
+        inv_dir.mkdir(parents=True, exist_ok=True)
+        base = len(list(inv_dir.iterdir()))
+        # index-prefixed basenames — two archive entries sharing a
+        # basename must not overwrite each other
+        for i, (name, data) in enumerate(payloads):
+            (inv_dir / f"{base + i:04d}-{Path(name).name}").write_bytes(data)
+        if bbytes is not None:
+            (run_input / "books.csv").write_bytes(bbytes)
+
+    def _engine_for(
+        task: TaskRequest, pipeline: InvoiceReconPipeline
+    ) -> WorkRunEngine:
+        executor = DeterministicExecutor(
+            steps=pipeline.steps(),
+            gateway=CapabilityGateway(),
+            grant=_grant(task, pipeline),
+        )
+        # per-request registry + engine — mutating a shared registry
+        # here lets a concurrent upload replace this request's executor
+        # before its dispatch (cross-wired runs/artifacts)
+        req_registry = ExecutorRegistry()
+        req_registry.register(ExecutionStrategy.DETERMINISTIC, executor)
+        return WorkRunEngine(req_registry, outcomes=outcomes, store=store)
+
+    def _pipeline_for(task: TaskRequest) -> InvoiceReconPipeline:
+        run_input = work_dir / task.task_id / "input"
+        return InvoiceReconPipeline(
+            run_input / "invoices",
+            run_input / "books.csv",
+            work_dir / task.task_id / "out",
+            exclude_sources=frozenset(
+                task.context.get("exclude_sources", ())
+            ),
+        )
+
+    def _sync_execute(task: TaskRequest) -> tuple[WorkRun, InvoiceReconPipeline]:
+        pipeline = _pipeline_for(task)
+        req_engine = _engine_for(task, pipeline)
+        run = req_engine.run(task, ExecutionStrategy.DETERMINISTIC)
+        return run, pipeline
+
+    def _sync_resume(run: WorkRun) -> tuple[WorkRun, InvoiceReconPipeline]:
+        pipeline = _pipeline_for(run.task)
+        req_engine = _engine_for(run.task, pipeline)
+        req_engine.resume(run, ExecutionStrategy.DETERMINISTIC)
+        return run, pipeline
+
+    # rows needing a human eye before the result can be sealed
+    _ANOMALY_STATUSES = {
+        ReconStatus.NEEDS_REVIEW,
+        ReconStatus.AMOUNT_MISMATCH,
+        ReconStatus.UNVERIFIED_SOURCE,
+    }
+    _EXC_STATUSES = {
+        ReconStatus.MISSING_BOOK,
+        ReconStatus.MISSING_INVOICE,
+        ReconStatus.DUPLICATE,
+    }
+
+    def _post_run_decisions(
+        run: WorkRun, pipeline: InvoiceReconPipeline
+    ) -> None:
+        """Ask-back chain (spec 002): after a candidate completes, open
+        pending decisions for anomaly/exc rows before the approval ask.
+        No-op when a decision is already pending — a re-run replaces
+        them only after the previous ones were decided."""
+        if store.list_pending_decisions(run.workrun_id):
+            return
+        rows = pipeline.result.rows if pipeline.result else []
+        n_exc = sum(1 for r in rows if r.status in _EXC_STATUSES)
+        n_anom = sum(1 for r in rows if r.status in _ANOMALY_STATUSES)
+        if n_exc:
+            store.save_decision(
+                HumanDecision(
+                    workrun_id=run.workrun_id,
+                    prompt=(
+                        f"{n_exc} dòng lệch không khớp với sổ kế toán "
+                        "— xử lý thế nào?"
+                    ),
+                    options=(
+                        "giữ nguyên và trình duyệt",
+                        "bỏ qua dòng lệch và chạy lại",
+                        "sửa sổ rồi chạy lại",
+                    ),
+                    kind="option_choice",
+                )
+            )
+        if n_anom:
+            store.save_decision(
+                HumanDecision(
+                    workrun_id=run.workrun_id,
+                    prompt=(
+                        f"{n_anom} hóa đơn có giá trị bất thường hoặc "
+                        "cần xem xét — xác nhận kết quả vẫn đúng?"
+                    ),
+                    options=(
+                        "xác nhận đúng",
+                        "đánh dấu xem xét thủ công",
+                    ),
+                    kind="anomaly_confirm",
+                )
+            )
+
     def _rebuild_pipeline(run) -> InvoiceReconPipeline | None:
         """Reconstruct the ingest/recon context of a candidate run from
         its persisted input dir (restart-safe recovery)."""
@@ -305,7 +508,13 @@ def create_app(
             if run.deliverables else None
         )
         pipeline = InvoiceReconPipeline(
-            inv_dir, books_path, out_parent, run_id=run_id
+            inv_dir,
+            books_path,
+            out_parent,
+            run_id=run_id,
+            exclude_sources=frozenset(
+                run.task.context.get("exclude_sources", ())
+            ),
         )
         pipeline.ingest()
         pipeline.recon()
@@ -366,43 +575,10 @@ def create_app(
         # validate everything before touching disk — a rejected upload
         # must leave no orphaned input files behind
         zbytes = await invoices_zip.read(max_zip_bytes + 1)
-        if len(zbytes) > max_zip_bytes:
-            raise HTTPException(
-                413, f"invoices_zip exceeds {max_zip_bytes} bytes"
-            )
+        payloads = _read_zip_payloads(zbytes)
         bbytes = await books.read(max_books_bytes + 1)
         if len(bbytes) > max_books_bytes:
             raise HTTPException(413, f"books exceeds {max_books_bytes} bytes")
-        try:
-            z = zipfile.ZipFile(io.BytesIO(zbytes))
-        except zipfile.BadZipFile as exc:
-            raise HTTPException(400, f"invoices_zip: not a zip ({exc})")
-        with z:
-            infos = [
-                i for i in z.infolist() if not i.filename.endswith("/")
-            ]
-            if len(infos) > max_zip_entries:
-                raise HTTPException(
-                    413,
-                    f"invoices_zip has {len(infos)} entries "
-                    f"> cap {max_zip_entries}",
-                )
-            if sum(i.file_size for i in infos) > max_unpacked_bytes:
-                raise HTTPException(
-                    413, "invoices_zip uncompressed size exceeds cap"
-                )
-            doc_entries = [
-                n for n in z.namelist()
-                if not n.endswith("/")
-                and Path(n).suffix.lower() in _DOC_SUFFIXES
-            ]
-            if not doc_entries:
-                raise HTTPException(
-                    400, "invoices_zip: no .xml/.pdf/.txt invoices inside"
-                )
-            # read payloads into memory before any writes — caps already
-            # bound the total so the transient footprint is bounded
-            payloads = [(n, z.read(n)) for n in doc_entries]
 
         task = TaskRequest(
             intent=f"Đối soát hóa đơn kỳ {ky}",
@@ -411,37 +587,11 @@ def create_app(
             tenant_id=tenant,
             context={"mst_doanh_nghiep": mst_doanh_nghiep, "ky": ky},
         )
-        run_input = work_dir / task.task_id / "input"
-        inv_dir = run_input / "invoices"
-        inv_dir.mkdir(parents=True)
-        # index-prefixed basenames — two archive entries sharing a
-        # basename must not overwrite each other
-        for i, (name, data) in enumerate(payloads):
-            (inv_dir / f"{i:04d}-{Path(name).name}").write_bytes(data)
-        books_path = run_input / "books.csv"
-        books_path.write_bytes(bbytes)
-
-        pipeline = InvoiceReconPipeline(
-            inv_dir, books_path, work_dir / task.task_id / "out"
-        )
-        executor = DeterministicExecutor(
-            steps=pipeline.steps(),
-            gateway=CapabilityGateway(),
-            grant=_grant(task, pipeline),
-        )
-        # per-request registry + engine — mutating a shared registry here
-        # lets a concurrent upload replace this request's executor before
-        # its engine.run dispatches (cross-wired runs/artifacts)
-        req_registry = ExecutorRegistry()
-        req_registry.register(ExecutionStrategy.DETERMINISTIC, executor)
-        req_engine = WorkRunEngine(
-            req_registry, outcomes=outcomes, store=store
-        )
+        _write_inputs(task.task_id, payloads, bbytes)
+        pipeline = _pipeline_for(task)
         try:
             # worker thread — ingest/recon CPU must not stall the loop
-            run = await run_in_threadpool(
-                req_engine.run, task, ExecutionStrategy.DETERMINISTIC
-            )
+            run, pipeline = await run_in_threadpool(_sync_execute, task)
         except Exception as exc:
             raise HTTPException(
                 422, f"pipeline failed: {type(exc).__name__}: {exc}"
@@ -486,8 +636,85 @@ def create_app(
         return FileResponse(p, filename=p.name)
 
     @app.post("/workruns/{workrun_id}/decisions")
-    def decide(workrun_id: str, body: DecisionIn, request: Request):
+    async def decide(workrun_id: str, body: DecisionIn, request: Request):
         run = _load_scoped(workrun_id, request)
+
+        if body.decision_id:
+            # ask-back answer — the pending decision carries its own
+            # options/kind; the run may be awaiting input or candidate
+            try:
+                pending = store.load_decision(body.decision_id)
+            except Exception:
+                raise HTTPException(
+                    404, f"unknown decision {body.decision_id}"
+                )
+            if pending.workrun_id != workrun_id:
+                raise HTTPException(404, "decision does not belong to run")
+            try:
+                decided = pending.decide(
+                    by=body.decided_by, answer=body.answer
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc))
+            store.save_decision(decided)
+            if (
+                pending.kind == "option_choice"
+                and body.answer == "sửa sổ rồi chạy lại"
+            ):
+                run.mark_awaiting_input()
+                store.save_run(run)
+                store.save_decision(
+                    HumanDecision(
+                        workrun_id=workrun_id,
+                        prompt="Upload sổ kế toán đã sửa (csv)",
+                        options=("provided",),
+                        kind="missing_input",
+                    )
+                )
+                return _run_view(run)
+            if (
+                pending.kind == "option_choice"
+                and body.answer == "bỏ qua dòng lệch và chạy lại"
+            ):
+                pipeline = app.state.pipelines.get(
+                    workrun_id
+                ) or _rebuild_pipeline(run)
+                if pipeline is None or pipeline.result is None:
+                    raise HTTPException(
+                        409, "cannot rebuild result for exclusion re-run"
+                    )
+                excl = {
+                    s
+                    for r in pipeline.result.rows
+                    if r.status in _EXC_STATUSES
+                    for s in (*r.invoice_refs, *r.book_refs)
+                }
+                run.task = replace(
+                    run.task,
+                    context={
+                        **run.task.context,
+                        "exclude_sources": sorted(excl),
+                    },
+                )
+                try:
+                    run, pipeline = await run_in_threadpool(
+                        _sync_resume, run
+                    )
+                except Exception as exc:
+                    raise HTTPException(
+                        422,
+                        f"pipeline failed: {type(exc).__name__}: {exc}",
+                    )
+                finally:
+                    _write_summary(run.task.task_id, pipeline)
+                app.state.pipelines[run.workrun_id] = pipeline
+                _post_run_decisions(run, pipeline)
+                return _run_view(run)
+            # anomaly_confirm answers and the remaining option_choice
+            # path only record the answer — the approval ask opens once
+            # every ask-back is decided
+            return _run_view(run)
+
         # decisions only exist on a candidate awaiting review — terminal
         # or in-flight runs cannot accumulate decisions
         if run.status is not TaskStatus.CANDIDATE_COMPLETE:
@@ -497,11 +724,19 @@ def create_app(
                 "accept decisions",
             )
         if any(
+            d.status is DecisionStatus.PENDING
+            for d in store.list_pending_decisions(workrun_id)
+        ):
+            # ask-back questions first — the approval only opens once
+            # every question in the chain is answered
+            raise HTTPException(409, "run has unanswered questions")
+        if any(
             d.status is DecisionStatus.DECIDED
+            and d.kind == "approval"
             for d in store.list_decisions(workrun_id)
         ):
-            # one decided decision per run — a rejected result cannot be
-            # approved unchanged; correction means a new attempt (post-M-1)
+            # one decided approval per run — a rejected result cannot be
+            # approved unchanged; correction means a new attempt
             raise HTTPException(409, "run already has a decided decision")
         try:
             decision = HumanDecision(
@@ -513,8 +748,22 @@ def create_app(
             raise HTTPException(422, str(exc))
         store.save_decision(decision)
 
+        if body.answer == "request_changes":
+            # correction = new attempt on the same run (spec 002 AC3):
+            # pause for fixed inputs instead of opening a fresh run
+            run.mark_awaiting_input()
+            store.save_run(run)
+            store.save_decision(
+                HumanDecision(
+                    workrun_id=workrun_id,
+                    prompt="Upload file đã sửa (zip hóa đơn và/hoặc sổ csv)",
+                    options=("provided",),
+                    kind="missing_input",
+                )
+            )
+            return _run_view(run)
         if body.answer != "approve":
-            # rejected/needs changes: run stays candidate, decision recorded
+            # rejected: run stays candidate, decision recorded
             return {**_run_view(run), "decision": decision.status.value}
         pipeline = app.state.pipelines.get(
             workrun_id
@@ -558,6 +807,323 @@ def create_app(
         store.delete_run(workrun_id)
         app.state.pipelines.pop(workrun_id, None)
         return Response(status_code=204)
+
+    # -- request-agent endpoints (spec 002) ---------------------------------
+
+    @app.post("/tasks")
+    @limiter.limit(run_rate_limit)
+    async def create_task(
+        request: Request,
+        tenant_id: str | None = Form(None),
+        intent: str = Form(...),
+        mst_doanh_nghiep: str | None = Form(None),
+        ky: str | None = Form(None),
+        invoices_zip: UploadFile | None = File(None),
+        books: UploadFile | None = File(None),
+    ):
+        """User request intake: free-text VN intent -> router -> governed
+        run, or AWAITING_INPUT + a missing_input question when required
+        inputs are absent."""
+        tenant = _auth_tenant(request) or tenant_id
+        if not tenant:
+            raise HTTPException(
+                422, "tenant_id required when no api keys are configured"
+            )
+        intent = intent.strip()
+        if not intent:
+            raise HTTPException(422, "intent is empty")
+
+        guard = BudgetGuard(
+            workrun_id=f"intent:{tenant}:{time.time_ns()}",
+            cap_usd=llm_budget,
+        )
+        try:
+            routed = route_intent(
+                intent,
+                outcomes,
+                llm=llm_gateway,
+                guard=guard,
+                model=llm_model,
+            )
+        except Exception:
+            # budget exhausted / provider down — degrade to keyword
+            routed = route_intent(intent, outcomes)
+        if routed.outcome_type is None:
+            return {
+                "status": "clarify",
+                "clarify_question": routed.clarify_question
+                or "Anh mô tả lại việc cần làm?",
+                "router_via": routed.via,
+            }
+
+        provided: set[str] = set()
+        zbytes = await invoices_zip.read(max_zip_bytes + 1) if (
+            invoices_zip is not None and invoices_zip.filename
+        ) else b""
+        bbytes = await books.read(max_books_bytes + 1) if (
+            books is not None and books.filename
+        ) else b""
+        payloads: list[tuple[str, bytes]] = []
+        if zbytes:
+            payloads = _read_zip_payloads(zbytes)
+            provided.add("invoices_zip")
+        if bbytes:
+            if len(bbytes) > max_books_bytes:
+                raise HTTPException(
+                    413, f"books exceeds {max_books_bytes} bytes"
+                )
+            provided.add("books")
+
+        spec = outcomes.get(routed.outcome_type)
+        missing = [
+            i
+            for i in spec.requires_inputs
+            if i.required and i.name not in provided
+        ]
+        ctx = {
+            "thread_id": "",  # filled with task_id below
+            "intent": intent,
+            "router_via": routed.via,
+            **routed.context,
+        }
+        if mst_doanh_nghiep:
+            ctx["mst_doanh_nghiep"] = mst_doanh_nghiep
+        if ky:
+            ctx["ky"] = ky
+        task = TaskRequest(
+            intent=intent,
+            mode=TaskMode.GOVERNED_OUTCOME,
+            outcome_type=routed.outcome_type,
+            tenant_id=tenant,
+            context=ctx,
+        )
+        task = replace(task, context={**task.context, "thread_id": task.task_id})
+
+        if missing:
+            # intake pauses before any write — the run exists so the
+            # thread survives restarts, but no attempt has started
+            run = WorkRun(task=task)
+            run.mark_awaiting_input()
+            store.save_run(run)
+            store.save_decision(
+                HumanDecision(
+                    workrun_id=run.workrun_id,
+                    prompt="Thiếu đầu vào: "
+                    + ", ".join(i.label_vn for i in missing),
+                    options=("provided",),
+                    kind="missing_input",
+                )
+            )
+            return _run_view(run)
+
+        _write_inputs(task.task_id, payloads, bbytes)
+        pipeline = _pipeline_for(task)
+        try:
+            run, pipeline = await run_in_threadpool(_sync_execute, task)
+        except Exception as exc:
+            raise HTTPException(
+                422, f"pipeline failed: {type(exc).__name__}: {exc}"
+            )
+        finally:
+            _write_summary(task.task_id, pipeline)
+        app.state.pipelines[run.workrun_id] = pipeline
+        _post_run_decisions(run, pipeline)
+        return _run_view(run)
+
+    @app.post("/tasks/{workrun_id}/inputs")
+    @limiter.limit(run_rate_limit)
+    async def supply_inputs(
+        workrun_id: str,
+        request: Request,
+        invoices_zip: UploadFile | None = File(None),
+        books: UploadFile | None = File(None),
+    ):
+        """Ask-back continuation: upload the missing inputs, then resume
+        the same run (attempt #2 — thread keeps one run id)."""
+        run = _load_scoped(workrun_id, request)
+        if run.status is not TaskStatus.AWAITING_INPUT:
+            raise HTTPException(
+                409, f"run is {run.status.value} — not awaiting input"
+            )
+        pending = next(
+            (
+                d
+                for d in store.list_pending_decisions(workrun_id)
+                if d.kind == "missing_input"
+            ),
+            None,
+        )
+        if pending is None:
+            raise HTTPException(409, "no input request pending")
+
+        zbytes = await invoices_zip.read(max_zip_bytes + 1) if (
+            invoices_zip is not None and invoices_zip.filename
+        ) else b""
+        bbytes = await books.read(max_books_bytes + 1) if (
+            books is not None and books.filename
+        ) else b""
+        payloads = _read_zip_payloads(zbytes) if zbytes else []
+        if bbytes and len(bbytes) > max_books_bytes:
+            raise HTTPException(
+                413, f"books exceeds {max_books_bytes} bytes"
+            )
+        if not payloads and not bbytes:
+            raise HTTPException(422, "no inputs supplied")
+        _write_inputs(run.task.task_id, payloads, bbytes or None)
+
+        # a partial delivery keeps the run paused — the question stays
+        # pending until every required input is on disk
+        spec = outcomes.get(run.task.outcome_type)
+        run_input = work_dir / run.task.task_id / "input"
+        have: set[str] = set()
+        inv_dir = run_input / "invoices"
+        if inv_dir.is_dir() and any(inv_dir.iterdir()):
+            have.add("invoices_zip")
+        if (run_input / "books.csv").is_file():
+            have.add("books")
+        if any(
+            i.required and i.name not in have for i in spec.requires_inputs
+        ):
+            return _run_view(run)
+
+        store.save_decision(
+            pending.decide(by=run.task.tenant_id, answer="provided")
+        )
+        pipeline = _pipeline_for(run.task)
+        try:
+            run, pipeline = await run_in_threadpool(_sync_resume, run)
+        except Exception as exc:
+            raise HTTPException(
+                422, f"pipeline failed: {type(exc).__name__}: {exc}"
+            )
+        finally:
+            _write_summary(run.task.task_id, pipeline)
+        app.state.pipelines[run.workrun_id] = pipeline
+        _post_run_decisions(run, pipeline)
+        return _run_view(run)
+
+    @app.get("/tasks/{thread_id}")
+    def get_thread(thread_id: str, request: Request):
+        """Thread view: every run of one user request + open questions —
+        the UI's single poll target."""
+        tenant = _auth_tenant(request) or request.query_params.get(
+            "tenant_id", ""
+        )
+        runs = store.list_runs_by_thread(tenant, thread_id)
+        if not runs:
+            raise HTTPException(404, f"unknown thread {thread_id}")
+        return {
+            "thread_id": thread_id,
+            "runs": [_run_view(r) for r in runs],
+        }
+
+    @app.get("/workruns/{workrun_id}/evidence")
+    def evidence(workrun_id: str, request: Request):
+        """Evidence export — what a verifier needs to check the result
+        independently: sealed manifest + declared digests of every
+        deliverable (spec 002 AC4)."""
+        run = _load_scoped(workrun_id, request)
+        try:
+            m = store.load_manifest(run.workrun_id)
+        except Exception:
+            raise HTTPException(
+                404, f"no manifest for workrun {workrun_id}"
+            )
+        return {
+            "workrun_id": run.workrun_id,
+            "intent": run.task.intent,
+            "outcome_type": run.task.outcome_type,
+            "manifest": _manifest_view(m),
+            "deliverables": [
+                {
+                    "deliverable_id": d.deliverable_id,
+                    "kind": d.kind,
+                    "sha256": d.sha256,
+                    "name": Path(d.uri).name if d.uri else "",
+                }
+                for d in run.deliverables
+            ],
+        }
+
+    @app.post("/verify")
+    @limiter.limit(rate_limit)
+    async def verify(
+        request: Request,
+        evidence_json: UploadFile = File(...),
+        files: list[UploadFile] = File(...),
+    ):
+        """Public verify-by-them: upload an evidence export + the
+        artifacts it declares. PASS = every declared digest matches a
+        supplied file AND the sealed manifest_hash recomputes. No auth —
+        verification must work without trusting this service."""
+        try:
+            ev = json.loads(await evidence_json.read())
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(400, f"evidence_json: not json ({exc})")
+        declared = {
+            d["deliverable_id"]: (d.get("sha256", ""), d.get("name", ""))
+            for d in ev.get("deliverables", [])
+        }
+        supplied: dict[str, tuple[str, str]] = {}
+        for f in files:
+            data = await f.read(max_unpacked_bytes + 1)
+            supplied[f.filename or ""] = (
+                hashlib.sha256(data).hexdigest(),
+                f.filename or "",
+            )
+        artifacts = []
+        for did, (want_sha, want_name) in declared.items():
+            got = next(
+                (
+                    (name, sha)
+                    for name, (sha, _) in supplied.items()
+                    if name == want_name or sha == want_sha
+                ),
+                None,
+            )
+            artifacts.append(
+                {
+                    "deliverable_id": did,
+                    "name": want_name,
+                    "expected_sha256": want_sha,
+                    "got_sha256": got[1] if got else None,
+                    "ok": bool(got and got[1] == want_sha),
+                }
+            )
+        # manifest_hash recomputed over the sealed view's canonical form
+        man = ev.get("manifest", {})
+        checks = man.get("checks", [])
+        canonical = json.dumps(
+            {
+                "workrun_id": man.get("workrun_id") or ev.get("workrun_id"),
+                "checks": [
+                    [
+                        c.get("name"),
+                        c.get("result"),
+                        c.get("detail"),
+                        c.get("validator_ref"),
+                        c.get("evidence_hash"),
+                    ]
+                    for c in checks
+                ],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        manifest_ok = (
+            hashlib.sha256(canonical).hexdigest()
+            == man.get("manifest_hash")
+        )
+        ok = manifest_ok and bool(artifacts) and all(
+            a["ok"] for a in artifacts
+        )
+        return {
+            "verdict": "PASS" if ok else "FAIL",
+            "manifest_ok": manifest_ok,
+            "manifest_hash": man.get("manifest_hash"),
+            "recomputed_hash": hashlib.sha256(canonical).hexdigest(),
+            "artifacts": artifacts,
+        }
 
     return app
 

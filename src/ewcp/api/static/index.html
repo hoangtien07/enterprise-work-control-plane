@@ -3,225 +3,312 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>EWCP — Đối soát hóa đơn có kiểm chứng</title>
+<title>EWCP — Trợ lý nghiệp vụ có kiểm chứng</title>
 <style>
   :root{--bg:#0f1216;--panel:#171c22;--border:#2a323c;--txt:#e6eaf0;--mut:#8b97a5;--acc:#4f8ef7;--ok:#3fb96f;--warn:#e0a23c;--bad:#e05252}
   *{box-sizing:border-box}
   body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.5 system-ui,sans-serif}
-  .wrap{max-width:960px;margin:0 auto;padding:24px 16px 64px}
+  .wrap{max-width:820px;margin:0 auto;padding:24px 16px 64px}
   h1{font-size:20px;margin:0 0 4px}
   .sub{color:var(--mut);font-size:13px;margin-bottom:20px}
   .card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:16px;margin-bottom:16px}
-  .card h2{font-size:14px;margin:0 0 12px;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}
+  .card h2{font-size:13px;margin:0 0 12px;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}
   label{display:block;font-size:13px;color:var(--mut);margin:10px 0 4px}
-  input,select{width:100%;background:#0d1117;border:1px solid var(--border);border-radius:6px;color:var(--txt);padding:8px 10px;font:inherit}
+  input,textarea{width:100%;background:#0d1117;border:1px solid var(--border);border-radius:6px;color:var(--txt);padding:8px 10px;font:inherit}
   input[type=file]{padding:6px}
+  textarea{min-height:64px;resize:vertical}
   button{background:var(--acc);color:#fff;border:0;border-radius:6px;padding:9px 16px;font:inherit;cursor:pointer;margin-top:12px}
   button.sec{background:transparent;border:1px solid var(--border);color:var(--txt)}
   button.ok{background:var(--ok)}
   button.bad{background:transparent;border:1px solid var(--bad);color:var(--bad)}
   button:disabled{opacity:.45;cursor:default}
-  table{width:100%;border-collapse:collapse;font-size:13px}
-  th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--border);vertical-align:top}
-  th{color:var(--mut);font-weight:500}
-  .row{display:flex;gap:12px;flex-wrap:wrap}
-  .row>div{flex:1;min-width:180px}
+  .msg{border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:10px}
+  .msg.user{background:#13202f;border-color:#1e3a55}
+  .msg.sys{background:var(--panel)}
+  .msg .who{font-size:12px;color:var(--mut);margin-bottom:4px}
   .pill{display:inline-block;padding:2px 10px;border-radius:99px;font-size:12px;font-weight:600}
   .pill.verified{background:#123524;color:var(--ok)}
   .pill.candidate_complete{background:#3a2f10;color:var(--warn)}
+  .pill.awaiting_input{background:#2a2108;color:var(--warn)}
   .pill.failed{background:#3a1515;color:var(--bad)}
-  .pill.approve{background:#123524;color:var(--ok)}
-  .pill.reject,.pill.request_changes{background:#3a1515;color:var(--bad)}
-  .pill.other{background:#1c2733;color:var(--acc)}
+  .pill.running{background:#13202f;color:var(--acc)}
   .mono{font-family:ui-monospace,monospace;font-size:12px;word-break:break-all}
   .err{color:var(--bad);font-size:13px;margin-top:8px;white-space:pre-wrap}
   .info{color:var(--mut);font-size:13px;margin-top:8px}
   a{color:var(--acc);cursor:pointer}
-  .run{cursor:pointer}
-  .run:hover{background:#1a2129}
   .hidden{display:none}
-  #banner{position:sticky;top:0;background:#0f1216e8;padding:8px 0;z-index:5}
+  .opts{display:flex;gap:8px;flex-wrap:wrap}
+  .opts button{margin-top:8px}
+  .row{display:flex;gap:12px;flex-wrap:wrap}
+  .row>div{flex:1;min-width:200px}
+  .verdict{font-size:22px;font-weight:700;text-align:center;padding:14px;border-radius:10px;margin-top:8px}
+  .verdict.pass{background:#123524;color:var(--ok)}
+  .verdict.fail{background:#3a1515;color:var(--bad)}
+  table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}
+  th,td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--border)}
+  th{color:var(--mut);font-weight:500}
+  #banner{position:sticky;top:0;background:#0f1216e8;padding:8px 0;z-index:5;backdrop-filter:blur(4px)}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div id="banner">
-    <h1>EWCP — Đối soát hóa đơn ↔ sổ sách</h1>
-    <div class="sub">Kết quả được <b>kiểm chứng</b>: chỉ khi mọi kiểm tra đạt + có người duyệt, manifest mới được niêm phong (sealed).</div>
+    <h1>EWCP — Trợ lý nghiệp vụ có kiểm chứng</h1>
+    <div class="sub">Gửi yêu cầu bằng tiếng Việt — hệ thống tự làm, hỏi lại khi thiếu, và <b>niêm phong bằng chứng</b> để ai cũng kiểm tra lại được.</div>
   </div>
 
-  <div class="card">
+  <div class="card" id="auth">
     <h2>Đăng nhập</h2>
     <div class="row">
-      <div><label>API key (tenant) — để trống nếu dev-mode: nhập tenant id</label><input id="apikey" placeholder="vd: demo-key" autocomplete="off"></div>
-      <div><label>Người duyệt (email/tên)</label><input id="decidedby" placeholder="ketoan@cty.vn"></div>
+      <div><label>API key</label><input id="apikey" placeholder="demo key" autocomplete="off"></div>
+      <div><label>Tên người duyệt</label><input id="decidedby" placeholder="ketoan@cty.vn"></div>
+      <div><label>Tenant (dev-mode, để trống khi có key)</label><input id="tenant" placeholder="demo"></div>
     </div>
-    <div class="info" id="who"></div>
   </div>
 
   <div class="card">
-    <h2>Chạy đối soát mới</h2>
+    <h2>Yêu cầu của anh/chị</h2>
+    <textarea id="intent" placeholder="vd: đối soát hóa đơn tháng 9/2025 giúp tôi"></textarea>
     <div class="row">
-      <div><label>MST doanh nghiệp</label><input id="mst" placeholder="0300000001"></div>
-      <div><label>Kỳ (YYYY-MM)</label><input id="ky" placeholder="2025-09"></div>
+      <div><label>Zip hóa đơn (nếu có)</label><input type="file" id="fzip" accept=".zip"></div>
+      <div><label>Sổ kế toán csv (nếu có)</label><input type="file" id="fbooks" accept=".csv"></div>
     </div>
-    <label>Zip hóa đơn (.xml/.pdf/.txt)</label><input type="file" id="zip" accept=".zip">
-    <label>Sổ sách CSV</label><input type="file" id="books" accept=".csv">
-    <button id="btnRun">Chạy đối soát</button>
-    <div class="err" id="runErr"></div>
+    <button id="send">Gửi yêu cầu</button>
+    <div class="err" id="sendErr"></div>
   </div>
 
-  <div class="card">
-    <h2>Các lượt chạy</h2>
-    <button class="sec" id="btnRefresh">Tải lại</button>
-    <table id="runsTbl" class="hidden" style="margin-top:10px">
-      <thead><tr><th>Trạng thái</th><th>WorkRun</th><th>Hóa đơn / sổ</th><th>Lỗi ingest</th><th></th></tr></thead>
-      <tbody id="runsBody"></tbody>
-    </table>
-    <div class="info" id="runsEmpty">Chưa có lượt chạy nào.</div>
-  </div>
+  <div id="thread"></div>
 
-  <div class="card hidden" id="detail">
-    <h2>Chi tiết lượt chạy</h2>
-    <div id="detBody"></div>
-    <div class="row" style="margin-top:12px">
-      <div><button class="ok" id="btnApprove">Duyệt & niêm phong</button></div>
-      <div><button class="bad" id="btnReject">Từ chối</button></div>
-    </div>
-    <div class="err" id="detErr"></div>
-  </div>
-
-  <div class="card hidden" id="manifest">
-    <h2>Manifest niêm phong</h2>
-    <div class="mono" id="mfHash"></div>
-    <table id="mfTbl"><thead><tr><th>Kiểm tra</th><th>Kết quả</th><th>Chi tiết</th><th>Validator</th></tr></thead><tbody id="mfBody"></tbody></table>
+  <div class="card hidden" id="verifyCard">
+    <h2>Kiểm chứng độc lập</h2>
+    <div class="info">Ai cũng có thể kiểm chứng lại kết quả mà không cần tin hệ thống: tải evidence.json của run, thử sửa 1 ô trong file kết quả rồi upload cả hai — hệ thống sẽ nói đúng chỗ bị sửa.</div>
+    <label>evidence.json</label><input type="file" id="vev" accept=".json">
+    <label>Các file kết quả (xlsx…)</label><input type="file" id="vfiles" multiple>
+    <button class="sec" id="vbtn">Kiểm chứng</button>
+    <div id="vout"></div>
   </div>
 </div>
+
 <script>
-const $ = id => document.getElementById(id);
-const KEY = () => $('apikey').value.trim();
-// dev-mode (no keys configured server-side): the same input claims a
-// tenant id; 'demo' when empty. Server ignores it when keys exist.
-const TENANT = () => KEY() || 'demo';
-const hdr = () => KEY() ? {'X-Api-Key': KEY()} : {};
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-// sessionStorage — key must not outlive the tab on shared devices
-$('apikey').value = sessionStorage.getItem('ewcp_key') || '';
-$('decidedby').value = sessionStorage.getItem('ewcp_by') || '';
-let current = null;
+const esc = s => String(s ?? "").replace(/[&<>"']/g,
+  c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const key = () => document.getElementById("apikey").value.trim();
+const who = () => document.getElementById("decidedby").value.trim() || "nguoi-dung";
+const tenant = () => document.getElementById("tenant").value.trim() || "demo";
+const hdr = () => key() ? {"X-Api-Key": key()} : {};
 
-async function api(path, opts = {}) {
-  opts.headers = {...hdr(), ...(opts.headers || {})};
-  const r = await fetch(path, opts);
-  if (!r.ok) {
-    const b = await r.json().catch(() => ({}));
-    throw new Error((b.detail || r.statusText) + ` (${r.status})`);
-  }
-  return r;
+document.getElementById("apikey").value = sessionStorage.getItem("ewcp_key") || "";
+document.getElementById("decidedby").value = sessionStorage.getItem("ewcp_who") || "";
+document.getElementById("apikey").addEventListener("change", e =>
+  sessionStorage.setItem("ewcp_key", e.target.value.trim()));
+document.getElementById("decidedby").addEventListener("change", e =>
+  sessionStorage.setItem("ewcp_who", e.target.value.trim()));
+
+const thread = document.getElementById("thread");
+
+function bubble(cls, whoTxt, html) {
+  const d = document.createElement("div");
+  d.className = "msg " + cls;
+  d.innerHTML = `<div class="who">${esc(whoTxt)}</div>${html}`;
+  thread.appendChild(d);
+  d.scrollIntoView({behavior: "smooth", block: "nearest"});
+  return d;
+}
+const sysMsg = html => bubble("sys", "Hệ thống", html);
+const userMsg = html => bubble("user", "Anh/chị", html);
+
+async function post(url, body, isJson) {
+  const r = await fetch(url, {
+    method: "POST",
+    headers: isJson ? {...hdr(), "Content-Type": "application/json"} : hdr(),
+    body: isJson ? JSON.stringify(body) : body,
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.detail ? JSON.stringify(j.detail) : `${r.status}`);
+  return j;
 }
 
-function pill(s) {
-  const cls = {verified:'verified',candidate_complete:'candidate_complete',failed:'failed',PASS:'verified',approve:'approve',reject:'reject',request_changes:'reject'}[s] || 'other';
-  return `<span class="pill ${cls}">${esc(s)}</span>`;
+function pill(status) {
+  const labels = {
+    verified: "Đã niêm phong", candidate_complete: "Chờ duyệt",
+    awaiting_input: "Chờ đầu vào", failed: "Lỗi",
+    running: "Đang xử lý", awaiting_approval: "Chờ phê duyệt",
+    received: "Đã nhận", cancelled: "Đã hủy",
+  };
+  return `<span class="pill ${esc(status)}">${esc(labels[status] || status)}</span>`;
 }
 
-async function downloadDeliverable(wid, did, ev) {
-  ev.preventDefault(); ev.stopPropagation();
-  const rr = await api(`/workruns/${wid}/deliverables/${did}`);
-  const blob = await rr.blob();
-  const u = URL.createObjectURL(blob);
-  const t = document.createElement('a'); t.href = u;
-  t.download = rr.headers.get('content-disposition')?.match(/filename="?([^";]+)/)?.[1] || did;
-  t.click();
-}
-
-async function loadRuns() {
-  sessionStorage.setItem('ewcp_key', KEY());
-  try {
-    const runs = await (await api('/workruns?tenant_id=' + encodeURIComponent(TENANT()))).json();
-    $('who').textContent = 'Tenant đăng nhập thành công — ' + esc(runs[0]?.tenant_id || TENANT());
-    $('runsBody').innerHTML = '';
-    $('runsEmpty').style.display = runs.length ? 'none' : 'block';
-    $('runsTbl').classList.toggle('hidden', !runs.length);
-    for (const r of runs) {
-      const tr = document.createElement('tr');
-      tr.className = 'run';
-      tr.innerHTML = `<td>${pill(r.status)}</td>
-        <td class="mono">${esc(r.workrun_id.slice(0,8))}…</td>
-        <td>${r.counts ? esc(r.counts.invoices) + ' / ' + esc(r.counts.book_rows) : '—'}</td>
-        <td>${(r.ingest_errors||[]).length + (r.skipped||[]).length}</td>
-        <td>${r.deliverables.map(d => `<a data-wid="${esc(r.workrun_id)}" data-did="${esc(d.deliverable_id)}" href="#">${esc(d.kind)}</a>`).join('<br>')}</td>`;
-      tr.onclick = e => { if (!e.target.closest('a')) openRun(r.workrun_id); };
-      tr.querySelectorAll('a[data-did]').forEach(a =>
-        a.addEventListener('click', ev => downloadDeliverable(a.dataset.wid, a.dataset.did, ev)));
-      $('runsBody').appendChild(tr);
+function renderQuestions(run) {
+  for (const q of run.pending_questions || []) {
+    if (q.kind === "missing_input") {
+      const el = sysMsg(`${esc(q.prompt)}<div class="row">
+        <div><label>Zip hóa đơn</label><input type="file" class="qzip" accept=".zip"></div>
+        <div><label>Sổ kế toán csv</label><input type="file" class="qbooks" accept=".csv"></div>
+      </div>`);
+      const b = document.createElement("button");
+      b.textContent = "Gửi file";
+      b.onclick = async () => {
+        b.disabled = true;
+        const fd = new FormData();
+        const z = el.querySelector(".qzip").files[0];
+        const bk = el.querySelector(".qbooks").files[0];
+        if (z) fd.append("invoices_zip", z);
+        if (bk) fd.append("books", bk);
+        try {
+          const j = await post(`/tasks/${run.workrun_id}/inputs`, fd);
+          renderRun(j);
+        } catch (e) { sysMsg(`<span class="err">${esc(e.message)}</span>`); }
+      };
+      el.appendChild(b);
+    } else {
+      const el = sysMsg(`${esc(q.prompt)}<div class="opts"></div>`);
+      const opts = el.querySelector(".opts");
+      for (const o of q.options || []) {
+        const b = document.createElement("button");
+        b.className = "sec"; b.textContent = o;
+        b.onclick = async () => {
+          opts.querySelectorAll("button").forEach(x => x.disabled = true);
+          userMsg(esc(o));
+          try {
+            const j = await post(`/workruns/${run.workrun_id}/decisions`, {
+              decided_by: who(), answer: o, decision_id: q.decision_id,
+            }, true);
+            renderRun(j);
+          } catch (e) { sysMsg(`<span class="err">${esc(e.message)}</span>`); }
+        };
+        opts.appendChild(b);
+      }
     }
-  } catch (e) { $('who').textContent = 'Lỗi: ' + e.message; }
+  }
 }
 
-async function openRun(wid) {
-  current = wid;
-  const r = await (await api('/workruns/' + wid)).json();
-  $('detail').classList.remove('hidden');
-  const errs = [...(r.ingest_errors||[]), ...(r.skipped||[]).map(s=>'skipped: '+s)].map(esc);
-  const decided = r.decision ? `<tr><th>Đã quyết định</th><td>${pill(r.decision.answer)} bởi ${esc(r.decision.decided_by)}</td></tr>` : '';
-  $('detBody').innerHTML = `
-    <table><tr><th>Trạng thái</th><td>${pill(r.status)}</td></tr>
-    <tr><th>WorkRun</th><td class="mono">${esc(r.workrun_id)}</td></tr>
-    ${decided}
-    ${r.error ? `<tr><th>Lỗi</th><td class="err">${esc(r.error)}</td></tr>` : ''}
-    ${errs.length ? `<tr><th>Ingest</th><td>${errs.join('<br>')}</td></tr>` : ''}
-    <tr><th>Deliverables</th><td>${r.deliverables.map(d => `<a class="dl" data-did="${esc(d.deliverable_id)}" href="#">${esc(d.kind)} (${esc(d.sha256.slice(0,10))}…)</a>`).join('<br>')}</td></tr></table>`;
-  document.querySelectorAll('.dl').forEach(a =>
-    a.addEventListener('click', ev => downloadDeliverable(wid, a.dataset.did, ev)));
-  // decided decision is final — server 409s a second one, so the UI
-  // must not invite it
-  const actionable = r.status === 'candidate_complete' && !r.decision;
-  $('btnApprove').disabled = $('btnReject').disabled = !actionable;
-  try {
-    const m = await (await api(`/workruns/${wid}/manifest`)).json();
-    showManifest(m);
-  } catch { $('manifest').classList.add('hidden'); }
+function renderRun(run) {
+  currentWid = run.workrun_id;
+  currentTid = run.thread_id || currentTid;
+  sysMsg(`${pill(run.status)} <b>${esc(run.step_label || "")}</b>`);
+
+  if (run.status === "candidate_complete" || run.status === "verified") {
+    const counts = run.counts || {};
+    let h = `<div>Kết quả: ${esc(counts.invoices ?? "?")} hóa đơn, ` +
+      `${esc(counts.book_rows ?? "?")} dòng sổ.</div>`;
+    if (run.ingest_errors?.length)
+      h += `<div class="err">Lỗi đọc file: ${run.ingest_errors.map(esc).join("; ")}</div>`;
+    if (run.skipped?.length)
+      h += `<div class="info">Bỏ qua (không phải hóa đơn): ${run.skipped.map(esc).join(", ")}</div>`;
+    for (const d of run.deliverables || []) {
+      const url = `/workruns/${run.workrun_id}/deliverables/${d.deliverable_id}`;
+      h += `<div>📄 <a href="${url}" data-dl data-name="${esc(d.name || d.kind)}">Tải ${esc(d.kind)} (${esc(d.name || "xlsx")})</a></div>`;
+    }
+    sysMsg(h);
+    thread.querySelectorAll("a[data-dl]").forEach(a => {
+      a.onclick = async e => {
+        e.preventDefault();
+        const r = await fetch(a.href, {headers: hdr()});
+        const blob = await r.blob();
+        const u = URL.createObjectURL(blob);
+        const x = document.createElement("a");
+        x.href = u; x.download = a.dataset.name;
+        x.click(); URL.revokeObjectURL(u);
+      };
+    });
+  }
+
+  renderQuestions(run);
+
+  if (run.status === "candidate_complete" && !(run.pending_questions || []).length) {
+    const el = sysMsg(`Kết quả đã qua kiểm tra tự động. Người duyệt quyết định niêm phong:<div class="opts"></div>`);
+    const opts = el.querySelector(".opts");
+    const acts = [
+      ["approve", "Duyệt & niêm phong", "ok"],
+      ["reject", "Từ chối", "bad"],
+      ["request_changes", "Yêu cầu sửa", "sec"],
+    ];
+    for (const [ans, label, cls] of acts) {
+      const b = document.createElement("button");
+      b.className = cls; b.textContent = label;
+      b.onclick = async () => {
+        opts.querySelectorAll("button").forEach(x => x.disabled = true);
+        userMsg(esc(label));
+        try {
+          const j = await post(`/workruns/${run.workrun_id}/decisions`, {
+            decided_by: who(), answer: ans,
+          }, true);
+          renderRun(j);
+        } catch (e) { sysMsg(`<span class="err">${esc(e.message)}</span>`); }
+      };
+      opts.appendChild(b);
+    }
+  }
+
+  if (run.status === "verified") {
+    const el = sysMsg(
+      `✅ <b>Đã niêm phong.</b> manifest_hash: <span class="mono">${esc(run.manifest_hash || "xem /manifest")}</span>` +
+      `<div class="info">Bằng chứng không thể sửa mà không bị phát hiện — mời kiểm chứng độc lập ở cuối trang.</div>`);
+    const b = document.createElement("button");
+    b.className = "sec"; b.textContent = "Tải evidence.json";
+    b.onclick = async () => {
+      const r = await fetch(`/workruns/${run.workrun_id}/evidence`, {headers: hdr()});
+      const blob = await r.blob();
+      const u = URL.createObjectURL(blob);
+      const x = document.createElement("a");
+      x.href = u; x.download = "evidence.json"; x.click(); URL.revokeObjectURL(u);
+      document.getElementById("verifyCard").classList.remove("hidden");
+      document.getElementById("verifyCard").scrollIntoView({behavior: "smooth"});
+    };
+    el.appendChild(b);
+    document.getElementById("verifyCard").classList.remove("hidden");
+  }
+
+  if (run.status === "failed" && run.error)
+    sysMsg(`<span class="err">Lỗi: ${esc(run.error)}</span>`);
 }
 
-function showManifest(m) {
-  $('manifest').classList.remove('hidden');
-  $('mfHash').textContent = 'manifest_hash: ' + m.manifest_hash;
-  $('mfBody').innerHTML = m.checks.map(c => `<tr><td>${esc(c.name)}</td><td>${pill(c.result)}</td><td class="mono">${esc(c.detail||'')}</td><td class="mono">${esc(c.validator_ref)}</td></tr>`).join('');
-}
-
-$('btnRun').onclick = async () => {
-  $('runErr').textContent = '';
+document.getElementById("send").onclick = async () => {
+  const intent = document.getElementById("intent").value.trim();
+  if (!intent) return;
+  const btn = document.getElementById("send");
+  btn.disabled = true;
+  document.getElementById("sendErr").textContent = "";
+  userMsg(esc(intent));
   const fd = new FormData();
-  fd.append('tenant_id', TENANT());
-  fd.append('mst_doanh_nghiep', $('mst').value.trim());
-  fd.append('ky', $('ky').value.trim());
-  fd.append('invoices_zip', $('zip').files[0] || new Blob());
-  fd.append('books', $('books').files[0] || new Blob());
-  $('btnRun').disabled = true; $('btnRun').textContent = 'Đang chạy…';
+  fd.append("intent", intent);
+  if (!key()) fd.append("tenant_id", tenant());
+  const z = document.getElementById("fzip").files[0];
+  const bk = document.getElementById("fbooks").files[0];
+  if (z) fd.append("invoices_zip", z);
+  if (bk) fd.append("books", bk);
   try {
-    const r = await (await api('/outcomes/invoice_recon/run', {method:'POST', body:fd})).json();
-    await loadRuns(); openRun(r.workrun_id);
-  } catch (e) { $('runErr').textContent = e.message; }
-  $('btnRun').disabled = false; $('btnRun').textContent = 'Chạy đối soát';
+    const j = await post("/tasks", fd);
+    if (j.status === "clarify") {
+      sysMsg(esc(j.clarify_question || "Mô tả lại giúp tôi?"));
+    } else {
+      renderRun(j);
+    }
+  } catch (e) {
+    document.getElementById("sendErr").textContent = e.message;
+  } finally { btn.disabled = false; }
 };
 
-$('btnRefresh').onclick = loadRuns;
-$('apikey').onchange = loadRuns;
-
-$('btnApprove').onclick = () => decide('approve');
-$('btnReject').onclick = () => decide('reject');
-async function decide(answer) {
-  sessionStorage.setItem('ewcp_by', $('decidedby').value.trim());
-  $('detErr').textContent = '';
+document.getElementById("vbtn").onclick = async () => {
+  const out = document.getElementById("vout");
+  out.innerHTML = "";
+  const fd = new FormData();
+  const ev = document.getElementById("vev").files[0];
+  if (!ev) { out.innerHTML = '<div class="err">Chưa chọn evidence.json</div>'; return; }
+  fd.append("evidence_json", ev);
+  for (const f of document.getElementById("vfiles").files) fd.append("files", f);
   try {
-    await api(`/workruns/${current}/decisions`, {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({decided_by: $('decidedby').value.trim() || 'demo', answer})
-    });
-    await loadRuns(); openRun(current);
-  } catch (e) { $('detErr').textContent = e.message; }
-}
+    const j = await post("/verify", fd);
+    out.innerHTML = `<div class="verdict ${j.verdict === "PASS" ? "pass" : "fail"}">${esc(j.verdict)}</div>` +
+      (j.artifacts || []).map(a =>
+        `<div class="info">${a.ok ? "✅" : "❌"} ${esc(a.name)} — ` +
+        `${a.ok ? "khớp" : `hash lệch: <span class="mono">${esc((a.got_sha256 || "?").slice(0, 16))}…</span>`}</div>`
+      ).join("") +
+      `<div class="info">Manifest: ${j.manifest_ok ? "✅ hash khớp" : "❌ hash lệch"}</div>`;
+  } catch (e) {
+    out.innerHTML = `<div class="err">${esc(e.message)}</div>`;
+  }
+};
 </script>
 </body>
 </html>

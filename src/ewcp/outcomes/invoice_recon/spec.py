@@ -13,7 +13,7 @@ from decimal import Decimal
 
 from ewcp.kernel.evidence import CheckResult, StateCheck
 from ewcp.kernel.models import Deliverable
-from ewcp.kernel.outcome import OutcomeSpec
+from ewcp.kernel.outcome import InputReq, OutcomeSpec
 
 from .model import Invoice, LedgerEntry
 from .recon.match import ReconResult, ReconStatus
@@ -25,6 +25,10 @@ SPEC = OutcomeSpec(
     description=(
         "Đối soát hóa đơn đầu vào 1 kỳ: canonical input -> trạng thái "
         "từng dòng -> exceptions + reconciliation + manifest."
+    ),
+    requires_inputs=(
+        InputReq("invoices_zip", ".zip", "Zip chứa file hóa đơn (xml/pdf)"),
+        InputReq("books", ".csv", "Sổ kế toán kỳ này (csv export)"),
     ),
 )
 

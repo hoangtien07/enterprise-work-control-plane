@@ -55,11 +55,16 @@ class InvoiceReconPipeline:
         books_file: Path,
         work_dir: Path,
         run_id: str | None = None,
+        exclude_sources: frozenset[str] = frozenset(),
     ) -> None:
         self.invoices_dir = Path(invoices_dir)
         self.books_file = Path(books_file)
         self.work_dir = Path(work_dir)
         self.run_id = run_id or uuid.uuid4().hex[:8]
+        # sources the user chose to drop on a re-run (ask-back option
+        # "bỏ qua dòng lệch") — excluded at ingest so recon only sees
+        # the kept rows
+        self.exclude_sources = exclude_sources
         self.out_dir = self.work_dir / self.run_id
         self.invoices: list[Invoice] = []
         self.books: list[LedgerEntry] = []
@@ -99,14 +104,20 @@ class InvoiceReconPipeline:
                 invoices.append(doc.invoice)
             else:
                 self.skipped.append(p.name)
-        self.invoices = invoices
+        self.invoices = [
+            i for i in invoices if i.source_file not in self.exclude_sources
+        ]
         for i in self.invoices:
             self.input_hashes[i.source_file] = i.source_sha256
 
     def ingest_books(self) -> None:
-        self.books = parse_books_csv(
-            self.books_file, source_file=self.books_file.name
-        )
+        self.books = [
+            e
+            for e in parse_books_csv(
+                self.books_file, source_file=self.books_file.name
+            )
+            if e.row_id not in self.exclude_sources
+        ]
         for e in self.books:
             self.input_hashes[f"book_row_{e.row_id}"] = e.source_sha256
 

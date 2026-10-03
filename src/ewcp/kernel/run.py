@@ -101,6 +101,57 @@ class WorkRunEngine:
         self._persist(run)
         return run
 
+    def resume(
+        self, run: WorkRun, strategy: ExecutionStrategy
+    ) -> WorkRun:
+        """New attempt on an existing (non-terminal) run — e.g. after
+        AWAITING_INPUT supplied the missing files. Same dispatch/
+        receipt semantics as run(), but no fresh WorkRun: the thread
+        keeps one run id across ask-back cycles."""
+        attempt = run.start_attempt()  # raises on terminal status
+        run.deliverables.clear()  # deliverables = the current attempt's
+        executor = self._registry.dispatch(strategy)
+        receipt = ExecutionReceipt(attempt_id=attempt.attempt_id)
+        run.receipt = receipt
+        receipt.events.append(
+            {"type": "dispatch", "strategy": strategy.value, "seq": attempt.seq}
+        )
+
+        def candidate_complete(deliverables: tuple = ()) -> None:
+            attempt.status = TaskStatus.CANDIDATE_COMPLETE
+            if run.status is TaskStatus.RUNNING:
+                run._transition(TaskStatus.CANDIDATE_COMPLETE)
+            run.deliverables.extend(deliverables)
+            receipt.events.append(
+                {"type": "candidate_signal", "deliverables": len(run.deliverables)}
+            )
+
+        try:
+            status = executor.execute(run.task, candidate_complete)
+        except Exception as exc:
+            receipt.events.append(
+                {"type": "throw", "error": type(exc).__name__}
+            )
+            attempt.status = TaskStatus.FAILED
+            run._transition(TaskStatus.FAILED)
+            receipt.events.append(
+                {"type": "terminal", "status": run.status.value}
+            )
+            self._runs.append(run)
+            self._persist(run)
+            raise
+
+        if status is TaskStatus.VERIFIED:
+            status = TaskStatus.CANDIDATE_COMPLETE
+        if status in (TaskStatus.FAILED, TaskStatus.CANCELLED):
+            run._transition(status)
+        elif run.status is not TaskStatus.CANDIDATE_COMPLETE:
+            run._transition(status)
+        receipt.events.append({"type": "terminal", "status": run.status.value})
+        self._runs.append(run)
+        self._persist(run)
+        return run
+
     def close(self, run: WorkRun, checks: list[StateCheck]) -> VerificationManifest:
         """Close a governed run. Requires a governed mode + candidate
         completion + every contract check from the outcome spec — then a

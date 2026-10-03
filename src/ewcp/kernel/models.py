@@ -31,6 +31,7 @@ class TaskStatus(Enum):
     RECEIVED = "received"
     RUNNING = "running"
     AWAITING_APPROVAL = "awaiting_approval"
+    AWAITING_INPUT = "awaiting_input"  # paused for user-provided input
     CANDIDATE_COMPLETE = "candidate_complete"  # attempt says done — not verified
     VERIFIED = "verified"
     FAILED = "failed"
@@ -105,6 +106,11 @@ class WorkRun:
         self._status = TaskStatus.RUNNING
         return attempt
 
+    def mark_awaiting_input(self) -> None:
+        """Pause for user-provided input — the next attempt resumes the
+        same run once inputs land (ask-back, not terminal)."""
+        self._transition(TaskStatus.AWAITING_INPUT)
+
     def _transition(self, to: TaskStatus) -> None:
         if self._status in TERMINAL_STATUSES:
             raise InvalidTransition(
@@ -160,6 +166,11 @@ class HumanDecision:
     workrun_id: str
     prompt: str
     options: tuple[str, ...] = ()
+    # what the decision gates: "approval" closes a run; the ask-back
+    # kinds pause it — "missing_input" (file required), "anomaly_confirm"
+    # (flagged value needs confirmation), "option_choice" (pick a
+    # resolution path for exceptions)
+    kind: str = "approval"
     decision_id: str = field(default_factory=lambda: f"hd-{uuid.uuid4().hex[:12]}")
     status: DecisionStatus = DecisionStatus.PENDING
     decided_by: str | None = None

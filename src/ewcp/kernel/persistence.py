@@ -88,7 +88,8 @@ CREATE TABLE IF NOT EXISTS decisions (
     decided_by TEXT,
     answer TEXT,
     created_at REAL NOT NULL,
-    decided_at REAL
+    decided_at REAL,
+    kind TEXT NOT NULL DEFAULT 'approval'
 );
 """
 
@@ -204,6 +205,17 @@ class SqliteStore:
     def __init__(self, path: str | Path) -> None:
         self._conn = sqlite3.connect(str(path), check_same_thread=False)
         self._conn.executescript(_SCHEMA)
+        # migration: decisions.kind added for ask-back decision types
+        cols = {
+            r[1] for r in self._conn.execute(
+                "PRAGMA table_info(decisions)"
+            )
+        }
+        if "kind" not in cols:
+            self._conn.execute(
+                "ALTER TABLE decisions"
+                " ADD COLUMN kind TEXT NOT NULL DEFAULT 'approval'"
+            )
         self._lock = threading.Lock()
 
     def close(self) -> None:
@@ -273,6 +285,21 @@ class SqliteStore:
                 "SELECT workrun_id FROM workruns WHERE tenant_id=?"
                 " ORDER BY updated_at",
                 (tenant_id,),
+            )
+        ]
+
+    def list_runs_by_thread(
+        self, tenant_id: str, thread_id: str
+    ) -> list[WorkRun]:
+        """Runs sharing a task thread (task.context.thread_id) — the
+        request-agent UI groups a conversation of runs by it."""
+        return [
+            self.load_run(wr)
+            for (wr,) in self._conn.execute(
+                "SELECT workrun_id FROM workruns WHERE tenant_id=?"
+                " AND json_extract(task_json,'$.context.thread_id')=?"
+                " ORDER BY updated_at",
+                (tenant_id, thread_id),
             )
         ]
 
@@ -356,8 +383,8 @@ class SqliteStore:
             self._conn.execute(
                 "INSERT OR REPLACE INTO decisions"
                 " (decision_id, workrun_id, prompt, options_json, status,"
-                "  decided_by, answer, created_at, decided_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?)",
+                "  decided_by, answer, created_at, decided_at, kind)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (
                     d.decision_id,
                     d.workrun_id,
@@ -368,6 +395,7 @@ class SqliteStore:
                     d.answer,
                     d.created_at,
                     d.decided_at,
+                    d.kind,
                 ),
             )
 
@@ -382,12 +410,13 @@ class SqliteStore:
             answer=row[6],
             created_at=row[7],
             decided_at=row[8],
+            kind=row[9] or "approval",
         )
 
     def load_decision(self, decision_id: str) -> HumanDecision:
         row = self._conn.execute(
             "SELECT decision_id, workrun_id, prompt, options_json, status,"
-            " decided_by, answer, created_at, decided_at FROM decisions"
+            " decided_by, answer, created_at, decided_at, kind FROM decisions"
             " WHERE decision_id=?",
             (decision_id,),
         ).fetchone()
@@ -400,7 +429,7 @@ class SqliteStore:
             self._row_to_decision(row)
             for row in self._conn.execute(
                 "SELECT decision_id, workrun_id, prompt, options_json, status,"
-                " decided_by, answer, created_at, decided_at FROM decisions"
+                " decided_by, answer, created_at, decided_at, kind FROM decisions"
                 " WHERE workrun_id=? ORDER BY created_at",
                 (workrun_id,),
             )
@@ -411,7 +440,7 @@ class SqliteStore:
             self._row_to_decision(row)
             for row in self._conn.execute(
                 "SELECT decision_id, workrun_id, prompt, options_json, status,"
-                " decided_by, answer, created_at, decided_at FROM decisions"
+                " decided_by, answer, created_at, decided_at, kind FROM decisions"
                 " WHERE workrun_id=? AND status=? ORDER BY created_at",
                 (workrun_id, DecisionStatus.PENDING.value),
             )
