@@ -1,0 +1,58 @@
+# Open-source agent workbench / agent-UI cho demo enterprise execution-agent
+
+_Mục tiêu: tìm base UI có sẵn (task list + step/tool log + artifact preview + HITL approval) để ghép vào backend Python/FastAPI của execution-agent, thay vì tự build từ đầu. Verify trực tiếp từ LICENSE file + GitHub API (2026-10-03)._
+
+## Bảng xếp hạng
+
+| # | Repo | License (verified từ LICENSE file) | Tech stack | Workbench UI có sẵn? | Tách rời khỏi backend? | Maturity | Verdict fit FastAPI |
+|---|------|------------------------------------|------------|----------------------|------------------------|----------|---------------------|
+| 1 | **CopilotKit + AG-UI protocol** ([repo1](https://github.com/CopilotKit/CopilotKit), [repo2](https://github.com/ag-ui-protocol/ag-ui)) | MIT (cả hai) | React components + protocol (SSE/events); **Python SDK chính thức**: `ag-ui-protocol` 1.0.0 MIT, `copilotkit` 0.1.x trên PyPI | Có: HITL approval (`useCopilotAction` render-and-wait, AG-UI interrupt events), generative UI, shared state. Chưa có sẵn "workbench shell" — phải compose | Tách rời theo thiết kế — đây là protocol + component lib, không phải app monolith | 37.7k + 16.3k stars, push 2026-10-03 | **Adopt** — protocol chuẩn cho FastAPI↔UI agent events; HITL first-class |
+| 2 | **OpenHands frontend** ([repo](https://github.com/OpenHands/OpenHands)) | MIT | React/TS frontend + Python FastAPI backend (Socket.IO event stream) | Có đầy đủ nhất: conversation + task/step timeline + code editor + browser + terminal — đúng chuẩn "agent workbench" look | **Fused**: UI subscribe event protocol riêng của OpenHands (Socket.IO + REST `/api/conversations`). Dùng được như shell nếu re-plumb event model | 89.9k stars, cực active | **Clone UI shell** — visual tốt nhất; chi phí = viết lại event adapter sang model riêng |
+| 3 | **deer-flow web UI** ([repo](https://github.com/bytedance/deer-flow)) | MIT | Next.js `frontend/` + Python backend (LangGraph, SSE gateway, Postgres/Redis optional) | Có: plan view, activity/step log, artifact/report rendering — look frontier, nhiều người biết | Frontend↔backend qua SSE/HTTP schema riêng; boundary sạch hơn OpenHands nhưng vẫn phải map event | 83.4k stars, push 2026-10-03 | **Clone** — stack trùng (Python backend), và agent-runtime-lab đã có DeerFlow adapter |
+| 4 | **assistant-ui** ([repo](https://github.com/assistant-ui/assistant-ui)) | MIT | React component library (Thread, tool UI, branching, attachments); runtime adapters: AI SDK, LangGraph, custom REST | Component-level: chat thread + tool-call cards + human-tool (HITL) primitives; không có sẵn shell task-list/artifact pane | Hoàn toàn tách rời — là lib, backend-agnostic | 12.4k stars, push 2026-10-03 | **Adopt** nếu tự compose shell: pair tốt với AG-UI/CopilotKit |
+| 5 | **agent-chat-ui** ([repo](https://github.com/langchain-ai/agent-chat-ui)) | MIT | Next.js app + `useStream` client | Thread UI + artifact/tool rendering, đẹp | Separable nhưng expects **LangGraph Server API** (threads/runs/stream) — phải mimic endpoint shape trong FastAPI hoặc rewire client | 3.2k stars, push 2026-09-28 | Clone nếu bắt chước API LangGraph; nếu không thì chỉ tham khảo |
+| 6 | **Suna** ([repo](https://github.com/kortix-ai/suna)) | **Elastic License 2.0** (không phải OSI; cấm offer-as-service, internal OK) | Next.js `apps/` + FastAPI backend + Supabase/Daytona | Workbench đẹp nhất nhóm: task timeline, tool-call cards, file/computer preview | Fused vào FastAPI+Supabase của họ | 20.2k stars, active | Visual reference tốt nhất; license ELv2 khiến nó **không nên là base** cho demo định productize |
+| 7 | **Dify** ([repo](https://github.com/langgenius/dify)) | Custom Apache-2.0 + điều kiện (cấm multi-tenant, giữ logo) | Next.js `web/` + Flask api | Workflow canvas + run/loop logs + chat app UI | Fused hoàn toàn vào Dify API | 157.8k stars | Chỉ nếu adopt cả platform; không phải component |
+| 8 | **LibreChat** ([repo](https://github.com/LibreChat-AI/LibreChat)) | MIT | React client + Node/Express + MongoDB | Agents chat UI, tool display, artifacts — hướng chat hơn workbench | Fused vào API riêng; đổi sang Node stack | 45.2k stars | Sai stack (không phải Python); UI clone tốn kém |
+| 9 | **LobeHub/LobeChat** ([repo](https://github.com/lobehub/lobe-chat)) | **LobeHub Community License** (Apache-2.0 + commercial license cho derivative work) | Next.js fullstack | Chat UI đẹp, agent marketplace | Fused | 83k stars | **Avoid** — license cấm phát hành derivative thương mại |
+| 10 | **Anything-LLM** ([repo](https://github.com/Mintplex-Labs/anything-llm)) | MIT | React + Node server + collector | Workspace chat UI, agent skills; không có step-log/artifact panes | Fused, JS stack | 66.7k stars | Không đủ workbench; sai stack |
+| 11 | **Coze Studio** ([repo](https://github.com/coze-dev/coze-studio)) | Apache-2.0 (GitHub-detected) | Go backend + React frontend | Full agent platform: canvas, publish, eval UI | Fused, rất nặng | 21.7k stars | Quá nặng cho demo; adopt cả platform thì OK |
+| 12 | **RAGFlow** ([repo](https://github.com/infiniflow/ragflow)) | Apache-2.0 (+ ee dirs) | Python backend + React | Agent canvas + chat + citations | Fused | 91.6k stars | Adopt-platform only |
+| 13 | **Sim** ([repo](https://github.com/simstudioai/sim)) | Apache-2.0 | Next.js platform | Agent workflow builder + execution logs + copilot | Fused | 29.8k stars | Đẹp nhưng adopt-platform only |
+| 14 | **Flowise** ([repo](https://github.com/FlowiseAI/Flowise)) | Apache-2.0 + `enterprise/` commercial dirs | Node + React | Visual builder + chat | Fused — và **repo đã archived (2026-08)** | 55.5k stars, archived | **Avoid** (dead upstream) |
+| 15 | **AutoGPT Platform** ([repo](https://github.com/Significant-Gravitas/AutoGPT)) | **Polyform Shield** cho `autogpt_platform/`; MIT phần còn lại | Next.js frontend + Python backend | Agent builder + monitoring UI | Fused | 187.6k stars | License non-OSI cấm dùng làm dịch vụ cạnh tranh — không làm base |
+| 16 | **n8n** ([repo](https://github.com/n8n-io/n8n)) | **Sustainable Use License** (fair-code, không phải OSI) + `.ee` files | Vue frontend + Node | Agent nodes + execution log UI | Fused | 206.6k stars | Internal demo được; không clone làm base product |
+| 17 | **agent-inbox** ([repo](https://github.com/langchain-ai/agent-inbox)) | MIT | Next.js HITL inbox cho LangGraph interrupts | Đúng pattern "approval queue" | LangGraph-tied — và **archived (2026-09)** | 1.1k stars, archived | Pattern reference cho HITL queue; không adopt |
+| 18 | **deep-agents-ui** ([repo](https://github.com/langchain-ai/deep-agents-ui)) | MIT | Next.js UI: todos pane, file tree, subagent view | Gần đúng workbench | LangGraph-tied — **archived (2026-06)** | 1.7k stars, archived | Pattern reference (đúng look Claude-Code); không adopt |
+| 19 | **AutoGen Studio** ([repo](https://github.com/microsoft/autogen)) | Code MIT (`LICENSE-CODE`), docs CC-BY-4.0 | React + **FastAPI** (`autogenstudio`) | Teams/playground/run-view workbench | Boundary khá sạch, cùng stack | 61.2k stars nhưng repo push 2026-04, Studio maintenance-mode | Về stack khớp nhất (React+FastAPI), nhưng upstream chậm → clone được, adopt kèm rủi ro |
+| 20 | **Open WebUI** ([repo](https://github.com/open-webui/open-webui)) | Custom BSD-style + **branding clause** (không được gỡ branding nếu >50 users/30 ngày trừ khi có enterprise license) | SvelteKit + Python **FastAPI** backend | Chat UI + tools | Fused | 153.9k stars | Stack khớp (FastAPI) nhưng branding clause → không làm base |
+| 21 | **Botpress** ([repo](https://github.com/botpress/botpress)) | MIT | TypeScript platform | Studio hầu như SaaS | Fused | 14.9k stars | Product chính là cloud; skip |
+| 22 | **Langfuse** ([repo](https://github.com/langfuse/langfuse)) | MIT Expat + `ee/` dirs | Next.js + ClickHouse | Trace/session/step view — nhìn như "execution log" | Là observability platform, không phải workbench | 35.3k stars | Reference cho step-log panel; có thể embed link sang traces |
+| 23 | **Temporal UI** ([repo](https://github.com/temporalio/ui)) | MIT | SvelteKit | Workflow-run/step-inspection UI | Read-model over Temporal API | 0.4k stars | Pattern reference cho run/timeline view |
+| 24 | **Windmill** ([repo](https://github.com/windmill-labs/windmill)) | **AGPLv3** + proprietary snippets | SvelteKit + Rust | Approval/suspend steps UI + app builder | Fused | 18.1k stars | Pattern reference cho HITL approval; AGPL → không clone |
+| 25 | kagent, adk-web, agenta, letta, owl, gpt-researcher, TaskingAI, parlant, mastra, agent-framework DevUI, chatwoot | Apache-2.0/MIT + ee (đã verify: agent-framework MIT, letta/parlant/kagent/owl/gpt-researcher/TaskingAI Apache-2.0, mastra MIT+ee, agenta MIT+ee) | Mixed | Hoặc dev-tool UI (adk-web, mastra playground, letta ADE), hoặc chat-widget (parlant), hoặc human agent desk (chatwoot), hoặc K8s-bound (kagent) | Fused vào framework tương ứng | adk-web 1k, kagent 3.9k, agenta 4.8k, letta 25k, owl 20k, gpt-researcher 29.9k, TaskingAI 5.4k, parlant 18.3k, mastra 28.5k, agent-framework 13.9k | Tham khảo pattern; không phải workbench base |
+
+## Shortlist top 3 (khuyến nghị)
+
+### 1. CopilotKit + AG-UI — adopt làm interaction layer
+- **Tại sao**: duy nhất trong nhóm được *thiết kế để tách rời khỏi backend*: AG-UI là protocol (events: `TOOL_CALL_*`, `STATE_DELTA`, interrupt/HITL) có official Python SDK (`ag-ui-protocol` 1.0.0, MIT — [PyPI](https://pypi.org/project/ag-ui-protocol/)) và CopilotKit Python SDK ([PyPI](https://pypi.org/project/copilotkit/)). FastAPI chỉ cần emit đúng event stream.
+- HITL approval first-class (render-and-wait + interrupt resume) — đúng mảnh khó nhất của enterprise demo.
+- Evidence: https://github.com/CopilotKit/CopilotKit · https://github.com/ag-ui-protocol/ag-ui (LICENSE MIT, verified).
+
+### 2. OpenHands frontend — clone làm workbench shell
+- **Tại sao**: layout đúng chuẩn "execution agent" mà khách enterprise quen nhìn (task list + step timeline + artifact/editor/browser panes); MIT; backend gốc đã là Python FastAPI nên event contract dễ map.
+- **Cost rõ ràng**: UI fused vào OpenHands event protocol (Socket.IO). Clone = giữ components/layout, thay event adapter bằng stream của OCP/AG-UI. Estimate vài ngày re-plumb, không phải rewrite.
+- Evidence: https://github.com/OpenHands/OpenHands (89.9k stars, MIT verified, active).
+
+### 3. deer-flow `frontend/` — clone hoặc adopt nguyên stack
+- **Tại sao**: MIT, Next.js UI đẹp (plan + activities + artifacts), backend Python với SSE gateway — cùng hình dạng với backend ta xây; quan trọng nhất: agent-runtime-lab **đã có integration DeerFlow** nên event model quen thuộc sẵn.
+- Fused vào event schema riêng nhưng boundary HTTP/SSE sạch.
+- Evidence: https://github.com/bytedance/deer-flow (83.4k stars, MIT verified, push 2026-10-03).
+
+## Combo đề xuất cho demo
+AG-UI/CopilotKit (protocol + HITL components) + shell lấy cảm hứng/clone từ OpenHands hoặc deer-flow + Langfuse nhúng cho deep trace. Tránh làm base: Suna (ELv2, dù UI đẹp nhất), LobeHub (cấm derivative), AutoGPT Platform (Polyform Shield), n8n (Sustainable Use), Open WebUI (branding clause), Flowise (archived), Windmill (AGPL).
+
+## Caveats
+- Stars/pushed_at lấy từ GitHub API + scrape repo page ngày 2026-10-03; license verify bằng đọc trực tiếp LICENSE file (trừ coze-studio/owl: GitHub-detected + pyproject).
+- "Fused/separable" là đánh giá kiến trúc [suy luận từ repo structure + docs], không phải measure — nên confirm bằng spike 1-2 ngày trước khi quyết clone OpenHands vs deer-flow.
+- agent-inbox và deep-agents-ui MIT nhưng **đã archived** — LangChain hướng HITL/artifact UX sang LangSmith/deep-agents khác; dùng làm pattern, không adopt.
