@@ -16,13 +16,13 @@ from ewcp.kernel.run import ExecutionStrategy, ExecutorRegistry, WorkRunEngine
 def test_manifest_wont_seal_on_failed_check():
     checks = [StateCheck("ledger_balances", CheckResult.FAIL)]
     with pytest.raises(VerificationFailed, match="ledger_balances"):
-        VerificationManifest.seal("wr-1", checks)
+        VerificationManifest.create("wr-1", checks)
 
 
 def test_manifest_seal_is_deterministic():
     checks = [StateCheck("ok", CheckResult.PASS, "n=10")]
-    m1 = VerificationManifest.seal("wr-1", checks)
-    m2 = VerificationManifest.seal("wr-1", checks)
+    m1 = VerificationManifest.create("wr-1", checks)
+    m2 = VerificationManifest.create("wr-1", checks)
     assert m1.manifest_hash == m2.manifest_hash
 
 

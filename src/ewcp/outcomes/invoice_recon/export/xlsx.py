@@ -15,6 +15,15 @@ from ..model import Invoice, LedgerEntry
 from ..recon.match import ReconResult, ReconStatus
 
 
+def _cell(v):
+    """Inert cell value — a leading =,+,-,@ makes Excel evaluate the
+    string as a formula; prefix-quote so source data can never execute
+    in the reviewer's spreadsheet."""
+    if isinstance(v, str) and v and v[0] in "=+-@":
+        return "'" + v
+    return v
+
+
 def _rows_for_json(result: ReconResult) -> list[dict]:
     return [
         {
@@ -56,20 +65,23 @@ def export_xlsx(
         first_inv = inv.get(r.invoice_refs[0]) if r.invoice_refs else None
         first_book = book.get(r.book_refs[0]) if r.book_refs else None
         ws.append([
-            r.status.value,
-            r.source,
-            ",".join(r.invoice_refs),
-            ",".join(r.book_refs),
-            first_inv.seller.mst if first_inv else (first_book.mst_vendor if first_book else ""),
-            first_inv.serial if first_inv else (first_book.serial if first_book else ""),
-            first_inv.number if first_inv else (first_book.number if first_book else ""),
-            first_inv.date if first_inv else (first_book.date if first_book else ""),
-            str(first_inv.total) if first_inv else "",
-            str(first_book.total) if first_book else "",
-            r.confidence,
-            r.detail,
-            first_inv.source_sha256 if first_inv else "",
-            first_book.source_sha256 if first_book else "",
+            _cell(v)
+            for v in [
+                r.status.value,
+                r.source,
+                ",".join(r.invoice_refs),
+                ",".join(r.book_refs),
+                first_inv.seller.mst if first_inv else (first_book.mst_vendor if first_book else ""),
+                first_inv.serial if first_inv else (first_book.serial if first_book else ""),
+                first_inv.number if first_inv else (first_book.number if first_book else ""),
+                first_inv.date if first_inv else (first_book.date if first_book else ""),
+                str(first_inv.total) if first_inv else "",
+                str(first_book.total) if first_book else "",
+                r.confidence,
+                r.detail,
+                first_inv.source_sha256 if first_inv else "",
+                first_book.source_sha256 if first_book else "",
+            ]
         ])
     wb.save(path)
     return hashlib.sha256(path.read_bytes()).hexdigest()

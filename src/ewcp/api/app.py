@@ -26,6 +26,7 @@ P0 demo hardening (demo-council-2026-10):
 from __future__ import annotations
 
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -46,6 +47,7 @@ from slowapi.util import get_remote_address
 from starlette.concurrency import run_in_threadpool
 
 from ewcp.kernel.evidence import (
+    compute_seal,
     CheckResult,
     StateCheck,
     VerificationManifest,
@@ -86,6 +88,8 @@ def _manifest_view(m: VerificationManifest) -> dict:
     return {
         "workrun_id": m.workrun_id,
         "manifest_hash": m.manifest_hash,
+        "seal": m.seal,
+        "deliverables": [dict(d) for d in m.deliverables],
         "checks": [
             {
                 "name": c.name,
@@ -176,10 +180,21 @@ def create_app(
     if retention_days is None:
         retention_days = int(os.environ.get("EWCP_RETENTION_DAYS", "30"))
 
+    # HMAC key sealing manifests: without it /verify can only prove file
+    # integrity, not that this service produced the manifest. Deploys
+    # enforcing auth must also seal — otherwise verification is theater.
+    seal_key_raw = os.environ.get("EWCP_SEAL_KEY", "").strip()
+    if require_auth and not seal_key_raw:
+        raise RuntimeError(
+            "require_auth is set but EWCP_SEAL_KEY is missing"
+        )
+    seal_key = seal_key_raw.encode() if seal_key_raw else None
+
     outcomes = OutcomeRegistry()
     outcomes.register(SPEC)
     engine = WorkRunEngine(
-        ExecutorRegistry(), outcomes=outcomes, store=store
+        ExecutorRegistry(), outcomes=outcomes, store=store,
+        seal_key=seal_key,
     )
 
     # LLM intent router (spec 002): egress = intent text only, every call
@@ -382,21 +397,27 @@ def create_app(
             return [(n, z.read(n)) for n in doc_entries]
 
     def _write_inputs(
-        task_id: str, payloads: list[tuple[str, bytes]], bbytes: bytes | None
+        task_id: str,
+        payloads: list[tuple[str, bytes]],
+        bbytes: bytes | None,
+        zip_slot: str = "invoices",
     ) -> None:
-        """Persist provided inputs into the task's input dir. Files are
-        additive across uploads (ask-back supplies only the missing
-        slot), so existing entries are kept — a re-upload of the same
-        slot overwrites it via its index-prefixed name."""
+        """Persist provided inputs into the task's input dir. Slots are
+        independent (ask-back supplies only the missing slot): a fresh
+        upload of a slot replaces that slot's contents wholesale so a
+        corrected zip/csv never stacks on top of its predecessor."""
         run_input = work_dir / task_id / "input"
-        inv_dir = run_input / "invoices"
-        inv_dir.mkdir(parents=True, exist_ok=True)
-        base = len(list(inv_dir.iterdir()))
-        # index-prefixed basenames — two archive entries sharing a
-        # basename must not overwrite each other
-        for i, (name, data) in enumerate(payloads):
-            (inv_dir / f"{base + i:04d}-{Path(name).name}").write_bytes(data)
+        inv_dir = run_input / zip_slot
+        if payloads:
+            if inv_dir.is_dir():
+                shutil.rmtree(inv_dir)
+            inv_dir.mkdir(parents=True, exist_ok=True)
+            # index-prefixed basenames — two archive entries sharing a
+            # basename must not overwrite each other
+            for i, (name, data) in enumerate(payloads):
+                (inv_dir / f"{i:04d}-{Path(name).name}").write_bytes(data)
         if bbytes is not None:
+            run_input.mkdir(parents=True, exist_ok=True)
             (run_input / "books.csv").write_bytes(bbytes)
 
     def _engine_for(
@@ -531,6 +552,24 @@ def create_app(
             ttl_s=3600,
         )
 
+    def _sweep_retention() -> None:
+        """Demo/public instances have no operator to empty the volume —
+        sweep runs past retention so uploads can never fill the disk.
+        Artifacts first, rows second: a removal failure keeps the run
+        deletable on the next sweep instead of orphaning its files."""
+        if retention_days < 0:
+            return
+        cutoff = time.time() - retention_days * 86400
+        for wid, tid in store.stale_runs(cutoff):
+            try:
+                shutil.rmtree(work_dir / tid)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                continue
+            store.delete_run(wid)
+            app.state.pipelines.pop(wid, None)
+
     @app.post("/outcomes/invoice_recon/run")
     @limiter.limit(run_rate_limit)
     async def run_invoice_recon(
@@ -546,20 +585,7 @@ def create_app(
             raise HTTPException(
                 422, "tenant_id required when no api keys are configured"
             )
-        if retention_days >= 0:
-            # demo/public instances have no operator to empty the volume —
-            # sweep runs past retention so uploads can never fill the disk.
-            # artifacts first, rows second: a removal failure keeps the run
-            # deletable on the next sweep instead of orphaning its files
-            cutoff = time.time() - retention_days * 86400
-            for wid, tid in store.stale_runs(cutoff):
-                try:
-                    shutil.rmtree(work_dir / tid)
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    continue
-                store.delete_run(wid)
+        _sweep_retention()
         # cheap pre-check before multipart parsing spools the body
         cl = request.headers.get("content-length")
         try:
@@ -594,7 +620,7 @@ def create_app(
             run, pipeline = await run_in_threadpool(_sync_execute, task)
         except Exception as exc:
             raise HTTPException(
-                422, f"pipeline failed: {type(exc).__name__}: {exc}"
+                422, f"pipeline failed: {type(exc).__name__}"
             )
         finally:
             _write_summary(task.task_id, pipeline)
@@ -702,8 +728,7 @@ def create_app(
                     )
                 except Exception as exc:
                     raise HTTPException(
-                        422,
-                        f"pipeline failed: {type(exc).__name__}: {exc}",
+                        422, f"pipeline failed: {type(exc).__name__}",
                     )
                 finally:
                     _write_summary(run.task.task_id, pipeline)
@@ -730,14 +755,23 @@ def create_app(
             # ask-back questions first — the approval only opens once
             # every question in the chain is answered
             raise HTTPException(409, "run has unanswered questions")
-        if any(
-            d.status is DecisionStatus.DECIDED
-            and d.kind == "approval"
+        # only the *latest* approval-kind decision gates: a reject may
+        # be superseded by request_changes (new attempt) — an older
+        # reject must not wedge the corrected run forever. reject still
+        # blocks approve/request_changes… except request_changes itself
+        # stays reachable so a rejected result can be corrected at all.
+        decided_approvals = [
+            d
             for d in store.list_decisions(workrun_id)
+            if d.status is DecisionStatus.DECIDED
+            and d.kind == "approval"
+        ]
+        if (
+            decided_approvals
+            and decided_approvals[-1].answer == "reject"
+            and body.answer != "request_changes"
         ):
-            # one decided approval per run — a rejected result cannot be
-            # approved unchanged; correction means a new attempt
-            raise HTTPException(409, "run already has a decided decision")
+            raise HTTPException(409, "run already rejected")
         try:
             decision = HumanDecision(
                 workrun_id=workrun_id,
@@ -789,6 +823,7 @@ def create_app(
 
     @app.get("/workruns/{workrun_id}/manifest")
     def manifest(workrun_id: str, request: Request):
+
         run = _load_scoped(workrun_id, request)
         try:
             return _manifest_view(store.load_manifest(run.workrun_id))
@@ -832,6 +867,7 @@ def create_app(
         intent = intent.strip()
         if not intent:
             raise HTTPException(422, "intent is empty")
+        _sweep_retention()
 
         guard = BudgetGuard(
             workrun_id=f"intent:{tenant}:{time.time_ns()}",
@@ -900,8 +936,12 @@ def create_app(
         task = replace(task, context={**task.context, "thread_id": task.task_id})
 
         if missing:
-            # intake pauses before any write — the run exists so the
-            # thread survives restarts, but no attempt has started
+            # intake pauses — the run exists so the thread survives
+            # restarts, but no attempt has started. Persist what was
+            # already supplied: a partial upload must still be on disk
+            # when the remaining inputs arrive or the run can never
+            # resume (supply_inputs checks the slot dirs, not memory)
+            _write_inputs(task.task_id, payloads, bbytes)
             run = WorkRun(task=task)
             run.mark_awaiting_input()
             store.save_run(run)
@@ -922,7 +962,7 @@ def create_app(
             run, pipeline = await run_in_threadpool(_sync_execute, task)
         except Exception as exc:
             raise HTTPException(
-                422, f"pipeline failed: {type(exc).__name__}: {exc}"
+                422, f"pipeline failed: {type(exc).__name__}"
             )
         finally:
             _write_summary(task.task_id, pipeline)
@@ -994,7 +1034,7 @@ def create_app(
             run, pipeline = await run_in_threadpool(_sync_resume, run)
         except Exception as exc:
             raise HTTPException(
-                422, f"pipeline failed: {type(exc).__name__}: {exc}"
+                422, f"pipeline failed: {type(exc).__name__}"
             )
         finally:
             _write_summary(run.task.task_id, pipeline)
@@ -1054,23 +1094,54 @@ def create_app(
     ):
         """Public verify-by-them: upload an evidence export + the
         artifacts it declares. PASS = every declared digest matches a
-        supplied file AND the sealed manifest_hash recomputes. No auth —
-        verification must work without trusting this service."""
+        supplied file AND the sealed manifest_hash recomputes AND the
+        manifest's HMAC seal verifies (when a seal key is configured —
+        without it, anyone can fabricate a consistent manifest). No auth
+        — verification must work without trusting this service."""
+        cl = request.headers.get("content-length")
         try:
-            ev = json.loads(await evidence_json.read())
+            if cl is not None and int(cl) > max_unpacked_bytes + (
+                _MULTIPART_OVERHEAD
+            ):
+                raise HTTPException(413, "request body exceeds upload caps")
+        except ValueError:
+            pass
+        if len(files) > max_zip_entries:
+            raise HTTPException(
+                413, f"{len(files)} files > cap {max_zip_entries}"
+            )
+        try:
+            ev_bytes = await evidence_json.read(max_unpacked_bytes + 1)
+            ev = json.loads(ev_bytes)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise HTTPException(400, f"evidence_json: not json ({exc})")
-        declared = {
-            d["deliverable_id"]: (d.get("sha256", ""), d.get("name", ""))
-            for d in ev.get("deliverables", [])
-        }
+        # per-file caps alone can't bound a many-file request — track
+        # aggregate so chunked-without-Content-Length uploads stop at
+        # the same combined limit
+        total_read = len(ev_bytes)
         supplied: dict[str, tuple[str, str]] = {}
         for f in files:
             data = await f.read(max_unpacked_bytes + 1)
+            total_read += len(data)
+            if total_read > max_unpacked_bytes:
+                raise HTTPException(
+                    413, "combined upload exceeds upload caps"
+                )
             supplied[f.filename or ""] = (
                 hashlib.sha256(data).hexdigest(),
                 f.filename or "",
             )
+        # declared digests come from the *manifest* (sealed + hashed),
+        # not the evidence bundle's loose array — a substituted
+        # deliverable declaration cannot survive the seal
+        man_pre = ev.get("manifest", {})
+        declared = {
+            d["deliverable_id"]: (
+                d.get("sha256", ""),
+                d.get("name", d["deliverable_id"]),
+            )
+            for d in man_pre.get("deliverables", ev.get("deliverables", []))
+        }
         artifacts = []
         for did, (want_sha, want_name) in declared.items():
             got = next(
@@ -1109,6 +1180,10 @@ def create_app(
                     ]
                     for c in checks
                 ],
+                "deliverables": [
+                    [d.get("deliverable_id"), d.get("kind"), d.get("sha256")]
+                    for d in man.get("deliverables", [])
+                ],
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -1117,12 +1192,28 @@ def create_app(
             hashlib.sha256(canonical).hexdigest()
             == man.get("manifest_hash")
         )
-        ok = manifest_ok and bool(artifacts) and all(
-            a["ok"] for a in artifacts
+        # authenticity: the seal is an HMAC over the hash — only this
+        # service's seal key can mint one. When a key is configured a
+        # manifest without a valid seal fails closed; without a key
+        # (dev) authenticity is unprovable and reported as such
+        seal_ok: bool | None = None
+        if seal_key is not None:
+            expected_seal = compute_seal(
+                man.get("manifest_hash") or "", seal_key
+            )
+            seal_ok = hmac.compare_digest(
+                expected_seal or "", man.get("seal") or ""
+            )
+        ok = (
+            manifest_ok
+            and seal_ok is not False
+            and bool(artifacts)
+            and all(a["ok"] for a in artifacts)
         )
         return {
             "verdict": "PASS" if ok else "FAIL",
             "manifest_ok": manifest_ok,
+            "seal_ok": seal_ok,
             "manifest_hash": man.get("manifest_hash"),
             "recomputed_hash": hashlib.sha256(canonical).hexdigest(),
             "artifacts": artifacts,

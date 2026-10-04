@@ -51,7 +51,7 @@ def _noop_registry() -> OutcomeRegistry:
 
 def test_seal_rejects_empty_checks():
     with pytest.raises(VerificationFailed):
-        VerificationManifest.seal("wr-1", [])
+        VerificationManifest.create("wr-1", [])
 
 
 def test_exploratory_run_cannot_close():
@@ -234,18 +234,18 @@ def test_kernel_does_not_import_runtime():
 # --- item 8: StateCheck carries validator evidence ----------------------------
 
 def test_manifest_hash_binds_validator_evidence():
-    a = VerificationManifest.seal("wr-1", [StateCheck(
+    a = VerificationManifest.create("wr-1", [StateCheck(
         "x", CheckResult.PASS, validator_ref="recon:v1",
         evidence_hash="abc")])
-    b = VerificationManifest.seal("wr-1", [StateCheck(
+    b = VerificationManifest.create("wr-1", [StateCheck(
         "x", CheckResult.PASS, validator_ref="recon:v2",
         evidence_hash="abc")])
     assert a.manifest_hash != b.manifest_hash
 
 
 def test_manifest_hash_sensitive_to_detail():
-    a = VerificationManifest.seal("wr-1", [StateCheck("x", CheckResult.PASS, "1")])
-    b = VerificationManifest.seal("wr-1", [StateCheck("x", CheckResult.PASS, "2")])
+    a = VerificationManifest.create("wr-1", [StateCheck("x", CheckResult.PASS, "1")])
+    b = VerificationManifest.create("wr-1", [StateCheck("x", CheckResult.PASS, "2")])
     assert a.manifest_hash != b.manifest_hash
 
 

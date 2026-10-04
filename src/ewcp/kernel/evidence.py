@@ -8,6 +8,7 @@ manifest closes a governed WorkRun.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 from dataclasses import dataclass, field
 from enum import Enum
@@ -55,14 +56,30 @@ class StateCheck:
 
 @dataclass(frozen=True)
 class VerificationManifest:
-    """Tier 3: sealed canonical record that verification ran and passed."""
+    """Tier 3: sealed canonical record that verification ran and passed.
+
+    `manifest_hash` is integrity (content did not change); `seal` is
+    authenticity — an HMAC-SHA256 of the hash under the deploy's seal key,
+    so a manifest built by anyone but this service cannot pass verify."""
 
     workrun_id: str
     checks: tuple[StateCheck, ...]
     manifest_hash: str
+    seal: str | None = None
+    # declared output digests (deliverable_id/kind/sha256) — the manifest
+    # is the binding record for what the run produced, so these are part
+    # of manifest_hash: substituting an artifact in an evidence export
+    # breaks both the hash and the seal
+    deliverables: tuple[dict, ...] = ()
 
     @classmethod
-    def seal(cls, workrun_id: str, checks: list[StateCheck]) -> "VerificationManifest":
+    def create(
+        cls,
+        workrun_id: str,
+        checks: list[StateCheck],
+        deliverables: tuple = (),
+        seal_key: bytes | None = None,
+    ) -> "VerificationManifest":
         """Build the manifest; raise VerificationFailed if empty or any check
         failed — a verified claim requires measured evidence, and a failing
         outcome must not produce a sealed manifest."""
@@ -71,14 +88,39 @@ class VerificationManifest:
         failed = [c.name for c in checks if c.result is CheckResult.FAIL]
         if failed:
             raise VerificationFailed(f"state checks failed: {failed}")
+        dels = [
+            {
+                "deliverable_id": getattr(d, "deliverable_id", None)
+                or d["deliverable_id"],
+                "kind": getattr(d, "kind", None) or d["kind"],
+                "sha256": getattr(d, "sha256", None) or d["sha256"],
+            }
+            for d in deliverables
+        ]
+        dels.sort(key=lambda d: d["deliverable_id"])
         canonical = json.dumps(
             {"workrun_id": workrun_id,
              "checks": [[c.name, c.result.value, c.detail,
-                         c.validator_ref, c.evidence_hash] for c in checks]},
+                         c.validator_ref, c.evidence_hash] for c in checks],
+             "deliverables": [
+                 [d["deliverable_id"], d["kind"], d["sha256"]]
+                 for d in dels
+             ]},
             sort_keys=True, separators=(",", ":"),
         )
+        m_hash = hashlib.sha256(canonical.encode()).hexdigest()
         return cls(
             workrun_id=workrun_id,
             checks=tuple(checks),
-            manifest_hash=hashlib.sha256(canonical.encode()).hexdigest(),
+            manifest_hash=m_hash,
+            seal=compute_seal(m_hash, seal_key),
+            deliverables=tuple(dels),
         )
+
+
+def compute_seal(manifest_hash: str, seal_key: bytes | None) -> str | None:
+    """HMAC-SHA256 over the manifest hash. None when no key configured
+    (dev mode) — verify then treats authenticity as unprovable."""
+    if seal_key is None:
+        return None
+    return hmac.new(seal_key, manifest_hash.encode(), hashlib.sha256).hexdigest()

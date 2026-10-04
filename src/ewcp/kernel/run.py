@@ -36,10 +36,12 @@ class WorkRunEngine:
         registry: ExecutorRegistry,
         outcomes: OutcomeRegistry | None = None,
         store: SqliteStore | None = None,
+        seal_key: bytes | None = None,
     ) -> None:
         self._registry = registry
         self._outcomes = outcomes
         self._store = store
+        self._seal_key = seal_key
         self._runs: list[WorkRun] = []
 
     def runs(self) -> list[WorkRun]:
@@ -171,7 +173,12 @@ class WorkRunEngine:
                 raise VerificationFailed(
                     f"manifest missing contract checks: {sorted(missing)}"
                 )
-        manifest = VerificationManifest.seal(run.workrun_id, checks)
+        manifest = VerificationManifest.create(
+            run.workrun_id,
+            checks,
+            deliverables=tuple(run.deliverables),
+            seal_key=self._seal_key,
+        )
         run._transition(TaskStatus.VERIFIED)
         run.bundle = EvidenceBundle(
             receipt=run.receipt
