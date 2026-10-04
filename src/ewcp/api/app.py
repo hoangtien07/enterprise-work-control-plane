@@ -65,6 +65,12 @@ from ewcp.kernel.outcome import OutcomeRegistry
 from ewcp.kernel.persistence import SqliteStore
 from ewcp.kernel.run import WorkRunEngine
 from ewcp.kernel.strategy import ExecutionStrategy, ExecutorRegistry
+from ewcp.outcomes.dossier_check.checks import CheckRowStatus
+from ewcp.outcomes.dossier_check.pipeline import DossierCheckPipeline
+from ewcp.outcomes.dossier_check.spec import (
+    SPEC as DOSSIER_SPEC,
+    build_checks as build_dossier_checks,
+)
 from ewcp.outcomes.invoice_recon.pipeline import InvoiceReconPipeline, _res
 from ewcp.outcomes.invoice_recon.recon.match import ReconStatus
 from ewcp.outcomes.invoice_recon.spec import SPEC, build_checks
@@ -191,6 +197,7 @@ def create_app(
 
     outcomes = OutcomeRegistry()
     outcomes.register(SPEC)
+    outcomes.register(DOSSIER_SPEC)
     engine = WorkRunEngine(
         ExecutorRegistry(), outcomes=outcomes, store=store,
         seal_key=seal_key,
@@ -274,9 +281,10 @@ def create_app(
             json.dumps(
                 {
                     "ingest_errors": pipeline.ingest_errors,
-                    "skipped": pipeline.skipped,
-                    "n_invoices": len(pipeline.invoices),
-                    "n_book_rows": len(pipeline.books),
+                    "skipped": getattr(pipeline, "skipped", []),
+                    "n_invoices": len(getattr(pipeline, "invoices", [])),
+                    "n_book_rows": len(getattr(pipeline, "books", [])),
+                    "n_docs": len(getattr(pipeline, "docs", [])),
                 },
                 ensure_ascii=False,
             )
@@ -348,6 +356,7 @@ def create_app(
                 view["counts"] = {
                     "invoices": summary.get("n_invoices", 0),
                     "book_rows": summary.get("n_book_rows", 0),
+                    "docs": summary.get("n_docs", 0),
                 }
             except (OSError, json.JSONDecodeError):
                 pass
@@ -434,8 +443,13 @@ def create_app(
         req_registry.register(ExecutionStrategy.DETERMINISTIC, executor)
         return WorkRunEngine(req_registry, outcomes=outcomes, store=store)
 
-    def _pipeline_for(task: TaskRequest) -> InvoiceReconPipeline:
+    def _pipeline_for(task: TaskRequest):
         run_input = work_dir / task.task_id / "input"
+        if task.outcome_type == "dossier_check":
+            return DossierCheckPipeline(
+                run_input / "dossier",
+                work_dir / task.task_id / "out",
+            )
         return InvoiceReconPipeline(
             run_input / "invoices",
             run_input / "books.csv",
@@ -470,13 +484,16 @@ def create_app(
     }
 
     def _post_run_decisions(
-        run: WorkRun, pipeline: InvoiceReconPipeline
+        run: WorkRun, pipeline
     ) -> None:
         """Ask-back chain (spec 002): after a candidate completes, open
         pending decisions for anomaly/exc rows before the approval ask.
         No-op when a decision is already pending — a re-run replaces
         them only after the previous ones were decided."""
         if store.list_pending_decisions(run.workrun_id):
+            return
+        if run.task.outcome_type == "dossier_check":
+            _post_dossier_decisions(run, pipeline)
             return
         rows = pipeline.result.rows if pipeline.result else []
         n_exc = sum(1 for r in rows if r.status in _EXC_STATUSES)
@@ -513,20 +530,70 @@ def create_app(
                 )
             )
 
-    def _rebuild_pipeline(run) -> InvoiceReconPipeline | None:
-        """Reconstruct the ingest/recon context of a candidate run from
+    def _post_dossier_decisions(
+        run: WorkRun, pipeline: DossierCheckPipeline
+    ) -> None:
+        """Dossier ask-backs: FAIL checks must be dispositioned (submit
+        with warnings vs. supply more docs); WARNs need confirmation."""
+        rows = pipeline.result.rows if pipeline.result else []
+        fails = [r for r in rows if r.status is CheckRowStatus.FAIL]
+        warns = [r for r in rows if r.status is CheckRowStatus.WARN]
+        if fails:
+            store.save_decision(
+                HumanDecision(
+                    workrun_id=run.workrun_id,
+                    prompt=(
+                        f"{len(fails)} check thất bại "
+                        f"({', '.join(r.check for r in fails)}) "
+                        "— xử lý thế nào?"
+                    ),
+                    options=(
+                        "vẫn trình duyệt kèm cảnh báo",
+                        "bổ sung chứng từ rồi chạy lại",
+                    ),
+                    kind="option_choice",
+                )
+            )
+        if warns:
+            store.save_decision(
+                HumanDecision(
+                    workrun_id=run.workrun_id,
+                    prompt=(
+                        f"{len(warns)} cảnh báo trong hồ sơ "
+                        "— xác nhận chấp nhận?"
+                    ),
+                    options=(
+                        "xác nhận chấp nhận",
+                        "đánh dấu xem xét thủ công",
+                    ),
+                    kind="anomaly_confirm",
+                )
+            )
+
+    def _rebuild_pipeline(run):
+        """Reconstruct the ingest/check context of a candidate run from
         its persisted input dir (restart-safe recovery)."""
         run_input = work_dir / run.task.task_id / "input"
-        inv_dir, books_path = run_input / "invoices", run_input / "books.csv"
-        if not inv_dir.is_dir() or not books_path.is_file():
-            return None
-        # out_dir must equal the dir the deliverable uris point at —
-        # deliverable_integrity re-hashes those exact files
         out_parent = work_dir / run.task.task_id / "out"
         run_id = (
             Path(run.deliverables[0].uri).parent.name
             if run.deliverables else None
         )
+        if run.task.outcome_type == "dossier_check":
+            dossier_dir = run_input / "dossier"
+            if not dossier_dir.is_dir():
+                return None
+            pipeline: object = DossierCheckPipeline(
+                dossier_dir, out_parent, run_id=run_id
+            )
+            pipeline.ingest()
+            pipeline.check()
+            return pipeline
+        inv_dir, books_path = run_input / "invoices", run_input / "books.csv"
+        if not inv_dir.is_dir() or not books_path.is_file():
+            return None
+        # out_dir must equal the dir the deliverable uris point at —
+        # deliverable_integrity re-hashes those exact files
         pipeline = InvoiceReconPipeline(
             inv_dir,
             books_path,
@@ -540,14 +607,21 @@ def create_app(
         pipeline.recon()
         return pipeline
 
-    def _grant(task: TaskRequest, pipeline: InvoiceReconPipeline):
-        return GrantIssuer().issue(
-            workrun_id=task.task_id,
-            scopes={
+    def _grant(task: TaskRequest, pipeline):
+        if task.outcome_type == "dossier_check":
+            scopes = {
+                ("read", _res(pipeline.dossier_dir)),
+                ("write", _res(pipeline.out_dir)),
+            }
+        else:
+            scopes = {
                 ("read", _res(pipeline.invoices_dir)),
                 ("read", _res(pipeline.books_file)),
                 ("write", _res(pipeline.out_dir)),
-            },
+            }
+        return GrantIssuer().issue(
+            workrun_id=task.task_id,
+            scopes=scopes,
             ttl_s=3600,
         )
 
@@ -698,6 +772,23 @@ def create_app(
                 return _run_view(run)
             if (
                 pending.kind == "option_choice"
+                and body.answer == "bổ sung chứng từ rồi chạy lại"
+            ):
+                # dossier exception: pause for a corrected/extended zip —
+                # the dossier slot is replaced wholesale on resume
+                run.mark_awaiting_input()
+                store.save_run(run)
+                store.save_decision(
+                    HumanDecision(
+                        workrun_id=workrun_id,
+                        prompt="Upload zip chứng từ đã bổ sung (dossier_zip)",
+                        options=("provided",),
+                        kind="missing_input",
+                    )
+                )
+                return _run_view(run)
+            if (
+                pending.kind == "option_choice"
                 and body.answer == "bỏ qua dòng lệch và chạy lại"
             ):
                 pipeline = app.state.pipelines.get(
@@ -798,12 +889,19 @@ def create_app(
             raise HTTPException(
                 409, "pipeline inputs not persisted — cannot rebuild"
             )
-        checks = build_checks(
-            pipeline.invoices,
-            pipeline.books,
-            pipeline.result,
-            deliverables=run.deliverables,
-        )
+        if run.task.outcome_type == "dossier_check":
+            checks = build_dossier_checks(
+                pipeline.docs,
+                pipeline.result,
+                deliverables=run.deliverables,
+            )
+        else:
+            checks = build_checks(
+                pipeline.invoices,
+                pipeline.books,
+                pipeline.result,
+                deliverables=run.deliverables,
+            )
         checks.append(_approval_check(decision))
         try:
             manifest = engine.close(run, checks)
@@ -847,6 +945,7 @@ def create_app(
         ky: str | None = Form(None),
         invoices_zip: UploadFile | None = File(None),
         books: UploadFile | None = File(None),
+        dossier_zip: UploadFile | None = File(None),
     ):
         """User request intake: free-text VN intent -> router -> governed
         run, or AWAITING_INPUT + a missing_input question when required
@@ -891,10 +990,17 @@ def create_app(
         bbytes = await books.read(max_books_bytes + 1) if (
             books is not None and books.filename
         ) else b""
+        dbytes = await dossier_zip.read(max_zip_bytes + 1) if (
+            dossier_zip is not None and dossier_zip.filename
+        ) else b""
         payloads: list[tuple[str, bytes]] = []
+        dossier_payloads: list[tuple[str, bytes]] = []
         if zbytes:
             payloads = _read_zip_payloads(zbytes)
             provided.add("invoices_zip")
+        if dbytes:
+            dossier_payloads = _read_zip_payloads(dbytes)
+            provided.add("dossier_zip")
         if bbytes:
             if len(bbytes) > max_books_bytes:
                 raise HTTPException(
@@ -934,6 +1040,9 @@ def create_app(
             # when the remaining inputs arrive or the run can never
             # resume (supply_inputs checks the slot dirs, not memory)
             _write_inputs(task.task_id, payloads, bbytes)
+            _write_inputs(
+                task.task_id, dossier_payloads, None, zip_slot="dossier"
+            )
             run = WorkRun(task=task)
             run.mark_awaiting_input()
             store.save_run(run)
@@ -949,6 +1058,9 @@ def create_app(
             return _run_view(run)
 
         _write_inputs(task.task_id, payloads, bbytes)
+        _write_inputs(
+            task.task_id, dossier_payloads, None, zip_slot="dossier"
+        )
         pipeline = _pipeline_for(task)
         try:
             run, pipeline = await run_in_threadpool(_sync_execute, task)
@@ -969,6 +1081,7 @@ def create_app(
         request: Request,
         invoices_zip: UploadFile | None = File(None),
         books: UploadFile | None = File(None),
+        dossier_zip: UploadFile | None = File(None),
     ):
         """Ask-back continuation: upload the missing inputs, then resume
         the same run (attempt #2 — thread keeps one run id)."""
@@ -994,14 +1107,21 @@ def create_app(
         bbytes = await books.read(max_books_bytes + 1) if (
             books is not None and books.filename
         ) else b""
+        dbytes = await dossier_zip.read(max_zip_bytes + 1) if (
+            dossier_zip is not None and dossier_zip.filename
+        ) else b""
         payloads = _read_zip_payloads(zbytes) if zbytes else []
+        dossier_payloads = _read_zip_payloads(dbytes) if dbytes else []
         if bbytes and len(bbytes) > max_books_bytes:
             raise HTTPException(
                 413, f"books exceeds {max_books_bytes} bytes"
             )
-        if not payloads and not bbytes:
+        if not payloads and not bbytes and not dossier_payloads:
             raise HTTPException(422, "no inputs supplied")
         _write_inputs(run.task.task_id, payloads, bbytes or None)
+        _write_inputs(
+            run.task.task_id, dossier_payloads, None, zip_slot="dossier"
+        )
 
         # a partial delivery keeps the run paused — the question stays
         # pending until every required input is on disk
@@ -1013,6 +1133,9 @@ def create_app(
             have.add("invoices_zip")
         if (run_input / "books.csv").is_file():
             have.add("books")
+        dossier_dir = run_input / "dossier"
+        if dossier_dir.is_dir() and any(dossier_dir.iterdir()):
+            have.add("dossier_zip")
         if any(
             i.required and i.name not in have for i in spec.requires_inputs
         ):
