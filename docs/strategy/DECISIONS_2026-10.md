@@ -183,8 +183,12 @@ Verbatim founder: "Q24 PA-A" (trả lời ma trận
   kernel in-process qua package dependency. Provisional = founder
   chưa veto; đổi thành vendored-in-fork là decision mới nếu
   founder yêu cầu.
-- **Q22/Q23/Q25 — chờ founder** (studio = đúc theo outcome pack;
-  thứ tự đối soát→dossier với polish=validator depth; defer
-  prosumer). Council recommendation trong
-  `docs/reviews/frontier-gates-2026-10/README.md` §4; chưa ghi là
-  quyết định cho tới khi founder xác nhận hoặc nêu falsifier.
+- **Q22/Q23/Q25-resolved — founder xác nhận ("oke", 2026-10-04)**:
+  studio = màn hình nghiệp vụ đúc theo outcome pack (pane `/ewcp`
+  trên fork = instance đầu); thứ tự pack đối soát → dossier_check,
+  polish = validator depth không phải chrome; defer prosumer.
+- **Merge directive (founder, 2026-10-04)**: "tự động merge" —
+  stack PR #2–#22 được merge tự động theo thứ tự; stack collapse
+  mid-merge được gom lại qua PR #23 (consolidated landing).
+Tất cả 11 câu: QUYẾT ĐỊNH. Không còn blocker founder cho M-0.5.
+Mục còn mở nằm trong `docs/NEXT.md` (execution queue), không nằm ở đây.

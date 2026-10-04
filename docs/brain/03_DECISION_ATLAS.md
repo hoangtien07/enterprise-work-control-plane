@@ -38,6 +38,8 @@ bởi authority/design bet — chưa có evidence implementation, phải ghi
 | Deployment model (SaaS/self-hosted/hybrid) | sau ≥5 interviews G1 | customer pull — họ muốn dữ liệu nằm đâu |
 | Model routing/cost policy | sau S6 | $/verified-outcome trên ≥2 model tiers |
 | Multi-agent có dùng không | khi có task parallelizable thật | default: KHÔNG (M4) trừ research fan-out |
+| OpenClaw (hoặc chat-gateway tương đương) làm channel adapter | post-M-1 | ≥1 tenant thật đòi Zalo/chat delivery + S8 pass; KHÔNG bao giờ là product base (council2: trust-model impedance + ClawHub security record) |
+| Zalo Bot/OA notify channel | sau S8 | spike S8 verify file round-trip + OA `user_send_file`; file UX V1 = in-app + email |
 
 ## OPEN — cần chủ + dữ kiện để đóng
 
