@@ -68,10 +68,11 @@
 
   <div class="card">
     <h2>Yêu cầu của anh/chị</h2>
-    <textarea id="intent" placeholder="vd: đối soát hóa đơn tháng 9/2025 giúp tôi"></textarea>
+    <textarea id="intent" placeholder="vd: đối soát hóa đơn tháng 9/2025 giúp tôi; hoặc: kiểm tra hồ sơ chứng từ lô hàng"></textarea>
     <div class="row">
       <div><label>Zip hóa đơn (nếu có)</label><input type="file" id="fzip" accept=".zip"></div>
       <div><label>Sổ kế toán csv (nếu có)</label><input type="file" id="fbooks" accept=".csv"></div>
+      <div><label>Zip hồ sơ chứng từ lô hàng (nếu có)</label><input type="file" id="fdossier" accept=".zip"></div>
     </div>
     <button id="send">Gửi yêu cầu</button>
     <div class="err" id="sendErr"></div>
@@ -144,6 +145,7 @@ function renderQuestions(run) {
       const el = sysMsg(`${esc(q.prompt)}<div class="row">
         <div><label>Zip hóa đơn</label><input type="file" class="qzip" accept=".zip"></div>
         <div><label>Sổ kế toán csv</label><input type="file" class="qbooks" accept=".csv"></div>
+        <div><label>Zip chứng từ lô hàng</label><input type="file" class="qdossier" accept=".zip"></div>
       </div>`);
       const b = document.createElement("button");
       b.textContent = "Gửi file";
@@ -152,8 +154,10 @@ function renderQuestions(run) {
         const fd = new FormData();
         const z = el.querySelector(".qzip").files[0];
         const bk = el.querySelector(".qbooks").files[0];
+        const ds = el.querySelector(".qdossier").files[0];
         if (z) fd.append("invoices_zip", z);
         if (bk) fd.append("books", bk);
+        if (ds) fd.append("dossier_zip", ds);
         try {
           const j = await post(`/tasks/${run.workrun_id}/inputs`, fd);
           renderRun(j);
@@ -275,8 +279,10 @@ document.getElementById("send").onclick = async () => {
   if (!key()) fd.append("tenant_id", tenant());
   const z = document.getElementById("fzip").files[0];
   const bk = document.getElementById("fbooks").files[0];
+  const ds = document.getElementById("fdossier").files[0];
   if (z) fd.append("invoices_zip", z);
   if (bk) fd.append("books", bk);
+  if (ds) fd.append("dossier_zip", ds);
   try {
     const j = await post("/tasks", fd);
     if (j.status === "clarify") {
