@@ -136,3 +136,20 @@ queue), không nằm ở đây.
   api-key + caps + rate limit + delete, PR #11) để founder đưa
   khách thử. TLS ở layer infra. Đây là eval-demo; exit criteria
   "khách muốn data thật" → dedicated instance (PR #9 điều kiện 5).
+
+## Batch 4 — demo request-agent (founder, 2026-10-02, spec 002)
+
+- **Q16 — LLM egress demo-phase: cho phép 1 call cho intent-router.**
+  Founder chốt router LLM ngay (thay keyword). Giới hạn cứng: egress
+  chỉ gồm **intent text** user gõ — file bytes/document content
+  không bao giờ rời boundary; provider = Gemini qua seam
+  `LLMGateway` (budget cap + ledger entries, invariant 7 — không
+  gọi SDK trực tiếp). Key ở repo-scope, deploy qua `fly secrets`,
+  không commit. Mở rộng egress sang vai trò khác (summarizer,
+  exception-advisor…) là decision mới — không nằm trong waiver này.
+- **Q17 — ask-back đủ 3 loại**: missing_input + anomaly_confirm +
+  option_choice (bỏ qua / sửa sổ / xử lý thủ công).
+- **Q18 — audience demo = nhà đầu tư**: UI polish + storytelling;
+  manifest/evidence hiển thị nổi bật (không giấu làm phụ lục).
+- **Q19 — demo đủ 1 outcome** (invoice_recon): show vòng đời
+  governed; outcome #2 (bank↔GL) chờ data sao kê thật.
