@@ -1,0 +1,168 @@
+HÓA ĐƠN GIÁ TRỊ GIA TĂNG
+(VAT INVOICE)
+Ngày (day)  05  tháng (month)  03  năm (year)  2026
+Mã của Cơ quan thuế: 0011AABB22CC33DD44EE55FF66778899AA
+Đơn vị bán (Seller): CÔNG TY TNHH VẬN TẢI MẪU A
+Mã số thuế (Tax Code): 0912345602
+Địa chỉ (Address): Số 1 phố Mẫu, phường Mẫu, Thành phố Mẫu, Việt Nam
+Điện thoại (Tel): 0990000001
+Số tài khoản (Account No.): 9990000001 (VND); 9990000002 (USD) tại Ngân hàng TMCP Ngoại Thương
+Việt Nam – CN Thanh Xuân
+Họ tên người mua hàng (Buyer):
+Tên đơn vị (Co. name): CÔNG TY TNHH SẢN XUẤT MẪU X
+Mã số thuế (Tax Code): 0912345601
+Địa chỉ (Address): Khu CN Mẫu, Phường Mẫu, TP Mẫu, Việt Nam
+Hình thức thanh toán (Pay. method): Tiền mặt/Chuyển khoản
+Số tài khoản (Account No.):
+STT
+(No.)
+Tên hàng hóa, dịch vụ
+(Description)
+ĐVT
+(Unit)
+SL
+(Quantity)
+Đơn giá
+(Unit Price)
+Thành tiền
+(Amount)
+Thuế suất
+(Tax Rate)
+Tiền thuế
+(Tax Amount)
+1 2 3 4 5 6 = 4 x 5 7 8 = 6 x 7
+1 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 115,520 115,520 8% 9,120
+ Số Bill: SEC9990000007
+2 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 115,520 115,520 8% 9,120
+ Số Bill: SEC9990000008
+3 PHÍ HẢI QUAN GIÁM SÁT TỜ 1 115,520 115,520 8% 9,120
+ Số Bill: SAMP26040001
+4 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 115,520 115,520 8% 9,120
+ Số Bill: HVSZ26047642
+5 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 115,520 115,520 8% 9,120
+ Số Bill: HVSZ26050732
+6 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 115,520 115,520 8% 9,120
+ Số Bill: HVGZ26044232
+7 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 115,520 115,520 8% 9,120
+ Số Bill: HVGZ26051074
+8 PHÍ DỊCH VỤ KHAI BÁO HẢI
+QUAN LÔ 1 304,000 304,000 8% 24,320
+9 PHÍ DỊCH VỤ LÀM HÀNG LÔ 1 3,040,000 3,040,000 8% 248.387
+ Số Bill: 010526QDHPH2602895
+10 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 115,520 115,520 8% 9,120
+(Cần kiểm tra đối chiếu khi lập, giao, nhận hóa đơn)
+Giải pháp Hóa đơn Điện tử được cung cấp bởi Công ty Cổ phần Bkav - MST 0939444350 - ĐT 1900 545414 - http://ehoadon.vn
+Hóa đơn Điện tử (HĐĐT) được tra cứu trực tuyến tại http://tracuu.ehoadon.vn. Mã tra cứu HĐĐT này: TTMYBJQJZL6
+Mẫu số - Ký hiệu (Serial No.): 1C26THD
+Số (Invoice No.): 00007001
+HÓA ĐƠN GIÁ TRỊ GIA TĂNG
+(VAT INVOICE)
+Ngày (day)  05  tháng (month)  03  năm (year)  2026
+Mã của Cơ quan thuế: 0011AABB22CC33DD44EE55FF66778899AA
+Đơn vị bán (Seller): CÔNG TY TNHH VẬN TẢI MẪU A
+Mã số thuế (Tax Code): 0912345602
+Địa chỉ (Address): Số 1 phố Mẫu, phường Mẫu, Thành phố Mẫu, Việt Nam
+Điện thoại (Tel): 0990000001
+Số tài khoản (Account No.): 9990000001 (VND); 9990000002 (USD) tại Ngân hàng TMCP Ngoại Thương
+Việt Nam – CN Thanh Xuân
+Họ tên người mua hàng (Buyer):
+Tên đơn vị (Co. name): CÔNG TY TNHH SẢN XUẤT MẪU X
+Mã số thuế (Tax Code): 0912345601
+Địa chỉ (Address): Khu CN Mẫu, Phường Mẫu, TP Mẫu, Việt Nam
+Hình thức thanh toán (Pay. method): Tiền mặt/Chuyển khoản
+Số tài khoản (Account No.):
+STT
+(No.)
+Tên hàng hóa, dịch vụ
+(Description)
+ĐVT
+(Unit)
+SL
+(Quantity)
+Đơn giá
+(Unit Price)
+Thành tiền
+(Amount)
+Thuế suất
+(Tax Rate)
+Tiền thuế
+(Tax Amount)
+1 2 3 4 5 6 = 4 x 5 7 8 = 6 x 7
+ Số Bill: HVGZ26051715
+11 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 115,520 115,520 8% 9,120
+ Số Bill: HVSZ26054856
+12 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 115,520 115,520 8% 9,120
+ Số Bill: HVSZ26054295
+13 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 115,520 115,520 8% 9,120
+ Số Bill: HVSZ26054323
+14 PHÍ DỊCH VỤ LÀM HÀNG LÔ 1 2,432,000 2,432,000 8% 194,560
+ Số Bill: SEC9990000009
+15 PHÍ DỊCH VỤ KHAI BÁO HẢI
+QUAN TỜ 1 304,000 304,000 8% 24,320
+ Số Bill: HWO26052978
+16 PHÍ HẢI QUAN GIÁM SÁT LÔ 1 115,520 115,520 8% 9,120
+ Số Bill: HVGZ26053995
+17
+PHÍ VẬN TẢI NỘI ĐỊA TUYẾN
+ĐƯỜNG MEDLOG MINH PHUONG
+→ LƯU KIẾM, HẢI PHÒNG →
+LẠCH HUYỆN (HICT)
+Biển kiểm soát phương tiện vận
+chuyển: 15H29771
+LÔ 1 1,641,600 1,641,600 8% 131,328
+ Số Bill: 9990000003
+(Cần kiểm tra đối chiếu khi lập, giao, nhận hóa đơn)
+Giải pháp Hóa đơn Điện tử được cung cấp bởi Công ty Cổ phần Bkav - MST 0939444350 - ĐT 1900 545414 - http://ehoadon.vn
+Hóa đơn Điện tử (HĐĐT) được tra cứu trực tuyến tại http://tracuu.ehoadon.vn. Mã tra cứu HĐĐT này: TTMYBJQJZL6
+Mẫu số - Ký hiệu (Serial No.): 1C26THD
+Số (Invoice No.): 00007001
+[Tiep theo trang truoc - Trang 2/3]
+HÓA ĐƠN GIÁ TRỊ GIA TĂNG
+(VAT INVOICE)
+Ngày (day)  05  tháng (month)  03  năm (year)  2026
+Mã của Cơ quan thuế: 0011AABB22CC33DD44EE55FF66778899AA
+Đơn vị bán (Seller): CÔNG TY TNHH VẬN TẢI MẪU A
+Mã số thuế (Tax Code): 0912345602
+Địa chỉ (Address): Số 1 phố Mẫu, phường Mẫu, Thành phố Mẫu, Việt Nam
+Điện thoại (Tel): 0990000001
+Số tài khoản (Account No.): 9990000001 (VND); 9990000002 (USD) tại Ngân hàng TMCP Ngoại Thương
+Việt Nam – CN Thanh Xuân
+Họ tên người mua hàng (Buyer):
+Tên đơn vị (Co. name): CÔNG TY TNHH SẢN XUẤT MẪU X
+Mã số thuế (Tax Code): 0912345601
+Địa chỉ (Address): Khu CN Mẫu, Phường Mẫu, TP Mẫu, Việt Nam
+Hình thức thanh toán (Pay. method): Tiền mặt/Chuyển khoản
+Số tài khoản (Account No.):
+STT
+(No.)
+Tên hàng hóa, dịch vụ
+(Description)
+ĐVT
+(Unit)
+SL
+(Quantity)
+Đơn giá
+(Unit Price)
+Thành tiền
+(Amount)
+Thuế suất
+(Tax Rate)
+Tiền thuế
+(Tax Amount)
+1 2 3 4 5 6 = 4 x 5 7 8 = 6 x 7
+ 
+Cộng tiền hàng (Sub total): 6.858.240
+Cộng tiền thuế GTGT (VAT amount): 552.387
+Tổng cộng tiền thanh toán (Total payment): 7.410.627
+Số tiền viết bằng chữ (Amount in words): Mười bảy triệu sáu trăm lẻ bốn nghìn đồng chẵn./.
+Người mua hàng (Buyer) Người bán hàng (Seller)
+Đã được ký điện tử bởi
+(Signed digitally by)
+CÔNG TY TNHH VẬN TẢI MẪU A
+Ngày ký: 05/03/2026
+(Cần kiểm tra đối chiếu khi lập, giao, nhận hóa đơn)
+Giải pháp Hóa đơn Điện tử được cung cấp bởi Công ty Cổ phần Bkav - MST 0939444350 - ĐT 1900 545414 - http://ehoadon.vn
+Hóa đơn Điện tử (HĐĐT) được tra cứu trực tuyến tại http://tracuu.ehoadon.vn. Mã tra cứu HĐĐT này: TTMYBJQJZL6
+Mẫu số - Ký hiệu (Serial No.): 1C26THD
+Số (Invoice No.): 00007001
+[Tiep theo trang truoc - Trang 3/3]

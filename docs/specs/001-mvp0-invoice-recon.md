@@ -39,13 +39,19 @@ OutcomeSpec(
 
 ### In scope
 
-- **Ingest:**
-  - Zip XML hóa đơn điện tử (định dạng NĐ123 — parse `InvoiceLine`, MST bán/mua,
-    số/ký hiệu/ngày hóa đơn, tiền hàng, thuế suất, tiền thuế, tổng).
+- **Ingest** (amend 2026-10-02 — real data là batch PDF, không phải zip XML):
+  - **PDF bản thể hiện hóa đơn điện tử** (text-layer extract, không OCR) —
+    đường vào chính từ data thật: hóa đơn GTGT + chứng từ kèm (debit note,
+    phí dịch vụ). Parser detect loại chứng từ rồi trích trường.
+  - Zip XML hóa đơn điện tử (định dạng NĐ123) — path ưu tiên khi khách cung
+    cấp được (parse `InvoiceLine`, MST bán/mua, số/ký hiệu/ngày, tiền hàng,
+    thuế, tổng).
   - Bảng kê hóa đơn xuất từ cổng thuế (Excel) — format đúng của cổng cần xác minh
     khi có file thật.
   - Sổ mua vào/bán ra export từ **MISA** (một format duy nhất) + template Excel
     chuẩn của OCP cho khách không dùng MISA.
+  - Chứng từ không phải hóa đơn (CI/PKL ngoại tệ, manifest, tờ khai HQ) →
+    classify `SUPPORTING_DOC`, vào attachment manifest chứ không vào recon.
 - **Recon:** match theo bậc thang khóa:
   1. (MST NCC, ký hiệu + số HĐ) — exact.
   2. (MST NCC, số tiền, ngày ±N) — candidate, đánh confidence.
@@ -67,14 +73,16 @@ OutcomeSpec(
 
 - Không đối soát ngân hàng (phase 2, bắt đầu 3–5 NH phổ biến, chỉ file Excel).
 - Không tự động đăng nhập/tải từ cổng thuế, không lưu credential khách.
-- Không ghi ngược vào MISA; không OCR PDF.
+- Không ghi ngược vào MISA; không OCR PDF scan (PDF text-layer extract thì
+  CÓ — đó là input thật chính của ingest).
 - Không LLM, không gợi ý định khoản (đó là MVP-1, file import MISA sinh sau).
 - Hỗ trợ MISA trước; Fast và ERP khác sau.
 
 ## Acceptance criteria
 
-1. `ingest` đọc được ≥ 1 zip XML thật (ẩn danh) + 1 export MISA mẫu → canonical
-   model; round-trip test có fixture.
+1. `ingest` đọc được ≥ 1 batch chứng từ thật (ẩn danh — batch PDF Ningbo
+   2026-10-02) + 1 export MISA mẫu → canonical model; round-trip test có
+   fixture. XML path test trên fixture synthetic NĐ123.
 2. `recon` trên fixture đã gán đáp án: 100% trường hợp rõ (không mơ hồ) được gán
    đúng trạng thái; không produce `MATCHED` khi dữ liệu mâu thuẫn.
 3. Mọi dòng trong `reconciliation.xlsx` truy vết được về file/XML gốc (tham chiếu
@@ -96,11 +104,13 @@ OutcomeSpec(
 
 ```
 src/ewcp/outcomes/invoice_recon/
-    ingest/   parser XML HĐĐT, parser MISA export, template chuẩn
+    ingest/   parser PDF text-layer, parser XML HĐĐT, parser MISA export,
+              template chuẩn, doc-type classifier
     recon/    match engine + trạng thái + ngoại lệ
     export/   sinh Excel kết quả
     spec.py   OutcomeSpec + validators + deliverable roles
 fixtures/recon/   fixture ẩn danh/synthetic + golden trạng thái kỳ vọng
+    real_anonymized/  batch chứng từ thật đã ẩn danh (text extract)
 ```
 
 Domain pack này **không** nằm trong kernel — kernel chỉ thấy `OutcomeSpec`
@@ -110,5 +120,9 @@ qua `OutcomeRegistry` (invariant: kernel domain-agnostic).
 
 - `fixtures/recon/` hiện là **synthetic** (MST/tên/số tiền bịa — ẩn danh theo
   cấu trúc). Format XML xấp xỉ NĐ123 — **phải validate lại trên file thật**.
-- Data thật: founder lấy qua nguồn kế toán (Q11), anonymize (xáo MST/tên/số
-  tiền) trước khi commit — AC1 chỉ pass khi có ≥1 zip thật ẩn danh.
+- `fixtures/recon/real_anonymized/` = **data thật đã ẩn danh** (2026-10-02):
+  batch chứng từ logistics/hải quan của founder — text extract của 10/11 PDF
+  (1 file scan không có text layer → bỏ, đúng non-goal OCR). Script:
+  `scripts/anonymize_real_docs.py` (xáo MST/tên/người/số tiền/ngày/số chứng từ,
+  leak-check: token thật nào còn sót trong cả raw và output → fail).
+  AC1 pass cho nhánh PDF; XML vẫn chờ zip TCT thật.

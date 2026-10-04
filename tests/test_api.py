@@ -1,0 +1,513 @@
+"""M-1 FastAPI intake — run + decision + manifest endpoints."""
+import io
+import json
+import zipfile
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from ewcp.api.app import create_app
+from ewcp.kernel.persistence import SqliteStore
+
+FIX = Path(__file__).parent.parent / "fixtures" / "recon"
+
+
+@pytest.fixture()
+def client(tmp_path):
+    app = create_app(store_dir=tmp_path / "store", work_dir=tmp_path / "work")
+    return TestClient(app)
+
+
+def _zip_of(dirpath: Path) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for p in sorted(dirpath.glob("*.xml")):
+            z.write(p, p.name)
+    return buf.getvalue()
+
+
+def test_invoice_recon_run_to_verified(client):
+    invoices_zip = _zip_of(FIX / "invoices")
+    books = (FIX / "books" / "misa_export.csv").read_bytes()
+
+    resp = client.post(
+        "/outcomes/invoice_recon/run",
+        data={
+            "tenant_id": "dvkt-mau",
+            "mst_doanh_nghiep": "0300000001",
+            "ky": "2025-09",
+        },
+        files={
+            "invoices_zip": ("invoices.zip", invoices_zip, "application/zip"),
+            "books": ("misa_export.csv", books, "text/csv"),
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "candidate_complete"
+    wid = body["workrun_id"]
+    assert {d["kind"] for d in body["deliverables"]} >= {
+        "reconciliation", "exceptions_report"
+    }
+
+    # status endpoint
+    resp = client.get(f"/workruns/{wid}")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "candidate_complete"
+
+    # human decision -> close -> VERIFIED + manifest
+    resp = client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "ketoan.mau@example.com", "answer": "approve"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "verified"
+    assert len(resp.json()["manifest_hash"]) == 64
+
+    resp = client.get(f"/workruns/{wid}/manifest")
+    assert resp.status_code == 200
+    checks = {c["name"] for c in resp.json()["checks"]}
+    assert checks >= {
+        "input_partition", "totals_match", "traceability",
+        "deliverable_integrity", "human_approval",
+    }
+
+
+def test_manifest_404_until_closed(client):
+    resp = client.get("/workruns/nonexistent/manifest")
+    assert resp.status_code == 404
+
+
+def test_runs_partitioned_by_tenant(client):
+    invoices_zip = _zip_of(FIX / "invoices")
+    books = (FIX / "books" / "misa_export.csv").read_bytes()
+    for tenant in ("dvkt-a", "dvkt-b"):
+        r = client.post(
+            "/outcomes/invoice_recon/run",
+            data={"tenant_id": tenant, "mst_doanh_nghiep": "0300000001",
+                  "ky": "2025-09"},
+            files={
+                "invoices_zip": ("z.zip", invoices_zip, "application/zip"),
+                "books": ("b.csv", books, "text/csv"),
+            },
+        )
+        assert r.status_code == 200
+    runs_a = client.get("/workruns", params={"tenant_id": "dvkt-a"}).json()
+    runs_b = client.get("/workruns", params={"tenant_id": "dvkt-b"}).json()
+    assert len(runs_a) == 1 and len(runs_b) == 1
+    assert runs_a[0]["workrun_id"] != runs_b[0]["workrun_id"]
+
+
+def test_decision_reject_does_not_verify(client):
+    invoices_zip = _zip_of(FIX / "invoices")
+    books = (FIX / "books" / "misa_export.csv").read_bytes()
+    r = client.post(
+        "/outcomes/invoice_recon/run",
+        data={"tenant_id": "t", "mst_doanh_nghiep": "0300000001", "ky": "2025-09"},
+        files={
+            "invoices_zip": ("z.zip", invoices_zip, "application/zip"),
+            "books": ("b.csv", books, "text/csv"),
+        },
+    )
+    wid = r.json()["workrun_id"]
+    resp = client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "boss@example.com", "answer": "reject"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "candidate_complete"  # stays open
+
+    # a rejected run cannot be approved unchanged — one decision per run
+    resp = client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "boss@example.com", "answer": "approve"},
+    )
+    assert resp.status_code == 409
+
+
+def _run_one(client):
+    invoices_zip = _zip_of(FIX / "invoices")
+    books = (FIX / "books" / "misa_export.csv").read_bytes()
+    r = client.post(
+        "/outcomes/invoice_recon/run",
+        data={"tenant_id": "t", "mst_doanh_nghiep": "0300000001",
+              "ky": "2025-09"},
+        files={
+            "invoices_zip": ("z.zip", invoices_zip, "application/zip"),
+            "books": ("b.csv", books, "text/csv"),
+        },
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_decisions_invalid_answer_422(client):
+    wid = _run_one(client)["workrun_id"]
+    resp = client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "x@x.com", "answer": "maybe"},
+    )
+    assert resp.status_code == 422
+
+
+def test_deliverable_download(client):
+    body = _run_one(client)
+    did = next(d["deliverable_id"] for d in body["deliverables"]
+               if d["kind"] == "reconciliation")
+    resp = client.get(f"/workruns/{body['workrun_id']}/deliverables/{did}")
+    assert resp.status_code == 200 and len(resp.content) > 0
+    assert client.get(
+        f"/workruns/{body['workrun_id']}/deliverables/nope"
+    ).status_code == 404
+
+
+def test_approve_after_fresh_app_rebuilds_pipeline(tmp_path):
+    """Restart simulation: a new app instance over the same store/work
+    dirs can still approve the persisted candidate run."""
+    invoices_zip = _zip_of(FIX / "invoices")
+    books = (FIX / "books" / "misa_export.csv").read_bytes()
+    c1 = TestClient(create_app(store_dir=tmp_path / "store",
+                               work_dir=tmp_path / "work"))
+    r = c1.post(
+        "/outcomes/invoice_recon/run",
+        data={"tenant_id": "t", "mst_doanh_nghiep": "0300000001",
+              "ky": "2025-09"},
+        files={
+            "invoices_zip": ("z.zip", invoices_zip, "application/zip"),
+            "books": ("b.csv", books, "text/csv"),
+        },
+    )
+    wid = r.json()["workrun_id"]
+
+    c2 = TestClient(create_app(store_dir=tmp_path / "store",
+                               work_dir=tmp_path / "work"))
+    resp = c2.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "ketoan.mau@example.com", "answer": "approve"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "verified"
+
+
+# --- P0 demo hardening ------------------------------------------------------
+
+KEYS = {"k-a": "tenant-a", "k-b": "tenant-b"}
+
+
+@pytest.fixture()
+def keyed_client(tmp_path):
+    app = create_app(
+        store_dir=tmp_path / "store",
+        work_dir=tmp_path / "work",
+        tenant_keys=KEYS,
+    )
+    return TestClient(app)
+
+
+def _post_run_keyed(client, key="k-a"):
+    invoices_zip = _zip_of(FIX / "invoices")
+    books = (FIX / "books" / "misa_export.csv").read_bytes()
+    return client.post(
+        "/outcomes/invoice_recon/run",
+        headers={"X-Api-Key": key},
+        data={"mst_doanh_nghiep": "0300000001", "ky": "2025-09"},
+        files={
+            "invoices_zip": ("z.zip", invoices_zip, "application/zip"),
+            "books": ("b.csv", books, "text/csv"),
+        },
+    )
+
+
+def test_api_key_required_when_configured(keyed_client):
+    assert _post_run_keyed(keyed_client, key="").status_code == 401
+    assert _post_run_keyed(keyed_client, key="bogus").status_code == 401
+    assert _post_run_keyed(keyed_client).status_code == 200
+
+
+def test_tenant_derived_from_key_not_claimed(keyed_client):
+    """A forged tenant_id field cannot escape the key's tenant."""
+    invoices_zip = _zip_of(FIX / "invoices")
+    books = (FIX / "books" / "misa_export.csv").read_bytes()
+    r = keyed_client.post(
+        "/outcomes/invoice_recon/run",
+        headers={"X-Api-Key": "k-a"},
+        data={"tenant_id": "tenant-b", "mst_doanh_nghiep": "0300000001",
+              "ky": "2025-09"},
+        files={
+            "invoices_zip": ("z.zip", invoices_zip, "application/zip"),
+            "books": ("b.csv", books, "text/csv"),
+        },
+    )
+    assert r.status_code == 200
+    assert r.json()["tenant_id"] == "tenant-a"
+
+
+def test_cross_tenant_run_hidden(keyed_client):
+    wid = _post_run_keyed(keyed_client, "k-a").json()["workrun_id"]
+    h = {"X-Api-Key": "k-b"}
+    assert keyed_client.get(
+        f"/workruns/{wid}", headers=h).status_code == 404
+    assert keyed_client.post(
+        f"/workruns/{wid}/decisions", headers=h,
+        json={"decided_by": "x", "answer": "approve"}).status_code == 404
+    assert keyed_client.get(
+        f"/workruns/{wid}/manifest", headers=h).status_code == 404
+    did = _post_run_keyed(keyed_client, "k-a").json()["deliverables"][0]
+    assert keyed_client.get(
+        f"/workruns/{wid}/deliverables/{did['deliverable_id']}",
+        headers=h,
+    ).status_code == 404
+
+
+def test_delete_run_removes_everything(keyed_client, tmp_path):
+    h = {"X-Api-Key": "k-a"}
+    r = _post_run_keyed(keyed_client, "k-a")
+    wid = r.json()["workrun_id"]
+    assert keyed_client.get(f"/workruns/{wid}", headers=h).status_code == 200
+    # cross-tenant delete → hidden
+    assert keyed_client.delete(
+        f"/workruns/{wid}", headers={"X-Api-Key": "k-b"}).status_code == 404
+    assert keyed_client.delete(
+        f"/workruns/{wid}", headers=h).status_code == 204
+    assert keyed_client.get(f"/workruns/{wid}", headers=h).status_code == 404
+    assert keyed_client.get(
+        f"/workruns/{wid}/manifest", headers=h).status_code == 404
+
+
+@pytest.fixture()
+def capped_client(tmp_path):
+    app = create_app(
+        store_dir=tmp_path / "store",
+        work_dir=tmp_path / "work",
+        tenant_keys=KEYS,
+        max_books_bytes=1024,
+        max_zip_entries=3,
+        max_unpacked_bytes=1 << 20,
+    )
+    return TestClient(app)
+
+
+def _post_run_capped(client, zip_bytes, books=b"a,b\n1,2\n"):
+    return client.post(
+        "/outcomes/invoice_recon/run",
+        headers={"X-Api-Key": "k-a"},
+        data={"mst_doanh_nghiep": "0300000001", "ky": "2025-09"},
+        files={
+            "invoices_zip": ("z.zip", zip_bytes, "application/zip"),
+            "books": ("b.csv", books, "text/csv"),
+        },
+    )
+
+
+def test_upload_books_size_cap(capped_client):
+    invoices_zip = _zip_of(FIX / "invoices")
+    big_books = b"x" * 2048
+    r = _post_run_capped(capped_client, invoices_zip, books=big_books)
+    assert r.status_code == 413
+
+
+def test_upload_zip_bomb_cap(capped_client):
+    """Decompression-total cap: uncompressed size is checked, not bytes on
+    the wire."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("big.txt", "0" * (2 * 1024 * 1024))
+    assert _post_run_capped(capped_client, buf.getvalue()).status_code == 413
+
+
+def test_upload_zip_entry_cap(capped_client):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for i in range(5):
+            z.writestr(f"inv{i}.txt", "x")
+    assert _post_run_capped(capped_client, buf.getvalue()).status_code == 413
+
+
+def test_rejected_upload_leaves_no_files(capped_client, tmp_path):
+    """A 413/400 response must not orphan extracted input files."""
+    invoices_zip = _zip_of(FIX / "invoices")
+    r = _post_run_capped(capped_client, invoices_zip,
+                         books=b"x" * 2048)
+    assert r.status_code == 413
+    work_root = tmp_path / "work"
+    assert not work_root.exists() or not any(work_root.iterdir())
+
+
+def test_require_auth_refuses_open_boot(tmp_path):
+    with pytest.raises(RuntimeError, match="tenant keys"):
+        create_app(
+            store_dir=tmp_path / "store",
+            work_dir=tmp_path / "work",
+            tenant_keys={},
+            require_auth=True,
+        )
+
+
+def test_bogus_keys_share_ip_quota(tmp_path):
+    """Rotating invalid api-keys must not mint fresh rate-limit buckets."""
+    app = create_app(
+        store_dir=tmp_path / "store",
+        work_dir=tmp_path / "work",
+        tenant_keys=KEYS,
+        rate_limit="3/minute",
+    )
+    c = TestClient(app)
+    codes = [
+        c.get("/workruns",
+              headers={"X-Api-Key": f"bogus-{i}"}).status_code
+        for i in range(5)
+    ]
+    assert codes[:3] == [401, 401, 401]
+    assert 429 in codes[3:]
+
+
+def test_concurrent_runs_keep_own_artifacts(tmp_path):
+    """Two simultaneous uploads must not cross-wire executors: each run's
+    deliverables must point into its own task dir."""
+    import asyncio
+
+    import httpx
+
+    work_dir = tmp_path / "work"
+    store_dir = tmp_path / "store"
+    app = create_app(store_dir=store_dir, work_dir=work_dir,
+                     tenant_keys=KEYS)
+
+    z_a = _zip_of(FIX / "invoices")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        # fewer invoices -> different artifact set
+        z.writestr("a.xml", (FIX / "invoices" /
+                             sorted(p.name for p in
+                                    (FIX / "invoices").iterdir())[0]
+                             ).read_bytes())
+    z_b = buf.getvalue()
+    books = (FIX / "books" / "misa_export.csv").read_bytes()
+
+    async def go():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://t"
+        ) as c:
+            h = {"X-Api-Key": "k-a"}
+            d = {"mst_doanh_nghiep": "0300000001", "ky": "2025-09"}
+            return await asyncio.gather(
+                c.post("/outcomes/invoice_recon/run", headers=h, data=d,
+                       files={"invoices_zip": ("z.zip", z_a),
+                              "books": ("b.csv", books)}),
+                c.post("/outcomes/invoice_recon/run", headers=h, data=d,
+                       files={"invoices_zip": ("z.zip", z_b),
+                              "books": ("b.csv", books)}),
+            )
+
+    r1, r2 = asyncio.run(go())
+    assert r1.status_code == 200 and r2.status_code == 200
+    store = SqliteStore(store_dir / "runs.db")
+    for body in (r1.json(), r2.json()):
+        run = store.load_run(body["workrun_id"])
+        own_dir = str(work_dir / run.task.task_id)
+        for d in body["deliverables"]:
+            assert d["uri"].startswith(own_dir), (
+                f"{body['workrun_id']} deliverable {d['uri']} "
+                f"outside {own_dir} — cross-wired executor"
+            )
+
+
+def test_delete_keeps_run_when_files_unremovable(keyed_client, tmp_path):
+    """If artifact removal fails, the run rows must survive so the
+    delete can be retried — no silent orphaning."""
+    import os
+    import stat
+
+    h = {"X-Api-Key": "k-a"}
+    wid = _post_run_keyed(keyed_client, "k-a").json()["workrun_id"]
+    task_dir = tmp_path / "work"
+    # lock the whole work tree read-only so rmtree fails
+    for p in [task_dir, *task_dir.rglob("*")]:
+        os.chmod(p, stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        strict = TestClient(keyed_client.app,
+                            raise_server_exceptions=False)
+        assert strict.delete(
+            f"/workruns/{wid}", headers=h).status_code == 500
+        assert strict.get(
+            f"/workruns/{wid}", headers=h).status_code == 200
+    finally:
+        for p in [task_dir, *task_dir.rglob("*")]:
+            os.chmod(p, stat.S_IRWXU)
+    assert keyed_client.delete(
+        f"/workruns/{wid}", headers=h).status_code == 204
+
+
+def test_ingest_errors_surfaced(keyed_client):
+    r = _post_run_keyed(keyed_client, "k-a")
+    body = r.json()
+    assert "ingest_errors" in body and "skipped" in body
+    wid = body["workrun_id"]
+    # persisted — survives beyond the in-memory pipeline
+    got = keyed_client.get(
+        f"/workruns/{wid}", headers={"X-Api-Key": "k-a"}).json()
+    assert "ingest_errors" in got and "skipped" in got
+
+
+def test_retention_sweep_on_run(tmp_path):
+    """retention_days=0 → every prior run is swept on the next POST."""
+    app = create_app(
+        store_dir=tmp_path / "store",
+        work_dir=tmp_path / "work",
+        tenant_keys=KEYS,
+        retention_days=0,
+    )
+    c = TestClient(app)
+    wid1 = _post_run_keyed(c, "k-a").json()["workrun_id"]
+    _post_run_keyed(c, "k-a")
+    h = {"X-Api-Key": "k-a"}
+    assert c.get(f"/workruns/{wid1}", headers=h).status_code == 404
+    # negative disables sweeping entirely
+    app2 = create_app(
+        store_dir=tmp_path / "s2", work_dir=tmp_path / "w2",
+        tenant_keys=KEYS, retention_days=-1,
+    )
+    c2 = TestClient(app2)
+    wid2 = _post_run_keyed(c2, "k-a").json()["workrun_id"]
+    _post_run_keyed(c2, "k-a")
+    assert c2.get(f"/workruns/{wid2}", headers=h).status_code == 200
+
+
+def test_decision_surfaced_on_run_view(keyed_client):
+    h = {"X-Api-Key": "k-a"}
+    wid = _post_run_keyed(keyed_client, "k-a").json()["workrun_id"]
+    keyed_client.post(
+        f"/workruns/{wid}/decisions", headers=h,
+        json={"decided_by": "boss@cty.vn", "answer": "reject"},
+    )
+    got = keyed_client.get(f"/workruns/{wid}", headers=h).json()
+    assert got["decision"] == {"answer": "reject",
+                             "decided_by": "boss@cty.vn"}
+    # a second decision is still refused — the surfaced state is final
+    assert keyed_client.post(
+        f"/workruns/{wid}/decisions", headers=h,
+        json={"decided_by": "boss@cty.vn", "answer": "approve"},
+    ).status_code == 409
+
+
+def test_index_serves_demo_ui(client):
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "EWCP" in r.text and "invoice" not in r.headers["content-type"]
+
+
+def test_rate_limit(tmp_path):
+    app = create_app(
+        store_dir=tmp_path / "store",
+        work_dir=tmp_path / "work",
+        tenant_keys=KEYS,
+        rate_limit="5/minute",
+    )
+    c = TestClient(app)
+    codes = [
+        c.get("/workruns", headers={"X-Api-Key": "k-a"}).status_code
+        for _ in range(6)
+    ]
+    assert 429 in codes

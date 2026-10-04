@@ -15,12 +15,24 @@ from .errors import UnregisteredOutcome
 
 
 @dataclass(frozen=True)
+class InputReq:
+    """One declared input of an outcome — the router checks these to
+    decide whether a task can run or must ask back (missing_input)."""
+
+    name: str          # multipart field / slot name
+    accept: str        # file filter, e.g. ".zip" or ".csv,.xlsx"
+    label_vn: str      # ask-back prompt wording, Vietnamese
+    required: bool = True
+
+
+@dataclass(frozen=True)
 class OutcomeSpec:
     """A governed outcome type: name + the checks its manifest must cover."""
 
     outcome_type: str
     required_checks: tuple[str, ...] = ()
     description: str = ""
+    requires_inputs: tuple[InputReq, ...] = ()
 
 
 class OutcomeRegistry:
@@ -29,6 +41,9 @@ class OutcomeRegistry:
 
     def register(self, spec: OutcomeSpec) -> None:
         self._specs[spec.outcome_type] = spec
+
+    def __contains__(self, outcome_type: object) -> bool:
+        return outcome_type in self._specs
 
     def get(self, outcome_type: str) -> OutcomeSpec:
         try:

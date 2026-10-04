@@ -4,3 +4,7 @@ __pycache__/
 .pytest_cache/
 dist/
 .env
+scripts/anonymize_real_docs_maps.py
+
+# local run state (store/work dirs from app.main defaults)
+var/

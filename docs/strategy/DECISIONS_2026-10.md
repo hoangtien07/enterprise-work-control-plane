@@ -55,29 +55,140 @@ hệ quả. Thay đổi các mục này = decision mới, sửa ở đây.
   audit ≥1 falsifier kích hoạt hoặc mâu thuẫn bị bắt, ghi vào PR
   (counter trong PR description). Mục tiêu chống inventory-v2 (T22).
 
-## Đề xuất từ council 2 — CHỜ founder duyệt (2026-10-01)
+## Founder answers 2026-10-02 (trả lời batch câu hỏi M-0.5 → M-1)
 
-Council 2 (`docs/reviews/council2-2026-10/`) đánh giá hướng "mature
-base repo + customize". Hai delta này sửa đổi/hướng founder đã nêu —
-ghi ở đây khi founder chốt:
+Verbatim founder (ruasky): "1. Clone features tôi đang hiểu là phải
+code lại từ đầu. Tại sao không phải là chọn repo base? / 2. Data test
+trong đính kèm / 3. Làm invoice trước rồi build sản phẩm cụ thể mới
+tích hợp thêm tính năng cho vbse / 4. Cứ làm đi không hỏi /
+5. M1 thiết kế"
 
-- **Q12 — Base strategy**: council đề xuất = clone *features/patterns*
-  (specialist-per-tenant, approval UX, email intake, scheduled work,
-  official channel SDKs), KHÔNG adopt repo làm base. OpenClaw →
-  DEFERRED L0 channel adapter (atlas). Lý do: trust-model impedance,
-  ClawHub security record, Zalo không mang file, wedge đã
-  deterministic. _[Trái hướng founder — cần anh quyết.]_
-- **Q6 amend — Channel V1**: giữ in-app + email như đã chốt; chi tiết
-  thêm: **email là kênh file-ingest chính** (kế toán sống ở
-  email+Excel); Zalo Bot DM = notify/Q&A optional qua thin adapter
-  tự viết (~500-800 LoC, official Zalo SDK) **sau spike S8**, không
-  qua OpenClaw; OA/ZNS đánh giá khi có tenant thật.
-- **Định vị tên**: "control plane" đụng Microsoft Agent 365 (GA) —
-  messaging ngoài nên là "governed outcome cho người non-IT VN".
-- **Spike mới**: S8 (Zalo file round-trip + OA verify) + concierge
-  A/B email-vs-chat qua nguồn kế toán của founder.
+- **Q12-resolved (base strategy)**: clone features = copy pattern đã
+  proven implement trên kiến trúc riêng + commodity components qua
+  library — không adopt/fork base repo. Founder đã hiểu khác niệm này
+  (code lại từ đầu ≠ clone features); giải thích đã gửi, không còn
+  tranh luận. Kernel + governed layer vẫn custom.
+- **Invoice-first → VBSE sau**: build invoice_recon outcome pack trước;
+  tính năng VBSE (đối soát back-office, báo cáo) tích hợp sau khi sản
+  phẩm cụ thể chạy được — không làm VBSE ngay.
+- **VBSE = autonomous**: "cứ làm đi không hỏi" cho VBSE work items.
+- **M-1 được duyệt**: DataExportPolicy thiết kế ở M-1 (không chốt trước).
+- **Data test = batch PDF thật** (đính kèm `108190571640 Ningbo.zip`):
+  11 file = hóa đơn GTGT PDF (bản thể hiện HĐĐT), debit note, CI/PKL
+  ngoại tệ, HAWB manifest, tờ khai HQ, hồ sơ thanh toán — **không có
+  XML**. Hệ quả: spec 001 ingest phải thêm path PDF text-layer (đã
+  amend); OCR scan vẫn non-goal. Đã ẩn danh →
+  `fixtures/recon/real_anonymized/`.
+
+## Founder answers 2026-10-02 (batch 2 — demo pivot + code strategy)
+
+Verbatim founder: "1. data khách thật lên cloud vendor giai đoạn đầu
+không phải data nhạy cảm / 2. hãy tìm chiến lược code phù hợp, không để
+AI tự vẽ tính năng. Cái tôi cần là sự ổn định và độ trưởng thành, không
+vẽ lại bánh xe, được phép copy thoải mái…" + "bỏ qua các skill độc hại,
+bỏ qua zalo bot, phần định giá sản phẩm cũng không phải chưa có sẵn
+trong opensource… council chuyên gia để tìm kiếm đủ data để kết luận
+phần đầu chúng ta cần clone những repo hoặc kết hợp những gì".
+
+- **Q5-amend-2 — non-sensitive data lên cloud được phép giai đoạn đầu.**
+  Data khách thật KHÔNG nhạy cảm (theo đánh giá founder) được phép lên
+  cloud vendor ở giai đoạn đầu; data nhạy cảm vẫn giữ boundary "không
+  rời tenant" của Q5. Phân loại sensitive/non-sensitive = quyết định
+  của founder per tenant, ghi ở `DataExportPolicy`/tenant config.
+- **Q12-amend-2 — maturity-first.** Founder siết thêm: ưu tiên ổn định
+  + độ trưởng thành; copy OSS thoải mái trong phạm vi license; feature
+  mới phải map về spec/decision, không AI tự vẽ. Hệ quả: rule R1–R5
+  trong `docs/strategy/DEPENDENCY_STRATEGY.md` là binding.
+- **Q13 — clone-council verdict = KERNEL-THIN + DEPS** (không fork
+  platform nào làm base). Sau verify ~30 repo: governed-layer
+  (verify-end-state + sealed evidence + per-run grants + VN-domain)
+  không repo OSS nào mở — mọi vendor giữ closed/EE; commodity adopt
+  deps. OpenClaw = reference patterns only (founder bỏ qua skill-độc-hại
+  và Zalo bot — hai lý do đó không còn là reject-drivers; reject đứng
+  trên stack/ontology/CVEs). Chi tiết:
+  `docs/reviews/dependency-council-2026-10/`.
+- **Mở — C2 Odoo-module path**: chỉ kích hoạt nếu founder chủ động
+  pivot installed base sang DN-dùng-Odoo (LGPL cho phép module
+  proprietary). Không chọn mặc định.
+- **Mở — DBOS spike S3**: durable-exec dep candidate (MIT, SQLite
+  default) — cần spike kill-9 recovery trước adopt; nếu không spike,
+  cụm 3 kernel-council build custom.
 
 ## Trạng thái
 
-Q1–Q11: QUYẾT ĐỊNH. Q12 + Q6-amend + định vị: **đề xuất council, chờ
-founder**. Mục còn mở nằm trong `docs/NEXT.md` (execution queue).
+Tất cả 11 câu: QUYẾT ĐỊNH. Batch 2026-10-02: 5 mục đầu QUYẾT ĐỊNH;
+batch 2: Q5-amend-2 + Q12-amend-2 + Q13 QUYẾT ĐỊNH, C2 + DBOS-spike
+MỞ (chờ founder). Mục còn mở nằm trong `docs/NEXT.md` (execution
+queue), không nằm ở đây.
+
+## Batch 3 — demo phase (founder, 2026-10-02)
+
+- **Q14 — license gate tạm waived cho demo nội bộ.** Founder:
+  "nếu đã opensource thì tạm bỏ qua lisence, triển khai demo để
+  chứng minh dự án khả thi đã". Demo chạy nội bộ/trên infra riêng
+  không cấu thành phát hành → rule R3 (AGPL/SSPL/SUL…) không chặn
+  việc *chạy* component cho demo. **Giới hạn**: waiver chỉ áp cho
+  giai đoạn demo; trước khi ship cho khách, mọi dependency/copy
+  phải lại qua R3 — vùng ảnh hưởng ghi trong
+  `DEPENDENCY_STRATEGY.md` (các hàng rejected-vì-license không tự
+  động được un-reject; chỉ là không chặn demo).
+- **Q15 — deploy demo public.** Demo cloud lên public URL (tenant
+  api-key + caps + rate limit + delete, PR #11) để founder đưa
+  khách thử. TLS ở layer infra. Đây là eval-demo; exit criteria
+  "khách muốn data thật" → dedicated instance (PR #9 điều kiện 5).
+
+## Batch 4 — demo request-agent (founder, 2026-10-02, spec 002)
+
+- **Q16 — LLM egress demo-phase: cho phép 1 call cho intent-router.**
+  Founder chốt router LLM ngay (thay keyword). Giới hạn cứng: egress
+  chỉ gồm **intent text** user gõ — file bytes/document content
+  không bao giờ rời boundary; provider = Gemini qua seam
+  `LLMGateway` (budget cap + ledger entries, invariant 7 — không
+  gọi SDK trực tiếp). Key ở repo-scope, deploy qua `fly secrets`,
+  không commit. Mở rộng egress sang vai trò khác (summarizer,
+  exception-advisor…) là decision mới — không nằm trong waiver này.
+- **Q17 — ask-back đủ 3 loại**: missing_input + anomaly_confirm +
+  option_choice (bỏ qua / sửa sổ / xử lý thủ công).
+- **Q18 — audience demo = nhà đầu tư**: UI polish + storytelling;
+  manifest/evidence hiển thị nổi bật (không giấu làm phụ lục).
+- **Q19 — demo đủ 1 outcome** (invoice_recon): show vòng đời
+  governed; outcome #2 (bank↔GL) chờ data sao kê thật.
+
+## Batch 5 — product base (founder, 2026-10-04)
+
+Verbatim founder: "Q24 PA-A" (trả lời ma trận
+`docs/reviews/frontier-gates-2026-10/README.md` §4 — hinge của
+`BASE_INTEGRATION_OPTIONS.md` Q19/Q24).
+
+- **Q24-resolved — demo CÓ lane exploratory/creative.** Lane
+  exploratory (artifacts chỉ mang ProvenanceRecord + badge
+  UNVERIFIED) nằm trong scope demo. Điều kiện binding từ councils
+  (frontier-gates §1–2): firewall ở action layer không chỉ nhãn —
+  artifact exploratory không được promote thành verified bằng cách
+  attach vào governed run; badge UNVERIFIED dominate mọi
+  citation/provenance chrome; file ask-back xử lý theo workaround
+  đã ghi trong BASE_INTEGRATION_OPTIONS §2.
+- **Q19-resolved — base = PA-A deep-fork deer-flow.** Hệ quả Q24:
+  lane exploratory mua rẻ hơn từ upstream. Fork deer-flow làm
+  product repo; code custom gói trong boxed dirs
+  (`backend/extensions/sources/ewcp-packs/` +
+  `frontend/src/ewcp/`); touch-list upstream ≤8 file ghi
+  `UPSTREAM_TOUCH.md`; sync theo upstream tags + contract tests;
+  governed fast-path (intent∈outcomes → kernel in-process,
+  lead_agent chỉ cho lane exploratory). Chi tiết điều kiện:
+  `docs/strategy/BASE_INTEGRATION_OPTIONS.md` §2.
+- **Q20-resolved (provisional) — kernel repo riêng.** Kernel +
+  outcome packs + evidence giữ trong repo EWCP này (moat giữ
+  cadence + boundary riêng); fork chỉ là distribution — mount
+  kernel in-process qua package dependency. Provisional = founder
+  chưa veto; đổi thành vendored-in-fork là decision mới nếu
+  founder yêu cầu.
+- **Q22/Q23/Q25-resolved — founder xác nhận ("oke", 2026-10-04)**:
+  studio = màn hình nghiệp vụ đúc theo outcome pack (pane `/ewcp`
+  trên fork = instance đầu); thứ tự pack đối soát → dossier_check,
+  polish = validator depth không phải chrome; defer prosumer.
+- **Merge directive (founder, 2026-10-04)**: "tự động merge" —
+  stack PR #2–#22 được merge tự động theo thứ tự; stack collapse
+  mid-merge được gom lại qua PR #23 (consolidated landing).
+Tất cả 11 câu: QUYẾT ĐỊNH. Không còn blocker founder cho M-0.5.
+Mục còn mở nằm trong `docs/NEXT.md` (execution queue), không nằm ở đây.
