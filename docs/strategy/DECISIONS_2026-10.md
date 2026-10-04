@@ -153,3 +153,38 @@ queue), không nằm ở đây.
   manifest/evidence hiển thị nổi bật (không giấu làm phụ lục).
 - **Q19 — demo đủ 1 outcome** (invoice_recon): show vòng đời
   governed; outcome #2 (bank↔GL) chờ data sao kê thật.
+
+## Batch 5 — product base (founder, 2026-10-04)
+
+Verbatim founder: "Q24 PA-A" (trả lời ma trận
+`docs/reviews/frontier-gates-2026-10/README.md` §4 — hinge của
+`BASE_INTEGRATION_OPTIONS.md` Q19/Q24).
+
+- **Q24-resolved — demo CÓ lane exploratory/creative.** Lane
+  exploratory (artifacts chỉ mang ProvenanceRecord + badge
+  UNVERIFIED) nằm trong scope demo. Điều kiện binding từ councils
+  (frontier-gates §1–2): firewall ở action layer không chỉ nhãn —
+  artifact exploratory không được promote thành verified bằng cách
+  attach vào governed run; badge UNVERIFIED dominate mọi
+  citation/provenance chrome; file ask-back xử lý theo workaround
+  đã ghi trong BASE_INTEGRATION_OPTIONS §2.
+- **Q19-resolved — base = PA-A deep-fork deer-flow.** Hệ quả Q24:
+  lane exploratory mua rẻ hơn từ upstream. Fork deer-flow làm
+  product repo; code custom gói trong boxed dirs
+  (`backend/extensions/sources/ewcp-packs/` +
+  `frontend/src/ewcp/`); touch-list upstream ≤8 file ghi
+  `UPSTREAM_TOUCH.md`; sync theo upstream tags + contract tests;
+  governed fast-path (intent∈outcomes → kernel in-process,
+  lead_agent chỉ cho lane exploratory). Chi tiết điều kiện:
+  `docs/strategy/BASE_INTEGRATION_OPTIONS.md` §2.
+- **Q20-resolved (provisional) — kernel repo riêng.** Kernel +
+  outcome packs + evidence giữ trong repo EWCP này (moat giữ
+  cadence + boundary riêng); fork chỉ là distribution — mount
+  kernel in-process qua package dependency. Provisional = founder
+  chưa veto; đổi thành vendored-in-fork là decision mới nếu
+  founder yêu cầu.
+- **Q22/Q23/Q25 — chờ founder** (studio = đúc theo outcome pack;
+  thứ tự đối soát→dossier với polish=validator depth; defer
+  prosumer). Council recommendation trong
+  `docs/reviews/frontier-gates-2026-10/README.md` §4; chưa ghi là
+  quyết định cho tới khi founder xác nhận hoặc nêu falsifier.
