@@ -133,10 +133,16 @@ class WorkRunEngine:
         return manifest
 
     def recover(self, workrun_id: str) -> WorkRun:
-        """Reload a persisted run (restart-safe) — KernelError if unknown."""
+        """Reload a persisted run (restart-safe) — KernelError if unknown.
+        Restores the EvidenceBundle too when one was persisted at close."""
         if self._store is None:
             raise KernelError("no store configured — nothing to recover from")
-        return self._store.load_run(workrun_id)
+        run = self._store.load_run(workrun_id)
+        try:
+            run.bundle = self._store.load_bundle(workrun_id)
+        except KernelError:
+            pass  # run closed without a bundle (e.g. FAILED) — fine
+        return run
 
     def _persist(
         self, run: WorkRun, manifest: VerificationManifest | None = None

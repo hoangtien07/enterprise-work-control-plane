@@ -7,6 +7,7 @@ grant (prevention > proof).
 
 from __future__ import annotations
 
+import inspect
 from typing import Callable, Protocol
 
 from ewcp.kernel.gateway import CapabilityGateway, CapabilityGrant
@@ -35,7 +36,20 @@ class DeterministicExecutor:
         for step in self._steps:
             if step.requires is not None:
                 verb, resource = step.requires
-                self._gateway.check(self._grant, verb, resource)  # fail-closed
+                # bound grants only resolve against this task's identity —
+                # the caller mints with workrun_id=task.task_id
+                self._gateway.check(
+                    self._grant, verb, resource,
+                    workrun_id=task.task_id,
+                )  # fail-closed
             step.run(task)
-        complete()
+        # Steps declare artifacts they produced via an optional `deliverables`
+        # attribute — collected here so the engine can bind them to the run.
+        deliverables = tuple(
+            d for s in self._steps for d in getattr(s, "deliverables", ())
+        )
+        if len(inspect.signature(complete).parameters) == 0:
+            complete()  # bare signal stub (tests, simple callers)
+        else:
+            complete(deliverables=deliverables)
         return TaskStatus.CANDIDATE_COMPLETE
