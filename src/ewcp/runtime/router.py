@@ -22,6 +22,10 @@ _KY_RE = re.compile(
 )
 _MST_RE = re.compile(r"\b\d{10,13}\b")
 _INVOICE_RE = re.compile(r"đối soát|hoá đơn|hóa đơn|invoice", re.IGNORECASE)
+_DOSSIER_RE = re.compile(
+    r"hồ sơ|chứng từ|dossier|lô hàng|tờ khai|packing|manifest|hawb",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -36,6 +40,8 @@ class RouterResult:
 
 
 def _keyword_route(intent: str) -> RouterResult:
+    if _DOSSIER_RE.search(intent):
+        return RouterResult(outcome_type="dossier_check", via="keyword")
     if _INVOICE_RE.search(intent):
         ctx: dict = {}
         m = _KY_RE.search(intent)
@@ -59,7 +65,8 @@ def _keyword_route(intent: str) -> RouterResult:
         clarify_question=(
             "Chưa xác định được loại việc từ yêu cầu. Hiện hệ thống hỗ "
             "trợ: đối soát hóa đơn với sổ sách (vd: 'đối soát hóa đơn "
-            "tháng 9'). Anh mô tả lại yêu cầu?"
+            "tháng 9'); kiểm tra hồ sơ chứng từ lô hàng (vd: 'kiểm tra "
+            "hồ sơ chứng từ lô hàng'). Anh mô tả lại yêu cầu?"
         ),
         via="keyword",
     )
@@ -75,8 +82,11 @@ def _llm_route(
         "user sang outcome_type đã đăng ký, hoặc trả lời cần hỏi lại.\n"
         "Outcomes khả dụng:\n"
         '- invoice_recon: đối soát hóa đơn đầu vào một kỳ với sổ kế toán\n'
+        "- dossier_check: kiểm tra hồ sơ chứng từ của một lô hàng "
+        "(CI, PKL, HAWB manifest, tờ khai hải quan, debit note)\n"
         "Trả về JSON đúng schema, không thêm text:\n"
-        '{"outcome_type": "invoice_recon"|null, "ky": "YYYY-MM"|null, '
+        '{"outcome_type": "invoice_recon"|"dossier_check"|null, '
+        '"ky": "YYYY-MM"|null, '
         '"mst_doanh_nghiep": "<10-13 digits>"|null, '
         '"clarify_question": "<câu hỏi tiếng Việt>"|null}\n'
         "Chỉ chọn outcome_type=null khi yêu cầu không thuộc outcome nào."
@@ -93,7 +103,8 @@ def _llm_route(
         data = json.loads(resp.get("text") or "{}")
     except Exception:
         return None
-    if data.get("outcome_type") == "invoice_recon":
+    ot = data.get("outcome_type")
+    if ot in {"invoice_recon", "dossier_check"}:
         ctx = {
             k: v
             for k, v in (
@@ -102,9 +113,7 @@ def _llm_route(
             )
             if v
         }
-        return RouterResult(
-            outcome_type="invoice_recon", context=ctx, via="llm"
-        )
+        return RouterResult(outcome_type=ot, context=ctx, via="llm")
     if data.get("clarify_question"):
         return RouterResult(
             outcome_type=None,
