@@ -13,6 +13,10 @@ class UnregisteredStrategy(KernelError):
     """
 
 
+class UnregisteredOutcome(KernelError):
+    """A GOVERNED_OUTCOME task named an outcome_type with no OutcomeSpec."""
+
+
 class CapabilityDenied(KernelError):
     """Capability Gateway denied an action — fail-closed by default."""
 
@@ -23,6 +27,10 @@ class VerificationFailed(KernelError):
 
 class CandidateCompletionOnly(KernelError):
     """Raised when something tries to close a WorkRun on self-report alone."""
+
+
+class InvalidTransition(KernelError):
+    """Illegal WorkRun status transition (terminal states are sticky)."""
 
 
 class BudgetExceeded(KernelError):
