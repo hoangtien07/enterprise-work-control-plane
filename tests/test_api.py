@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from ewcp.api.app import create_app
+from ewcp.kernel.persistence import SqliteStore
 
 FIX = Path(__file__).parent.parent / "fixtures" / "recon"
 
@@ -323,6 +324,122 @@ def test_upload_zip_entry_cap(capped_client):
     assert _post_run_capped(capped_client, buf.getvalue()).status_code == 413
 
 
+def test_rejected_upload_leaves_no_files(capped_client, tmp_path):
+    """A 413/400 response must not orphan extracted input files."""
+    invoices_zip = _zip_of(FIX / "invoices")
+    r = _post_run_capped(capped_client, invoices_zip,
+                         books=b"x" * 2048)
+    assert r.status_code == 413
+    work_root = tmp_path / "work"
+    assert not work_root.exists() or not any(work_root.iterdir())
+
+
+def test_require_auth_refuses_open_boot(tmp_path):
+    with pytest.raises(RuntimeError, match="tenant keys"):
+        create_app(
+            store_dir=tmp_path / "store",
+            work_dir=tmp_path / "work",
+            tenant_keys={},
+            require_auth=True,
+        )
+
+
+def test_bogus_keys_share_ip_quota(tmp_path):
+    """Rotating invalid api-keys must not mint fresh rate-limit buckets."""
+    app = create_app(
+        store_dir=tmp_path / "store",
+        work_dir=tmp_path / "work",
+        tenant_keys=KEYS,
+        rate_limit="3/minute",
+    )
+    c = TestClient(app)
+    codes = [
+        c.get("/workruns",
+              headers={"X-Api-Key": f"bogus-{i}"}).status_code
+        for i in range(5)
+    ]
+    assert codes[:3] == [401, 401, 401]
+    assert 429 in codes[3:]
+
+
+def test_concurrent_runs_keep_own_artifacts(tmp_path):
+    """Two simultaneous uploads must not cross-wire executors: each run's
+    deliverables must point into its own task dir."""
+    import asyncio
+
+    import httpx
+
+    work_dir = tmp_path / "work"
+    store_dir = tmp_path / "store"
+    app = create_app(store_dir=store_dir, work_dir=work_dir,
+                     tenant_keys=KEYS)
+
+    z_a = _zip_of(FIX / "invoices")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        # fewer invoices -> different artifact set
+        z.writestr("a.xml", (FIX / "invoices" /
+                             sorted(p.name for p in
+                                    (FIX / "invoices").iterdir())[0]
+                             ).read_bytes())
+    z_b = buf.getvalue()
+    books = (FIX / "books" / "misa_export.csv").read_bytes()
+
+    async def go():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://t"
+        ) as c:
+            h = {"X-Api-Key": "k-a"}
+            d = {"mst_doanh_nghiep": "0300000001", "ky": "2025-09"}
+            return await asyncio.gather(
+                c.post("/outcomes/invoice_recon/run", headers=h, data=d,
+                       files={"invoices_zip": ("z.zip", z_a),
+                              "books": ("b.csv", books)}),
+                c.post("/outcomes/invoice_recon/run", headers=h, data=d,
+                       files={"invoices_zip": ("z.zip", z_b),
+                              "books": ("b.csv", books)}),
+            )
+
+    r1, r2 = asyncio.run(go())
+    assert r1.status_code == 200 and r2.status_code == 200
+    store = SqliteStore(store_dir / "runs.db")
+    for body in (r1.json(), r2.json()):
+        run = store.load_run(body["workrun_id"])
+        own_dir = str(work_dir / run.task.task_id)
+        for d in body["deliverables"]:
+            assert d["uri"].startswith(own_dir), (
+                f"{body['workrun_id']} deliverable {d['uri']} "
+                f"outside {own_dir} — cross-wired executor"
+            )
+
+
+def test_delete_keeps_run_when_files_unremovable(keyed_client, tmp_path):
+    """If artifact removal fails, the run rows must survive so the
+    delete can be retried — no silent orphaning."""
+    import os
+    import stat
+
+    h = {"X-Api-Key": "k-a"}
+    wid = _post_run_keyed(keyed_client, "k-a").json()["workrun_id"]
+    task_dir = tmp_path / "work"
+    # lock the whole work tree read-only so rmtree fails
+    for p in [task_dir, *task_dir.rglob("*")]:
+        os.chmod(p, stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        strict = TestClient(keyed_client.app,
+                            raise_server_exceptions=False)
+        assert strict.delete(
+            f"/workruns/{wid}", headers=h).status_code == 500
+        assert strict.get(
+            f"/workruns/{wid}", headers=h).status_code == 200
+    finally:
+        for p in [task_dir, *task_dir.rglob("*")]:
+            os.chmod(p, stat.S_IRWXU)
+    assert keyed_client.delete(
+        f"/workruns/{wid}", headers=h).status_code == 204
+
+
 def test_ingest_errors_surfaced(keyed_client):
     r = _post_run_keyed(keyed_client, "k-a")
     body = r.json()
@@ -332,6 +449,29 @@ def test_ingest_errors_surfaced(keyed_client):
     got = keyed_client.get(
         f"/workruns/{wid}", headers={"X-Api-Key": "k-a"}).json()
     assert "ingest_errors" in got and "skipped" in got
+
+
+def test_decision_surfaced_on_run_view(keyed_client):
+    h = {"X-Api-Key": "k-a"}
+    wid = _post_run_keyed(keyed_client, "k-a").json()["workrun_id"]
+    keyed_client.post(
+        f"/workruns/{wid}/decisions", headers=h,
+        json={"decided_by": "boss@cty.vn", "answer": "reject"},
+    )
+    got = keyed_client.get(f"/workruns/{wid}", headers=h).json()
+    assert got["decision"] == {"answer": "reject",
+                             "decided_by": "boss@cty.vn"}
+    # a second decision is still refused — the surfaced state is final
+    assert keyed_client.post(
+        f"/workruns/{wid}/decisions", headers=h,
+        json={"decided_by": "boss@cty.vn", "answer": "approve"},
+    ).status_code == 409
+
+
+def test_index_serves_demo_ui(client):
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "EWCP" in r.text and "invoice" not in r.headers["content-type"]
 
 
 def test_rate_limit(tmp_path):
