@@ -1,88 +1,72 @@
-# Demo Strategy Council 2026-10 — "Cloud demo trước, local sau có ổn không?"
+# Demo-council 2026-10 — đường lên "frontier-level demo"
 
-Council 4 chuyên gia (3 expert + red-team tổng hợp + verify), sau pivot của
-founder (2026-10-02):
+**Bối cảnh:** founder đánh giá demo hiện tại (PR #15) — *"Nghiệp vụ quá đơn giản và UI UX quá đơn giản. Hãy xem các repo và các frontier để thấy được độ phủ của nghiệp vụ và số lượng lỗi được fix. Kernel riêng cũng được nhưng như hiện tại quá đơn giản và thiếu sót."*
 
-> "giai đoạn đầu chưa triển khai local được. cứ tập trung ship sản phẩm
-> hoàn thiện trước. AI llms sẽ cho phép kết nối multi provider, sandbox có
-> thể nghiên cứu dùng máy ảo từ gói $5 cloudflare worker."
+4 agent nghiên cứu độc lập (reports trong thư mục này):
 
-- `cf-sandbox.md` — verify Cloudflare Workers $5 làm sandbox
-- `demo-deploy.md` — deployment shapes cho demo tại VN regulated
-- `product-egress.md` — demo product surface + LLMDataPolicy design
-- `redteam.md` — phản biện + verdict (đối chiếu code + fact-check từng report)
+| Report | Nội dung |
+|---|---|
+| `01-frontier-demo-patterns` | 12 frontier agent products (Devin, Manus, Hebbia, Harvey, Sierra, Decagon, Moveworks, Aisera, Cognosys, Factory, LangSmith, ACT-1): demo scenario, UI elements, depth signals → 10 yếu tố "frontier vs toy" |
+| `02-oss-workbench-ui` | 35 repo UI/frontend agent — license verify, tách-rời-khỏi-backend hay fused, maturity → shortlist adopt/clone |
+| `03-vn-domain-coverage` | 20 nghiệp vụ VN (từ Odoo/ERPNext/n8n/Camunda coverage) — validator → data availability → wow score → top 5 packs |
+| `04-red-team-gap` | Đọc code thật + chạy demo thật: gap analysis từng điểm "toy", kịch bản demo 5 phút, 3 phương án, 9 rủi ro phản tác dụng |
 
-## Verdict: GO-with-conditions
+## Verdict tổng hợp
 
-Chiến lược hosted-demo **đúng hướng** — với 5 điều kiện tối thiểu (không đủ
-→ NO-GO cho public demo, chỉ demo qua máy/mạng riêng của founder):
+Founder đúng ở bản chất — demo hiện tại là **proof-of-kernel, chưa phải proof-of-product**. Nhưng chẩn đoán tách 3 lớp, và **kernel không phải chỗ thiếu**:
 
-1. **Ghi decision trước khi code.** Amend `DECISIONS_2026-10.md`: hosted
-   demo = eval-only trên data synthetic/anonymized-irreversible; real
-   prospect data → dedicated-instance hoặc on-prem, *không bao giờ* shared
-   demo; production vẫn giữ Q5 managed-deploy. Founder đã accept đổi
-   deploy-model nhưng **chưa explicit accept** customer-real-data-on-cloud.
-2. **P0 trước public demo**: tenant auth (credential → derive tenant, bỏ
-   `tenant_id` param — hiện là IDOR công khai), async run (202+poll — sync
-   `engine.run` block event loop), surface exceptions/ingest_errors,
-   DELETE+retention, upload size cap + rate limit (zip-bomb/RAM vector),
-   TLS.
-3. **Data path deterministic-only trong demo.** LLM egress chỉ mở sau khi
-   M-2 đủ 5 điều kiện — "không byte nào rời boundary" chính là pitch cho
-   CTCK. *Egress được phép ≠ LLM_STEP ship sớm* (permission vs schedule).
-4. **Host = VPS ~$5-11/tháng** giữ nguyên stack uvicorn+SQLite+FileCAS.
-   CF Containers/Sandbox → backlog cho untrusted-exec sau.
-5. **Viết exit-criteria ngay**: trigger "prospect muốn data thật" →
-   dedicated-instance (provision ~30 phút), KHÔNG nhét tenant vào box demo
-   — cơ chế chống drift demo-cloud→prod-cloud.
+1. **Độ phủ nghiệp vụ** — 1 outcome duy nhất; router phải tự thừa nhận "chỉ đối soát hóa đơn". Khán giả extrapolate breadth → cần 3–4 packs.
+2. **Độ sâu xử lý lỗi** — hệ thống tự phục hồi được **~0 loại lỗi**; mọi recovery đều hỏi người. 1 file hỏng = cả run chết terminal. Frontier agent *tự* quarantine/retry/alternate-path trước khi làm phiền người — đây là "số lượng lỗi được fix" founder đòi.
+3. **UI** — chat 1 cột vs workbench: thiếu task queue, step timeline, artifact preview, decision inbox, persisted thread (F5 là mất), verify-by-them bị chôn cuối trang.
 
-## Trả lời thẳng 3 ý của founder
+Cả 3 gap nằm **trên** kernel — kernel đã có đủ khái niệm frontier (verify end-state, sealed evidence, grants, ask-back typed). Không cần repo base/platform fork.
 
-**"CF Workers $5 làm máy ảo sandbox?"** — Premise sai component: Workers là
-V8 isolates, **không phải máy ảo** và không chạy được kernel Python. Thứ
-giống máy ảo là **Containers + Sandbox SDK** (GA 2026-04), tính tiền
-metered riêng trên plan $5 — hiệu quả ~$5/tháng chỉ ở quy mô demo nhỏ, và
-CF always-on (~$6.7-27+) không còn lợi giá sau khi Hetzner tăng giá.
-EWCP không cần "sandbox cho LLM code" (invariant 6 cấm output→code) — nhu
-cầu thật là hosting demo + per-tenant isolation + cách ly file upload
-không-tin → VPS đơn giản hơn; CF/E2B/Modal/Fly Sprites benchmark khi có
-untrusted-exec thật.
+## Phương án đề xuất: (a) kernel giữ + workbench UI + outcome packs
 
-**"LLM multi-provider được phép?"** — Được phép, nhưng thiết kế chuẩn là
-`LLMDataPolicy` tiers {OFF|REDACTED|FULL} per tenant, default OFF
-fail-closed, tenant-admin quyết qua consent persisted, enforce tại
-LLMGateway trước client call; provider allowlist = API trả phí có
-no-train terms. SDK-direct cho demo/V1; LiteLLM self-host pull khi
-managed-deploy nhiều key.
+Ba phương án đã so (chi tiết `04`): (a) giữ kernel, build lên — **khuyến nghị**; (b) adopt OSS agent-UI cho frontend — khả thi, là chân phụ của (a); (c) fork platform lớn — **từ chối** (đã có verdict ở dependency-council: license EE-gated đúng phần governance + ontology mismatch + moat vẫn phải tự viết; "đẹp nhanh" nhưng không giải quyết gap thật — founder chê nghiệp vụ đơn giản, không phải thiếu platform).
 
-**"Demo như này có ổn?"** — Ổn nếu giữ moat làm centerpiece: kịch bản
-demo mạnh nhất = **cho prospect tự sửa 1 byte trong xlsx → re-verify
-FAIL** (verify-by-them, không phải show-by-us). Hosted shared demo chỉ
-synthetic/anonymized; real data = dedicated instance.
+### Workbench UI (~1.5–2 sessions)
 
-## Fact-check của red-team (sửa lỗi trong các report)
+Mục tiêu layout: sidebar trái = thread queue có badge "N chờ duyệt" + decision inbox; pane giữa = thread + step timeline (receipt events thật — kernel đã persist ExecutionReceipt, chỉ cần emit per-step); pane phải = artifact preview (render bảng recon/exceptions trong trang) + governance card (grant denies, budget ledger — đã persist, chưa show) + verify-by-them nổi bật.
 
-- "TT 09/2020/TT-BTC" không tồn tại — VBSE thuộc SSC, frame đúng là
-  TCCS 01:2021/UBCK.
-- CF subrequest limit = 10.000/request (không phải 1.000).
-- Hetzner đã tăng giá 2026-06: CX23 ~€5.99, CX33 ~€8.99 — CF always-on
-  không còn rẻ hơn VPS.
-- Sandbox SDK GA đã có workspace backup/restore (chỉ Containers thuần
-  chưa có snapshot).
-- Cả 3 report bỏ sót: upload không cap size (đọc toàn bộ body vào RAM) +
-  không rate limit; sync `engine.run` trong async handler đóng băng
-  event loop của shared demo.
+Options frontend (từ `02` + `04`):
 
-## 3 việc tuần này (thứ tự)
+- **Chainlit** (Apache-2.0, Python-native, mount vào FastAPI): Steps/TaskList/AskUserMessage/file elements sẵn — fit nhất stack hiện tại, ~1–2 sessions. Nhanh nhất.
+- **CopilotKit + AG-UI** (MIT): protocol chuẩn events + HITL first-class + Python SDK; kéo Node/React build chain, ~2–3 sessions.
+- **Clone shell OpenHands (89.9k★, MIT) hoặc deer-flow (83.4k★, MIT)**: visual đúng chuẩn workbench nhất; cost = viết lại event adapter (Socket.IO/SSE của họ → poll/events của ta).
+- Tránh làm base: Suna (ELv2), LobeHub (cấm derivative), AutoGPT Platform (Polyform), n8n (SUL), Open WebUI (branding clause), Flowise (archived), Windmill (AGPL).
 
-1. **Decision doc PR**: amend `DECISIONS_2026-10.md` (pivot + boundary
-   eval-only + real-data=dedicated) + DEVELOPMENT_STRATEGY don't-build
-   amend cho thin UI + tenant auth + ghi verdict CF research. Làm trước
-   mọi session code.
-2. **Backend demo-blocking**: tenant API-key auth; async run
-   (POST→202+workrun_id, poll `GET /workruns/{id}`); expose
-   `ingest_errors`/`skipped` + exceptions; `DELETE /workruns/{id}` +
-   retention sweep; upload size cap + rate limit.
-3. **Thin UI + hosted bring-up**: trang upload→progress→exceptions→
-   approve→manifest→download; VPS + Caddy TLS + cron retention + seed
-   anonymized fixtures; demo = sửa 1 byte xlsx → re-verify FAIL.
+### Outcome packs (mỗi ~1–1.5 sessions, mỗi pack phải có golden-free validator)
+
+Ưu tiên từ `03` + `04` — domain forwarder/logistics của chính founder (batch `real_anonymized/` đã có sẵn 7 loại chứng từ mà `classify.py` đã nhận):
+
+1. **`dossier_check`** — completeness bộ chứng từ chi hộ/nhận hộ (invoice + debit + CI + PKL + HAWB + tờ khai HQ; cross-check MST/HAWB khớp nhau giữa chứng từ). Rẻ nhất vì classifier đã có.
+2. **`bank_gl_recon`** — đối soát sao kê ngân hàng ↔ sổ (đã nằm spec 002 như outcome #2). Pain phổ cập nhất, validator deterministic.
+3. **`payroll_bhxh`** — chấm công → lương → biểu BHXH (biểu thuế 5 bậc 2026, tỷ lệ 01/7/2025 — oracle chính thức). Chuỗi end-to-end dài nhất = "làm trọn quy trình".
+4. **`three_way_match`** — PO ↔ phiếu nhập ↔ hóa đơn NCC (bắt gian lận mua hàng — kịch tính).
+5. Hóa đơn điện tử đào sâu: schema TCT chuẩn + tra cứu MST thật (đối chứng bên ngoài cho sealed result).
+
+### Error-recovery depth (phần "lỗi được fix" — rẻ nhất, thay đổi cảm giác nhiều nhất)
+
+- Quarantine per-file: 1 XML/CSV hỏng không giết run — vào exceptions + báo "197/200 xử lý được".
+- PDF không text-layer → ask-back có hướng ("gửi bản khác / bỏ qua file này").
+- Async run thật (202 + persist-trước-dispatch) + `reconcile_on_boot` (NEXT.md §3 — chưa build).
+- LLM call retry+backoff trước khi degrade.
+
+## Kịch bản demo 5 phút (trong `04` §2)
+
+Bối cảnh "cuối tháng của một forwarder" dùng batch `real_anonymized/`: workbench → intent "đối soát chứng từ tháng 9 lô Ningbo" → step timeline + classify 7 loại chứng từ → quarantine file hỏng + hỏi xử lý lệch → task 2 `dossier_check` → preview artifacts → approve → seal → prospect tự sửa 1 ô xlsx, upload /verify → FAIL chỉ rõ digest lệch. Beat phụ 30s: governance card (grant deny + budget ledger) — thứ không OSS nào có.
+
+## Effort tổng [suy luận]
+
+Workbench ~1.5–2 + packs ~4–6 + error-depth ~1 → **≈ 7–9 sessions** tới demo frontier-feel. Fork-path (c) ≈ 6–10+ sessions variance cao và không giải quyết gap thật.
+
+## Rủi ro phản tác dụng (chi tiết `04` §4)
+
+Fake breadth phá claim verify; hallucination nếu cho LLM chạm số liệu (Q16 chỉ waive intent text); over-engineering trước design partner; demo-day brittleness (seeded path, không freestyle); oversell "agent" — frame thẳng "governed execution"; progress giả nếu step timeline không emit events thật; verify-by-them phải phân biệt missing vs hash-lệch (đã sửa `2657881`).
+
+## Mở — cần founder chốt
+
+1. Chọn frontend path: **Chainlit** (nhanh, đủ frontier-feel) hay **clone shell OpenHands/deer-flow** (đẹp nhất, chậm hơn ~1 session)?
+2. Duyệt thứ tự packs: dossier_check → bank_gl_recon → payroll_bhxh → 3-way-match? (bank_gl_recon cần mẫu sao kê + sổ thật của anh)
+3. Pack nào cần data thật từ anh: mẫu sao kê ngân hàng (ẩn danh) + bảng chấm công mẫu.
