@@ -507,6 +507,18 @@ def create_app(
                         decided_at=time.time(),
                     )
                 )
+        # a disposition binds the attempt it answered — a fresh run must
+        # re-earn it, not inherit an approval of different failures
+        if run.task.context.get("dossier_disposed"):
+            run.task = replace(
+                run.task,
+                context={
+                    k: v
+                    for k, v in run.task.context.items()
+                    if k != "dossier_disposed"
+                },
+            )
+            store.save_run(run)
         if run.task.outcome_type == "dossier_check":
             _post_dossier_decisions(run, pipeline)
             return

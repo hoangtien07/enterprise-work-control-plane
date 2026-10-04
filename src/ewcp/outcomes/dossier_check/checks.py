@@ -259,13 +259,19 @@ def check_dossier(docs: list[ShipmentDoc]) -> DossierResult:
     party_problems: list[str] = []
     party_refs: list[str] = []
     party_compared = 0
-    for cidoc in cis:
-        buyer = cidoc.fields.get("buyer")
-        buyer_core = _core_name(buyer) if buyer else ""
+    unmeasured: list[str] = []
+    ci_buyers = [
+        (d, _core_name(d.fields.get("buyer", ""))) for d in cis
+    ]
+    man_consignees = [
+        (d, _core_name(d.fields.get("consignee", ""))) for d in mans
+    ]
+    for cidoc, buyer_core in ci_buyers:
         if not buyer_core:
+            if any(c for _, c in man_consignees):
+                unmeasured.append(cidoc.source_file)
             continue
-        for m in mans:
-            consignee_core = _core_name(m.fields.get("consignee", ""))
+        for m, consignee_core in man_consignees:
             if not consignee_core:
                 continue
             party_compared += 1
@@ -275,11 +281,24 @@ def check_dossier(docs: list[ShipmentDoc]) -> DossierResult:
                 or consignee_core in buyer_core
             ):
                 party_problems.append(
-                    f"buyer '{buyer}' ({cidoc.source_file}) không khớp "
-                    f"consignee '{m.fields.get('consignee', '')}' "
+                    f"buyer '{cidoc.fields.get('buyer')}' "
+                    f"({cidoc.source_file}) không khớp consignee "
+                    f"'{m.fields.get('consignee', '')}' "
                     f"({m.source_file})"
                 )
-    if party_compared == 0:
+    for m, consignee_core in man_consignees:
+        if not consignee_core and any(b for _, b in ci_buyers):
+            unmeasured.append(m.source_file)
+    if party_problems:
+        rows.append(
+            CheckRow(
+                "party_consistency",
+                CheckRowStatus.FAIL,
+                "; ".join(party_problems),
+                tuple(dict.fromkeys(party_refs)),
+            )
+        )
+    elif party_compared == 0:
         rows.append(
             CheckRow(
                 "party_consistency",
@@ -290,12 +309,15 @@ def check_dossier(docs: list[ShipmentDoc]) -> DossierResult:
                 ),
             )
         )
-    elif party_problems:
+    elif unmeasured:
+        # some docs had no buyer/consignee to compare — part of the
+        # dossier is unverified; WARN, not a clean PASS
         rows.append(
             CheckRow(
                 "party_consistency",
-                CheckRowStatus.FAIL,
-                "; ".join(party_problems),
+                CheckRowStatus.WARN,
+                "buyer/consignee khớp; không đo được: "
+                + ", ".join(sorted(unmeasured)),
                 tuple(dict.fromkeys(party_refs)),
             )
         )

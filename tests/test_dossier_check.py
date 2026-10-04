@@ -583,3 +583,95 @@ def test_disposed_fail_seals_transparently(client):
         "verdict": "fail",
         "disposed": True,
     }
+
+
+def test_disposition_does_not_carry_over_rerun(client):
+    """Dispose attempt 1, request_changes, run attempt 2 that PASSES —
+    the seal must not claim disposed=true inherited from the old attempt."""
+    names = [
+        p.name
+        for p in sorted(FIX.glob("*.txt"))
+        if not p.name.startswith("Hồ_Sơ_TT")
+        and p.name != "ToKhaiHQ7N_QDTQ_108190571640.txt"
+    ]
+    resp = client.post(
+        "/tasks",
+        data={"intent": "kiểm tra hồ sơ chứng từ", "tenant_id": "demo"},
+        files={"dossier_zip": ("d.zip", _zip_names(names), "application/zip")},
+    )
+    body = resp.json()
+    wid = body["workrun_id"]
+    for q in body["pending_questions"]:
+        answer = (
+            "vẫn trình duyệt kèm cảnh báo"
+            if q["kind"] == "option_choice"
+            else q["options"][0]
+        )
+        client.post(
+            f"/workruns/{wid}/decisions",
+            json={
+                "decided_by": "ketoan@x.vn",
+                "answer": answer,
+                "decision_id": q["decision_id"],
+            },
+        )
+    # instead of approving, request changes -> new attempt
+    client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "ketoan@x.vn", "answer": "request_changes"},
+    )
+    # supply the COMPLETE dossier this time -> clean pass
+    resp = client.post(
+        f"/tasks/{wid}/inputs",
+        files={"dossier_zip": ("d.zip", _dossier_zip(), "application/zip")},
+    )
+    body = resp.json()
+    assert body["status"] == "candidate_complete"
+    for q in body["pending_questions"]:
+        client.post(
+            f"/workruns/{wid}/decisions",
+            json={
+                "decided_by": "ketoan@x.vn",
+                "answer": q["options"][0],
+                "decision_id": q["decision_id"],
+            },
+        )
+    resp = client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "ketoan@x.vn", "answer": "approve"},
+    )
+    assert resp.status_code == 200, resp.text
+    man = client.get(f"/workruns/{wid}/manifest").json()
+    outcome = next(
+        c for c in man["checks"] if c["name"] == "dossier_outcome"
+    )
+    # attempt 1's disposition must NOT leak into attempt 2's seal
+    assert json.loads(outcome["detail"]) == {
+        "verdict": "pass",
+        "disposed": False,
+    }
+
+
+def test_partial_unmeasured_party_warns():
+    """One matching pair + another CI missing its buyer => WARN, not
+    a clean PASS."""
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+    from ewcp.outcomes.dossier_check.model import ShipmentDoc
+
+    docs = _docs()
+    docs.append(
+        ShipmentDoc(
+            source_file="CI2.txt",
+            source_sha256="7" * 64,
+            doc_type=DocType.COMMERCIAL_INVOICE,
+            fields={"ci_no": "CI-2"},  # no buyer field at all
+        )
+    )
+    result = check_dossier(docs)
+    row = next(
+        r for r in result.rows if r.check == "party_consistency"
+    )
+    assert row.status is CheckRowStatus.WARN
+    assert "CI2.txt" in row.detail
