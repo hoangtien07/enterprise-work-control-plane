@@ -54,6 +54,7 @@ def build_checks(
     docs: list[ShipmentDoc],
     result: DossierResult,
     deliverables: tuple[Deliverable, ...] = (),
+    source_dir=None,
 ) -> list[StateCheck]:
     # --- doc_partition: every input doc is covered by at least one check
     #     row (or named in a detail) — nothing silently dropped. ---
@@ -91,13 +92,31 @@ def build_checks(
     )
 
     # --- traceability: every doc's recorded source hash is a real
-    #     sha256 — binds the report to the actual bytes uploaded. ---
+    #     sha256 AND (when the input dir is available) still matches
+    #     the bytes on disk — a doc edited post-ingest breaks the
+    #     binding rather than passing on a stale hash. ---
     tr_ok = True
     tr_notes: list[str] = []
     for d in docs:
         if len(d.source_sha256) != 64:
             tr_ok = False
             tr_notes.append(f"{d.source_file}: invalid source hash")
+            continue
+        if source_dir is not None:
+            import pathlib
+
+            fp = pathlib.Path(source_dir) / d.source_file
+            try:
+                actual = hashlib.sha256(fp.read_bytes()).hexdigest()
+            except OSError:
+                tr_ok = False
+                tr_notes.append(f"{d.source_file}: input missing on disk")
+                continue
+            if actual != d.source_sha256:
+                tr_ok = False
+                tr_notes.append(
+                    f"{d.source_file}: input changed since ingest"
+                )
     inputs_canonical = json.dumps(
         sorted(d.source_sha256 for d in docs)
     ).encode()
@@ -111,6 +130,17 @@ def build_checks(
             tr_ok,
             tr_detail,
             evidence_hash=hashlib.sha256(inputs_canonical).hexdigest(),
+        ),
+        # transparency row: a human may approve a failed dossier (with
+        # warnings) — the sealed manifest must still SAY the domain
+        # verdict, not read as all-green
+        _check(
+            "dossier_outcome",
+            True,
+            json.dumps(
+                {"verdict": result.verdict},
+                ensure_ascii=False,
+            ),
         ),
     ]
     if deliverables:

@@ -158,71 +158,94 @@ def check_dossier(docs: list[ShipmentDoc]) -> DossierResult:
         )
 
     # -- quantity_consistency: CI total <-> PKL total; pieces across docs ---
+    # every doc of each type is compared — a second packing list or
+    # manifest disagreeing with the first must not slip through
     qty_problems: list[str] = []
-    ci, pkl = first(DocType.COMMERCIAL_INVOICE), first(DocType.PACKING_LIST)
-    ci_qty = _dec(ci.fields.get("total_qty")) if ci else None
-    pkl_qty = _dec(pkl.fields.get("total_qty")) if pkl else None
-    if ci_qty is not None and pkl_qty is not None and ci_qty != pkl_qty:
-        qty_problems.append(f"CI {ci_qty} != PKL {pkl_qty} (số lượng)")
-    man = first(DocType.MANIFEST)
-    man_pieces = _dec(man.fields.get("pieces")) if man else None
-    pkl_boxes = _dec(pkl.fields.get("box_count")) if pkl else None
-    if man_pieces is not None and pkl_boxes is not None:
-        if man_pieces != pkl_boxes:
-            qty_problems.append(
-                f"manifest {man_pieces} kiện != PKL {pkl_boxes} thùng"
-            )
-    cus = first(DocType.CUSTOMS_DECL)
-    cus_pieces = _dec(cus.fields.get("pieces")) if cus else None
-    if man_pieces is not None and cus_pieces is not None:
-        if man_pieces != cus_pieces:
-            qty_problems.append(
-                f"manifest {man_pieces} kiện != tờ khai {cus_pieces}"
-            )
-    deb = first(DocType.DEBIT_NOTE)
-    deb_pkgs = _dec(deb.fields.get("packages")) if deb else None
-    if deb_pkgs is not None and man_pieces is not None:
-        if deb_pkgs != man_pieces:
-            qty_problems.append(
-                f"debit {deb_pkgs} gói != manifest {man_pieces} kiện"
-            )
+    qty_compared = 0
+    cis = by_type.get(DocType.COMMERCIAL_INVOICE, [])
+    pkls = by_type.get(DocType.PACKING_LIST, [])
+    mans = by_type.get(DocType.MANIFEST, [])
+    cuss = by_type.get(DocType.CUSTOMS_DECL, [])
+    debs = by_type.get(DocType.DEBIT_NOTE, [])
+
+    def _pairs(list_a, list_b, field_a, field_b, label):
+        """Compare field values across every A×B doc pair."""
+        problems = []
+        compared = 0
+        for a in list_a:
+            va = _dec(a.fields.get(field_a))
+            if va is None:
+                continue
+            for b in list_b:
+                vb = _dec(b.fields.get(field_b))
+                if vb is None:
+                    continue
+                compared += 1
+                if va != vb:
+                    problems.append(
+                        f"{label}: {a.source_file} {va} "
+                        f"!= {b.source_file} {vb}"
+                    )
+        return problems, compared
+
+    probs, n = _pairs(cis, pkls, "total_qty", "total_qty", "số lượng")
+    qty_problems += probs
+    qty_compared += n
+    probs, n = _pairs(mans, pkls, "pieces", "box_count", "kiện/thùng")
+    qty_problems += probs
+    qty_compared += n
+    probs, n = _pairs(mans, cuss, "pieces", "pieces", "kiện")
+    qty_problems += probs
+    qty_compared += n
+    probs, n = _pairs(mans, debs, "pieces", "packages", "kiện/gói")
+    qty_problems += probs
+    qty_compared += n
     qty_refs = [
         d.source_file
-        for d in (ci, pkl, man, cus, deb)
-        if d is not None
+        for d in cis + pkls + mans + cuss + debs
     ]
+    if qty_compared == 0:
+        qty_status = CheckRowStatus.WARN
+        qty_detail = "không đo được đủ số liệu để đối chiếu chéo"
+    else:
+        qty_status = (
+            CheckRowStatus.FAIL if qty_problems else CheckRowStatus.PASS
+        )
+        qty_detail = "; ".join(qty_problems) or "số lượng/kiện nhất quán"
     rows.append(
         CheckRow(
             "quantity_consistency",
-            CheckRowStatus.FAIL if qty_problems else CheckRowStatus.PASS,
-            "; ".join(qty_problems) or "số lượng/kiện nhất quán",
+            qty_status,
+            qty_detail,
             tuple(qty_refs),
         )
     )
 
     # -- weight_consistency: manifest gross <-> customs <-> debit -----------
     wt_problems: list[str] = []
-    man_gross = _dec(man.fields.get("gross_kg")) if man else None
-    cus_gross = _dec(cus.fields.get("gross_kgm")) if cus else None
-    deb_kgs = _dec(deb.fields.get("kgs")) if deb else None
-    if man_gross is not None and cus_gross is not None:
-        if man_gross != cus_gross:
-            wt_problems.append(
-                f"manifest {man_gross}kg != tờ khai {cus_gross}kg"
-            )
-    if man_gross is not None and deb_kgs is not None:
-        if man_gross != deb_kgs:
-            wt_problems.append(
-                f"manifest {man_gross}kg != debit {deb_kgs}kg"
-            )
+    wt_compared = 0
+    probs, n = _pairs(mans, cuss, "gross_kg", "gross_kgm", "kg")
+    wt_problems += probs
+    wt_compared += n
+    probs, n = _pairs(mans, debs, "gross_kg", "kgs", "kg")
+    wt_problems += probs
+    wt_compared += n
     wt_refs = [
-        d.source_file for d in (man, cus, deb) if d is not None
+        d.source_file for d in mans + cuss + debs
     ]
+    if wt_compared == 0:
+        wt_status = CheckRowStatus.WARN
+        wt_detail = "không đo được đủ số liệu để đối chiếu chéo"
+    else:
+        wt_status = (
+            CheckRowStatus.FAIL if wt_problems else CheckRowStatus.PASS
+        )
+        wt_detail = "; ".join(wt_problems) or "trọng lượng nhất quán"
     rows.append(
         CheckRow(
             "weight_consistency",
-            CheckRowStatus.FAIL if wt_problems else CheckRowStatus.PASS,
-            "; ".join(wt_problems) or "trọng lượng nhất quán",
+            wt_status,
+            wt_detail,
             tuple(wt_refs),
         )
     )
@@ -230,28 +253,49 @@ def check_dossier(docs: list[ShipmentDoc]) -> DossierResult:
     # -- party_consistency: CI buyer tokens must appear in manifest text ----
     # Trade names differ legitimately (short vs registered form); we only
     # require that *significant* buyer tokens survive in the consignee doc.
-    if ci and man and ci.fields.get("buyer"):
-        buyer_core = _core_name(ci.fields["buyer"])
-        consignee_core = _core_name(man.fields.get("consignee", ""))
-        match = (
-            bool(buyer_core)
-            and bool(consignee_core)
-            and (buyer_core in consignee_core
-                 or consignee_core in buyer_core)
-        )
+    ci, pkl = first(DocType.COMMERCIAL_INVOICE), first(DocType.PACKING_LIST)
+    man = first(DocType.MANIFEST)
+    party_problems: list[str] = []
+    party_refs: list[str] = []
+    for cidoc in cis:
+        buyer = cidoc.fields.get("buyer")
+        if not buyer:
+            continue
+        buyer_core = _core_name(buyer)
+        if not buyer_core:
+            continue
+        matched_man = None
+        for m in mans:
+            consignee_core = _core_name(m.fields.get("consignee", ""))
+            if consignee_core and (
+                buyer_core in consignee_core
+                or consignee_core in buyer_core
+            ):
+                matched_man = m
+                break
+        if matched_man is None:
+            party_problems.append(
+                f"buyer '{buyer}' ({cidoc.source_file}) không khớp "
+                "consignee nào trên manifest"
+            )
+        else:
+            party_refs += [cidoc.source_file, matched_man.source_file]
+    if party_problems:
         rows.append(
             CheckRow(
                 "party_consistency",
-                CheckRowStatus.FAIL
-                if not match
-                else CheckRowStatus.PASS,
-                (
-                    f"buyer '{ci.fields['buyer']}' không khớp consignee "
-                    f"'{man.fields.get('consignee', '')}'"
-                    if not match
-                    else "buyer/consignee khớp"
-                ),
-                (ci.source_file, man.source_file),
+                CheckRowStatus.FAIL,
+                "; ".join(party_problems),
+                tuple(party_refs),
+            )
+        )
+    elif party_refs:
+        rows.append(
+            CheckRow(
+                "party_consistency",
+                CheckRowStatus.PASS,
+                "buyer/consignee khớp",
+                tuple(dict.fromkeys(party_refs)),
             )
         )
     else:
@@ -261,7 +305,9 @@ def check_dossier(docs: list[ShipmentDoc]) -> DossierResult:
                 CheckRowStatus.WARN,
                 "thiếu CI buyer hoặc manifest — không đối chiếu được",
                 tuple(
-                    d.source_file for d in (ci, man) if d is not None
+                    d.source_file
+                    for d in (ci, man)
+                    if d is not None
                 ),
             )
         )
