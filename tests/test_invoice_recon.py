@@ -188,3 +188,34 @@ def test_tax_differs_is_amount_mismatch():
     row = result.rows[0]
     assert row.status is ReconStatus.AMOUNT_MISMATCH
     assert "tax" in row.detail
+
+
+def test_xlsx_cells_never_formulas(tmp_path):
+    """SEC: source fields must reach the sheet as text — a leading
+    =,+,-,@ makes Excel evaluate; cells must be prefix-quoted."""
+    from openpyxl import load_workbook
+
+    from ewcp.outcomes.invoice_recon.export.xlsx import _cell, export_xlsx
+    from ewcp.outcomes.invoice_recon.recon.match import (
+        ReconResult, ReconRow, ReconStatus,
+    )
+
+    assert _cell("=cmd") == "'=cmd"
+    assert _cell("+1") == "'+1"
+    assert _cell("plain") == "plain"
+    assert _cell(12) == 12
+
+    inv = _inv("a.xml", serial="=1+1")
+    book = _book("r1")
+    result = ReconResult(rows=[
+        ReconRow(
+            status=ReconStatus.MATCHED, source="a.xml",
+            sources=("a.xml", "book_row_r1"),
+            invoice_refs=("a.xml",), book_refs=("r1",),
+        ),
+    ])
+    out = tmp_path / "r.xlsx"
+    export_xlsx(result, [inv], [book], out)
+    ws = load_workbook(out).active
+    serial_cell = ws.cell(row=2, column=6).value
+    assert serial_cell == "'=1+1" and not serial_cell.startswith("=")

@@ -378,3 +378,201 @@ def test_awaiting_input_transition_and_attempt_seq(tmp_path):
     assert run.status is TaskStatus.AWAITING_INPUT
     # attempts only start on dispatch — none yet
     assert run.attempts == []
+
+
+# -- PR #23 review fixes ------------------------------------------------------
+
+def test_first_upload_persists_through_awaiting(client):
+    """Partial upload at intake lands on disk — supplying only the
+    remaining input later resumes the same run (previously the first
+    upload was silently dropped and the run could never resume)."""
+    uploads = _uploads()
+    resp = _post_task(
+        client,
+        intent="đối soát hóa đơn",
+        files={"invoices_zip": uploads["invoices_zip"]},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "awaiting_input"
+    wid = resp.json()["workrun_id"]
+
+    resp = client.post(
+        f"/tasks/{wid}/inputs", files={"books": uploads["books"]}
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "candidate_complete"
+
+
+def test_request_changes_then_approve_seals(client):
+    """request_changes -> corrected re-run -> approve must be allowed;
+    the earlier decided approval cannot wedge the corrected run."""
+    resp = _post_task(client, intent="đối soát hóa đơn", files=_uploads())
+    wid = resp.json()["workrun_id"]
+    for q in resp.json()["pending_questions"]:
+        client.post(
+            f"/workruns/{wid}/decisions",
+            json={
+                "decided_by": "kt@x.vn",
+                "answer": (
+                    "xác nhận đúng"
+                    if q["kind"] == "anomaly_confirm"
+                    else "giữ nguyên và trình duyệt"
+                ),
+                "decision_id": q["decision_id"],
+            },
+        )
+    resp = client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "kt@x.vn", "answer": "request_changes"},
+    )
+    assert resp.json()["status"] == "awaiting_input"
+    resp = client.post(f"/tasks/{wid}/inputs", files=_uploads())
+    assert resp.json()["status"] == "candidate_complete"
+    for q in resp.json()["pending_questions"]:
+        client.post(
+            f"/workruns/{wid}/decisions",
+            json={
+                "decided_by": "kt@x.vn",
+                "answer": (
+                    "xác nhận đúng"
+                    if q["kind"] == "anomaly_confirm"
+                    else "giữ nguyên và trình duyệt"
+                ),
+                "decision_id": q["decision_id"],
+            },
+        )
+    resp = client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "kt@x.vn", "answer": "approve"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "verified"
+
+
+def test_reject_still_blocks_approve(client):
+    """A rejected result still cannot be approved unchanged."""
+    resp = _post_task(client, intent="đối soát hóa đơn", files=_uploads())
+    wid = resp.json()["workrun_id"]
+    for q in resp.json()["pending_questions"]:
+        client.post(
+            f"/workruns/{wid}/decisions",
+            json={
+                "decided_by": "kt@x.vn",
+                "answer": (
+                    "xác nhận đúng"
+                    if q["kind"] == "anomaly_confirm"
+                    else "giữ nguyên và trình duyệt"
+                ),
+                "decision_id": q["decision_id"],
+            },
+        )
+    client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "kt@x.vn", "answer": "reject"},
+    )
+    resp = client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "kt@x.vn", "answer": "approve"},
+    )
+    assert resp.status_code == 409
+
+
+def test_pipeline_error_sanitized(client):
+    """422 on pipeline failure carries the exception type only — never
+    filenames or field values from the uploaded data."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("evil_secret_name.xml", "<broken")
+    resp = _post_task(
+        client,
+        intent="đối soát hóa đơn",
+        files={
+            "invoices_zip": ("z.zip", buf.getvalue(), "application/zip"),
+            "books": _uploads()["books"],
+        },
+    )
+    assert resp.status_code == 422
+    detail = resp.json()["detail"]
+    assert "evil_secret_name.xml" not in detail
+    assert "<broken" not in detail
+
+
+# -- seal: manifest authenticity ----------------------------------------------
+
+@pytest.fixture()
+def sealed_client(tmp_path, store_dir, monkeypatch):
+    monkeypatch.setenv("EWCP_SEAL_KEY", "test-seal-key")
+    app = create_app(store_dir=store_dir, work_dir=tmp_path / "work_seal")
+    return TestClient(app)
+
+
+def _verify_files(client, wid, ev_body):
+    dl = client.get(f"/workruns/{wid}").json()["deliverables"]
+    return [
+        (
+            "files",
+            (
+                Path(d["uri"]).name,
+                client.get(
+                    f"/workruns/{wid}/deliverables/{d['deliverable_id']}"
+                ).content,
+            ),
+        )
+        for d in dl
+    ]
+
+
+def test_sealed_evidence_verifies(sealed_client):
+    wid = _sealed_run(sealed_client)
+    ev_body = sealed_client.get(f"/workruns/{wid}/evidence").json()
+    assert ev_body["manifest"]["seal"]
+    resp = sealed_client.post(
+        "/verify",
+        files=[("evidence_json", ("e.json", json.dumps(ev_body)))]
+        + _verify_files(sealed_client, wid, ev_body),
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["verdict"] == "PASS"
+    assert body["seal_ok"] is True
+
+
+def test_forged_manifest_fails_seal(sealed_client):
+    """A fabricated evidence export with a self-consistent sha256 but no
+    valid seal must FAIL — without the seal, /verify was forgeable."""
+    wid = _sealed_run(sealed_client)
+    ev_body = sealed_client.get(f"/workruns/{wid}/evidence").json()
+    forged = json.loads(json.dumps(ev_body))
+    forged["manifest"]["seal"] = "0" * 64
+    resp = sealed_client.post(
+        "/verify",
+        files=[("evidence_json", ("e.json", json.dumps(forged)))]
+        + _verify_files(sealed_client, wid, ev_body),
+    )
+    body = resp.json()
+    assert body["verdict"] == "FAIL"
+    assert body["seal_ok"] is False
+
+    # strip the seal entirely — same verdict
+    forged["manifest"].pop("seal", None)
+    resp = sealed_client.post(
+        "/verify",
+        files=[("evidence_json", ("e.json", json.dumps(forged)))]
+        + _verify_files(sealed_client, wid, ev_body),
+    )
+    assert resp.json()["verdict"] == "FAIL"
+
+
+def test_verify_file_cap(tmp_path, store_dir):
+    app = create_app(
+        store_dir=store_dir,
+        work_dir=tmp_path / "work_cap",
+        max_zip_entries=3,
+    )
+    c = TestClient(app)
+    resp = c.post(
+        "/verify",
+        files=[("evidence_json", ("e.json", "{}"))]
+        + [("files", (f"f{i}", b"x")) for i in range(4)],
+    )
+    assert resp.status_code == 413
