@@ -489,10 +489,24 @@ def create_app(
     ) -> None:
         """Ask-back chain (spec 002): after a candidate completes, open
         pending decisions for anomaly/exc rows before the approval ask.
-        No-op when a decision is already pending — a re-run replaces
-        them only after the previous ones were decided."""
-        if store.list_pending_decisions(run.workrun_id):
-            return
+
+        Every call site is immediately after a fresh pipeline run — any
+        still-pending non-missing_input decision therefore refers to a
+        *previous* attempt's result. Supersede them (the new result
+        either re-flags the same issue in a fresh question or it's
+        gone), then post questions for the new result: a stale warning
+        must never mask new failures."""
+        for d in store.list_pending_decisions(run.workrun_id):
+            if d.kind != "missing_input":
+                store.save_decision(
+                    replace(
+                        d,
+                        status=DecisionStatus.DECIDED,
+                        decided_by="system:rerun",
+                        answer="superseded (đã chạy lại)",
+                        decided_at=time.time(),
+                    )
+                )
         if run.task.outcome_type == "dossier_check":
             _post_dossier_decisions(run, pipeline)
             return
@@ -902,6 +916,7 @@ def create_app(
                 pipeline.docs,
                 pipeline.result,
                 deliverables=run.deliverables,
+                source_dir=pipeline.dossier_dir,
             )
         else:
             checks = build_checks(
@@ -1001,6 +1016,14 @@ def create_app(
         dbytes = await dossier_zip.read(max_zip_bytes + 1) if (
             dossier_zip is not None and dossier_zip.filename
         ) else b""
+        if zbytes and dbytes:
+            # one outcome per request — accepting both archives doubles
+            # the upload/disk allowance for zero benefit
+            raise HTTPException(
+                400,
+                "chỉ nhận một zip mỗi yêu cầu "
+                "(invoices_zip hoặc dossier_zip)",
+            )
         payloads: list[tuple[str, bytes]] = []
         dossier_payloads: list[tuple[str, bytes]] = []
         if zbytes:
@@ -1118,6 +1141,12 @@ def create_app(
         dbytes = await dossier_zip.read(max_zip_bytes + 1) if (
             dossier_zip is not None and dossier_zip.filename
         ) else b""
+        if zbytes and dbytes:
+            raise HTTPException(
+                400,
+                "chỉ nhận một zip mỗi yêu cầu "
+                "(invoices_zip hoặc dossier_zip)",
+            )
         payloads = _read_zip_payloads(zbytes) if zbytes else []
         dossier_payloads = _read_zip_payloads(dbytes) if dbytes else []
         if bbytes and len(bbytes) > max_books_bytes:

@@ -277,3 +277,152 @@ def test_dossier_missing_input_ask_back(client):
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["status"] == "candidate_complete"
+
+
+# -- review regressions (PR#26 findings) ---------------------------------------
+
+def _zip_names(names):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for n in names:
+            z.write(FIX / n, n)
+    return buf.getvalue()
+
+
+def test_second_copy_disagreement_fails():
+    """A second packing list disagreeing with the first must not be
+    invisible — only first() was compared before."""
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+    from ewcp.outcomes.dossier_check.model import ShipmentDoc
+
+    docs = _docs()
+    docs.append(
+        ShipmentDoc(
+            source_file="PKL2.txt",
+            source_sha256="a" * 64,
+            doc_type=DocType.PACKING_LIST,
+            fields={"box_count": "999"},
+        )
+    )
+    result = check_dossier(docs)
+    row = next(
+        r for r in result.rows if r.check == "quantity_consistency"
+    )
+    assert row.status is CheckRowStatus.FAIL
+    assert "PKL2.txt" in row.detail
+
+
+def test_unmeasured_quantities_warn_not_pass():
+    """Nothing comparable => WARN, not a false 'nhất quán' PASS."""
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+    from ewcp.outcomes.dossier_check.model import ShipmentDoc
+
+    docs = [
+        ShipmentDoc(
+            source_file="ci.txt",
+            source_sha256="b" * 64,
+            doc_type=DocType.COMMERCIAL_INVOICE,
+            fields={"ci_no": "CI-1"},
+        ),
+        ShipmentDoc(
+            source_file="pkl.txt",
+            source_sha256="c" * 64,
+            doc_type=DocType.PACKING_LIST,
+            fields={"ci_no": "CI-1"},
+        ),
+    ]
+    result = check_dossier(docs)
+    row = next(
+        r for r in result.rows if r.check == "quantity_consistency"
+    )
+    assert row.status is CheckRowStatus.WARN
+    row = next(
+        r for r in result.rows if r.check == "weight_consistency"
+    )
+    assert row.status is CheckRowStatus.WARN
+
+
+def test_traceability_recatches_changed_input(tmp_path):
+    """A doc edited after ingest must break traceability, not pass on
+    the stale hash."""
+    from ewcp.outcomes.dossier_check.checks import check_dossier
+    from ewcp.outcomes.dossier_check.spec import build_checks
+
+    docs = _docs()
+    for d in docs:
+        (tmp_path / d.source_file).write_bytes(
+            (FIX / d.source_file).read_bytes()
+        )
+    result = check_dossier(docs)
+    (tmp_path / docs[0].source_file).write_bytes(b"tampered input bytes")
+    checks = {
+        c.name: c
+        for c in build_checks(docs, result, source_dir=tmp_path)
+    }
+    assert checks["traceability"].result.value == "fail"
+
+
+def test_stale_warn_does_not_mask_new_failures(client):
+    """Answering 'bổ sung chứng từ rồi chạy lại' then resuming must post
+    fresh questions — the leftover warn pending can't suppress them."""
+    names = [
+        p.name
+        for p in sorted(FIX.glob("*.txt"))
+        if not p.name.startswith("Hồ_Sơ_TT")
+        and p.name != "ToKhaiHQ7N_QDTQ_108190571640.txt"
+    ]
+    resp = client.post(
+        "/tasks",
+        data={"intent": "kiểm tra hồ sơ chứng từ", "tenant_id": "demo"},
+        files={"dossier_zip": ("d.zip", _zip_names(names), "application/zip")},
+    )
+    body = resp.json()
+    wid = body["workrun_id"]
+    kinds = {q["kind"] for q in body["pending_questions"]}
+    assert "option_choice" in kinds  # completeness FAIL
+    oc = next(
+        q for q in body["pending_questions"]
+        if q["kind"] == "option_choice"
+    )
+    client.post(
+        f"/workruns/{wid}/decisions",
+        json={
+            "decided_by": "ketoan@x.vn",
+            "answer": "bổ sung chứng từ rồi chạy lại",
+            "decision_id": oc["decision_id"],
+        },
+    )
+    assert client.get(f"/workruns/{wid}").json()["status"] == (
+        "awaiting_input"
+    )
+    resp = client.post(
+        f"/tasks/{wid}/inputs",
+        files={"dossier_zip": ("d.zip", _zip_names(names), "application/zip")},
+    )
+    body = resp.json()
+    assert body["status"] == "candidate_complete"
+    # fresh questions for the NEW result — before the fix the stale
+    # anomaly suppressed them and pending_questions came back empty
+    assert "option_choice" in {
+        q["kind"] for q in body["pending_questions"]
+    }
+
+
+def test_both_zip_slots_rejected(client):
+    """Two archives in one request double the resource allowance —
+    refuse instead of silently holding both."""
+    from tests.test_request_agent import _uploads
+
+    resp = client.post(
+        "/tasks",
+        data={"intent": "đối soát hóa đơn", "tenant_id": "demo"},
+        files={
+            "invoices_zip": _uploads()["invoices_zip"],
+            "dossier_zip": ("d.zip", _dossier_zip(), "application/zip"),
+        },
+    )
+    assert resp.status_code == 400
