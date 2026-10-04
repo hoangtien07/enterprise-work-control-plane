@@ -1,0 +1,17 @@
+{
+  "comment": "Expected recon statuses for the synthetic fixture set. Keys: invoice file or book row id -> expected status.",
+  "ky": "2025-09",
+  "expected": [
+    {"source": "inv_001.xml", "status": "MATCHED", "matched_book_row": 1},
+    {"source": "inv_002.xml", "status": "MISSING_BOOK"},
+    {"source": "inv_003.xml", "status": "AMOUNT_MISMATCH", "matched_book_row": 2, "invoice_total": 2200000, "book_total": 2255000},
+    {"source": "inv_004.xml", "status": "DUPLICATE", "matched_book_rows": [3, 4]},
+    {"source": "book_row_5", "status": "MISSING_INVOICE"},
+    {"source": "inv_005.xml", "status": "NEEDS_REVIEW", "matched_book_row": 6, "confidence": "candidate"}
+  ],
+  "totals": {
+    "invoice_count": 5,
+    "book_rows": 6,
+    "statuses": ["MATCHED", "MISSING_BOOK", "AMOUNT_MISMATCH", "DUPLICATE", "MISSING_INVOICE", "NEEDS_REVIEW"]
+  }
+}

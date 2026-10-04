@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SYNTHETIC — AMOUNT_MISMATCH: invoice total 2,000,000 vs booked 2,050,000 -->
+<HDon>
+  <DLHDon>
+    <TTChung>
+      <KHMSHDon>1C25TAA</KHMSHDon>
+      <SHDon>0000103</SHDon>
+      <NgayLap>2025-09-12</NgayLap>
+    </TTChung>
+    <NBan>
+      <Ten>Cong ty TNHH Mau Gamma</Ten>
+      <MST>0100000003</MST>
+    </NBan>
+    <NMua>
+      <Ten>Cong ty TNHH Mau Buyer</Ten>
+      <MST>0300000001</MST>
+    </NMua>
+    <LHHDon>
+      <InvoiceLine>
+        <Ten>Hang hoa mau C</Ten>
+        <SoLuong>2</SoLuong>
+        <DonGia>1000000</DonGia>
+        <ThanhTien>2000000</ThanhTien>
+        <ThueSuat>0.1</ThueSuat>
+        <TienThue>200000</TienThue>
+      </InvoiceLine>
+    </LHHDon>
+    <TToan>
+      <TgTCThue>2000000</TgTCThue>
+      <TgTThue>200000</TgTThue>
+      <TgTTTBSo>2200000</TgTTTBSo>
+    </TToan>
+  </DLHDon>
+</HDon>

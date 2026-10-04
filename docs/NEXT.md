@@ -58,7 +58,10 @@ done. Nguồn: council synthesis (`docs/reviews/council-2026-10/SYNTHESIS.md`)
     (Q6, **không Slack**).
 
 Done 2026-10-01: EVIDENCE_MAP cập nhật — lab PRs #46–51 merged vào `dev`
-(Q1), citations resolve thật.
+(Q1), citations resolve thật. Items 1–8, 10–11, 15–16 (kernel hardening)
+→ PR #3. Items 9, 12, 13, 14 → PR #4 (persistence SqliteStore+FileCAS,
+evidence tiers wired, spec 001 + synthetic fixtures, `ewcp` CLI).
+M-0.5 hoàn tất; còn lại chỉ items 17+ (hậu M-0.5, gated).
 
 ## Quy tắc queue
 

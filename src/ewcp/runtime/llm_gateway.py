@@ -8,23 +8,14 @@ ledger for audit.
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Protocol
 
 from ewcp.kernel.errors import BudgetExceeded
+from ewcp.kernel.models import SpendEntry
 
-
-@dataclass(frozen=True)
-class SpendEntry:
-    """One accounted charge — the ledger is the audit trail for spend."""
-
-    workrun_id: str
-    model: str
-    tokens: int
-    usd: Decimal
-    at: float = field(default_factory=time.time)
+__all__ = ["BudgetGuard", "LLMGateway", "ModelClient", "SpendEntry"]
 
 
 @dataclass
@@ -43,7 +34,9 @@ class BudgetGuard:
                 f"{self.workrun_id}: budget spent — ${self.spent_usd} >= cap ${self.cap_usd}"
             )
 
-    def charge(self, usd: Decimal, model: str = "", tokens: int = 0) -> None:
+    def charge(
+        self, usd: Decimal, model: str = "", tokens: int = 0
+    ) -> SpendEntry:
         if usd < 0:
             raise ValueError("cannot charge a negative amount")
         if self.spent_usd + usd > self.cap_usd:
@@ -51,14 +44,11 @@ class BudgetGuard:
                 f"{self.workrun_id}: ${self.spent_usd + usd} > cap ${self.cap_usd}"
             )
         self.spent_usd += usd
-        self.ledger.append(
-            SpendEntry(
-                workrun_id=self.workrun_id,
-                model=model,
-                tokens=tokens,
-                usd=usd,
-            )
+        entry = SpendEntry(
+            workrun_id=self.workrun_id, model=model, tokens=tokens, usd=usd
         )
+        self.ledger.append(entry)
+        return entry
 
 
 class ModelClient(Protocol):
@@ -69,11 +59,20 @@ class ModelClient(Protocol):
 
 
 class LLMGateway:
-    """Routes model calls: budget pre-check -> client -> metered accounting."""
+    """Routes model calls: budget pre-check -> client -> metered accounting.
 
-    def __init__(self, client: ModelClient, price_per_1k_tokens_usd: Decimal) -> None:
+    `store` (optional) persists every SpendEntry — the ledger must survive
+    a restart so budget accounting is auditable, not just in-memory."""
+
+    def __init__(
+        self,
+        client: ModelClient,
+        price_per_1k_tokens_usd: Decimal,
+        store: object | None = None,
+    ) -> None:
         self._client = client
         self._price = price_per_1k_tokens_usd
+        self._store = store
 
     def complete(self, guard: BudgetGuard, model: str,
                  messages: list[dict], **kwargs: object) -> dict:
@@ -88,5 +87,7 @@ class LLMGateway:
                 "charge accounting (fail-closed)"
             )
         usd = Decimal(tokens) * self._price / Decimal("1000")
-        guard.charge(usd, model=model, tokens=int(tokens))
+        entry = guard.charge(usd, model=model, tokens=int(tokens))
+        if self._store is not None:
+            self._store.save_spend(entry)
         return resp

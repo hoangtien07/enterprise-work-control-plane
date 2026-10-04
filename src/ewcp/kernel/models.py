@@ -6,11 +6,17 @@ entity — an exploratory task (chat, research) is a first-class task too.
 
 from __future__ import annotations
 
+import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from enum import Enum
+from typing import TYPE_CHECKING
 
 from .errors import InvalidTransition
+
+if TYPE_CHECKING:
+    from .evidence import EvidenceBundle, ExecutionReceipt
 
 
 class TaskMode(Enum):
@@ -77,6 +83,9 @@ class WorkRun:
     workrun_id: str = field(default_factory=lambda: f"wr-{uuid.uuid4().hex[:12]}")
     _status: TaskStatus = TaskStatus.RECEIVED
     attempts: list[Attempt] = field(default_factory=list)
+    receipt: "ExecutionReceipt | None" = None
+    deliverables: list["Deliverable"] = field(default_factory=list)
+    bundle: "EvidenceBundle | None" = None
 
     @property
     def status(self) -> TaskStatus:
@@ -117,3 +126,60 @@ class Deliverable:
     sha256: str
     kind: str  # e.g. "document", "record_change", "report"
     uri: str | None = None
+
+
+class DecisionStatus(Enum):
+    PENDING = "pending"
+    DECIDED = "decided"
+    EXPIRED = "expired"
+
+
+@dataclass(frozen=True)
+class SpendEntry:
+    """One accounted charge — the ledger is the audit trail for spend.
+
+    Kernel-side entity so persistence can record it without an import
+    boundary violation; `runtime.llm_gateway` re-exports it.
+    """
+
+    workrun_id: str
+    model: str
+    tokens: int
+    usd: Decimal
+    at: float = field(default_factory=time.time)
+
+
+@dataclass(frozen=True)
+class HumanDecision:
+    """A decision reserved for a human — approval, exception resolution.
+
+    Performance ≠ authority: agents recommend, humans decide. Frozen;
+    `decide()` returns a new instance (immutable audit trail).
+    """
+
+    workrun_id: str
+    prompt: str
+    options: tuple[str, ...] = ()
+    decision_id: str = field(default_factory=lambda: f"hd-{uuid.uuid4().hex[:12]}")
+    status: DecisionStatus = DecisionStatus.PENDING
+    decided_by: str | None = None
+    answer: str | None = None
+    created_at: float = field(default_factory=time.time)
+    decided_at: float | None = None
+
+    def decide(self, by: str, answer: str) -> "HumanDecision":
+        if self.status is not DecisionStatus.PENDING:
+            raise InvalidTransition(
+                f"decision is {self.status.value} — only PENDING can be decided"
+            )
+        if self.options and answer not in self.options:
+            raise ValueError(
+                f"answer {answer!r} not in declared options {self.options}"
+            )
+        return replace(
+            self,
+            status=DecisionStatus.DECIDED,
+            decided_by=by,
+            answer=answer,
+            decided_at=time.time(),
+        )
