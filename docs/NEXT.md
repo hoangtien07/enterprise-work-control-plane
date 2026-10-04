@@ -52,10 +52,18 @@ done. Nguồn: council synthesis (`docs/reviews/council-2026-10/SYNTHESIS.md`)
 
 17. Spec spike khi có decision phụ thuộc (S5→G2, S3→G3, S6→routing, S4,
     S7, S2 educational) — xem bảng spike trong strategy.
-18. M-1: FastAPI intake + spec 001 đầy đủ + correction capture +
+18. **S8 spike** (council2, ~1 session): tạo Zalo bot thật → send/recv
+    .xlsx → verify OA `user_send_file` webhook + OA file-send limits →
+    chốt kênh notify (Bot DM vs OA/ZNS vs chỉ email).
+19. **Concierge A/B** (founder-executable): 1 kỳ recon qua email
+    attachment, 1 kỳ qua chat — đo artifact-open + correction-return;
+    falsifier cho channel bet.
+20. M-1: FastAPI intake + spec 001 đầy đủ + correction capture +
     `DataExportPolicy` seam (telemetry egress có consent per tenant,
     anonymized — Q5) + HumanDecision deliverers in-app + email
-    (Q6, **không Slack**).
+    (Q6, **không Slack**). **Email là file-ingest chính** (council2).
+    Zalo Bot DM notify optional — thin adapter ~500-800 LoC sau S8;
+    KHÔNG qua OpenClaw (atlas DEFERRED).
 
 Done 2026-10-01: EVIDENCE_MAP cập nhật — lab PRs #46–51 merged vào `dev`
 (Q1), citations resolve thật.
