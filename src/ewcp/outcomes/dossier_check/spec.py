@@ -55,7 +55,21 @@ def build_checks(
     result: DossierResult,
     deliverables: tuple[Deliverable, ...] = (),
     source_dir=None,
+    recorded: dict[str, str] | None = None,
+    disposed: bool = False,
 ) -> list[StateCheck]:
+    # recorded: file->sha256 as written into the exported dossier_result.json
+    #   (the sealed deliverable). Pass it whenever the pipeline may have
+    #   been rebuilt — re-ingest recomputes d.source_sha256 from the
+    #   *current* bytes, so a doc edited between the original run and a
+    #   restart would otherwise re-bless itself. Fall back to the docs'
+    #   recorded hashes when no export exists (unit callers).
+    if recorded is None:
+        recorded = {d.source_file: d.source_sha256 for d in docs}
+    # disposed: a human explicitly chose "vẫn trình duyệt kèm cảnh báo" —
+    #   their disposition upgrades verdict fail->warn for sealing. A fail
+    #   verdict that was never dispositioned must NOT seal.
+
     # --- doc_partition: every input doc is covered by at least one check
     #     row (or named in a detail) — nothing silently dropped. ---
     covered: dict[str, int] = {}
@@ -97,28 +111,28 @@ def build_checks(
     #     binding rather than passing on a stale hash. ---
     tr_ok = True
     tr_notes: list[str] = []
-    for d in docs:
-        if len(d.source_sha256) != 64:
+    for fname, expected_sha in sorted(recorded.items()):
+        if len(expected_sha) != 64:
             tr_ok = False
-            tr_notes.append(f"{d.source_file}: invalid source hash")
+            tr_notes.append(f"{fname}: invalid source hash")
             continue
         if source_dir is not None:
             import pathlib
 
-            fp = pathlib.Path(source_dir) / d.source_file
+            fp = pathlib.Path(source_dir) / fname
             try:
                 actual = hashlib.sha256(fp.read_bytes()).hexdigest()
             except OSError:
                 tr_ok = False
-                tr_notes.append(f"{d.source_file}: input missing on disk")
+                tr_notes.append(f"{fname}: input missing on disk")
                 continue
-            if actual != d.source_sha256:
+            if actual != expected_sha:
                 tr_ok = False
                 tr_notes.append(
-                    f"{d.source_file}: input changed since ingest"
+                    f"{fname}: input changed since ingest"
                 )
     inputs_canonical = json.dumps(
-        sorted(d.source_sha256 for d in docs)
+        sorted(recorded.values())
     ).encode()
     tr_detail = json.dumps({"notes": tr_notes}, ensure_ascii=False)
 
@@ -131,14 +145,16 @@ def build_checks(
             tr_detail,
             evidence_hash=hashlib.sha256(inputs_canonical).hexdigest(),
         ),
-        # transparency row: a human may approve a failed dossier (with
-        # warnings) — the sealed manifest must still SAY the domain
-        # verdict, not read as all-green
+        # outcome gate: a fail verdict cannot seal unless a human
+        # explicitly dispositioned it ("vẫn trình duyệt kèm cảnh báo").
+        # When disposed, the sealed check still SAYS verdict=fail +
+        # disposed=true — the approval, not a rewritten verdict, is the
+        # override.
         _check(
             "dossier_outcome",
-            True,
+            result.verdict != "fail" or disposed,
             json.dumps(
-                {"verdict": result.verdict},
+                {"verdict": result.verdict, "disposed": disposed},
                 ensure_ascii=False,
             ),
         ),

@@ -426,3 +426,160 @@ def test_both_zip_slots_rejected(client):
         },
     )
     assert resp.status_code == 400
+
+
+# -- review regressions round 3 (PR#28 findings) -------------------------------
+
+def test_second_manifest_conflicting_consignee_fails():
+    """A second manifest whose consignee disagrees must fail — first-match
+    logic used to bless it."""
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+    from ewcp.outcomes.dossier_check.model import ShipmentDoc
+
+    docs = _docs()
+    docs.append(
+        ShipmentDoc(
+            source_file="MAN2.txt",
+            source_sha256="9" * 64,
+            doc_type=DocType.MANIFEST,
+            fields={"consignee": "TOTALLY DIFFERENT CORP"},
+        )
+    )
+    result = check_dossier(docs)
+    row = next(
+        r for r in result.rows if r.check == "party_consistency"
+    )
+    assert row.status is CheckRowStatus.FAIL
+    assert "MAN2.txt" in row.detail
+
+
+def test_unmeasured_party_warn_not_skipped():
+    """A CI without buyer + manifest without consignee = nothing
+    comparable — WARN, not silent pass."""
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+    from ewcp.outcomes.dossier_check.model import ShipmentDoc
+
+    docs = [
+        ShipmentDoc(
+            source_file="ci.txt",
+            source_sha256="b" * 64,
+            doc_type=DocType.COMMERCIAL_INVOICE,
+            fields={"ci_no": "CI-1"},
+        ),
+        ShipmentDoc(
+            source_file="man.txt",
+            source_sha256="c" * 64,
+            doc_type=DocType.MANIFEST,
+            fields={"hawb_no": "H1"},
+        ),
+    ]
+    result = check_dossier(docs)
+    row = next(
+        r for r in result.rows if r.check == "party_consistency"
+    )
+    assert row.status is CheckRowStatus.WARN
+
+
+def test_traceability_binds_recorded_not_reingested(tmp_path):
+    """After a restart the pipeline re-ingests CURRENT bytes — a tampered
+    doc re-blesses itself unless traceability compares against the
+    report's recorded hashes."""
+    from ewcp.outcomes.dossier_check.checks import check_dossier
+    from ewcp.outcomes.dossier_check.spec import build_checks
+
+    docs = _docs()
+    recorded = {d.source_file: d.source_sha256 for d in docs}
+    for d in docs:
+        (tmp_path / d.source_file).write_bytes(
+            (FIX / d.source_file).read_bytes()
+        )
+    # tamper: file on disk AND the re-ingested doc both show new bytes
+    from dataclasses import replace
+
+    victim = docs[0]
+    (tmp_path / victim.source_file).write_bytes(b"edited after export")
+    docs[0] = replace(
+        victim,
+        source_sha256=hashlib.sha256(
+            b"edited after export"
+        ).hexdigest(),
+    )
+    result = check_dossier(docs)
+    checks = {
+        c.name: c
+        for c in build_checks(
+            docs, result, source_dir=tmp_path, recorded=recorded
+        )
+    }
+    assert checks["traceability"].result.value == "fail"
+
+
+def test_fail_verdict_needs_disposition_to_seal():
+    """dossier_outcome fails on a raw fail verdict; an explicit human
+    disposition is the only override."""
+    from ewcp.outcomes.dossier_check.checks import check_dossier
+    from ewcp.outcomes.dossier_check.spec import build_checks
+
+    docs = [d for d in _docs() if d.doc_type is not DocType.PACKING_LIST]
+    result = check_dossier(docs)
+    assert result.verdict == "fail"
+    checks = {c.name: c for c in build_checks(docs, result)}
+    assert checks["dossier_outcome"].result.value == "fail"
+    checks = {
+        c.name: c
+        for c in build_checks(docs, result, disposed=True)
+    }
+    assert checks["dossier_outcome"].result.value == "pass"
+    detail = json.loads(checks["dossier_outcome"].detail)
+    assert detail == {"verdict": "fail", "disposed": True}
+
+
+def test_disposed_fail_seals_transparently(client):
+    """e2e: fail dossier → 'vẫn trình duyệt kèm cảnh báo' → approve seals
+    with verdict=fail + disposed=true bound in the manifest."""
+    names = [
+        p.name
+        for p in sorted(FIX.glob("*.txt"))
+        if not p.name.startswith("Hồ_Sơ_TT")
+        and p.name != "ToKhaiHQ7N_QDTQ_108190571640.txt"
+    ]
+    resp = client.post(
+        "/tasks",
+        data={"intent": "kiểm tra hồ sơ chứng từ", "tenant_id": "demo"},
+        files={"dossier_zip": ("d.zip", _zip_names(names), "application/zip")},
+    )
+    body = resp.json()
+    wid = body["workrun_id"]
+    for q in body["pending_questions"]:
+        answer = (
+            "vẫn trình duyệt kèm cảnh báo"
+            if q["kind"] == "option_choice"
+            else q["options"][0]
+        )
+        client.post(
+            f"/workruns/{wid}/decisions",
+            json={
+                "decided_by": "ketoan@x.vn",
+                "answer": answer,
+                "decision_id": q["decision_id"],
+            },
+        )
+    resp = client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "ketoan@x.vn", "answer": "approve"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "verified"
+    man = client.get(f"/workruns/{wid}/manifest").json()
+    outcome = next(
+        c for c in man["checks"] if c["name"] == "dossier_outcome"
+    )
+    assert outcome["result"] == "pass"
+    assert json.loads(outcome["detail"]) == {
+        "verdict": "fail",
+        "disposed": True,
+    }
