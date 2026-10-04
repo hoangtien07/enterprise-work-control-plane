@@ -318,7 +318,7 @@ def check_dossier(docs: list[ShipmentDoc]) -> DossierResult:
                 CheckRowStatus.WARN,
                 "buyer/consignee khớp; không đo được: "
                 + ", ".join(sorted(unmeasured)),
-                tuple(dict.fromkeys(party_refs)),
+                tuple(dict.fromkeys(party_refs + unmeasured)),
             )
         )
     else:

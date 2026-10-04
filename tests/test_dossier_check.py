@@ -675,3 +675,6 @@ def test_partial_unmeasured_party_warns():
     )
     assert row.status is CheckRowStatus.WARN
     assert "CI2.txt" in row.detail
+    # structured refs must carry the unmeasured file too — consumers
+    # parse doc_refs, not the prose detail
+    assert "CI2.txt" in row.doc_refs
