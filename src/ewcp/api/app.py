@@ -622,6 +622,20 @@ def create_app(
         pipeline.recon()
         return pipeline
 
+    def _dossier_recorded_hashes(pipeline) -> dict[str, str] | None:
+        """file→sha256 recorded in the exported dossier_result.json — the
+        sealed deliverable. A rebuilt pipeline re-ingests CURRENT bytes,
+        so d.source_sha256 alone can't catch post-run input edits; the
+        report's recorded hashes can. None => fall back to doc hashes."""
+        try:
+            js = json.loads(
+                (Path(pipeline.out_dir) / "dossier_result.json").read_text()
+            )
+            docs = js["documents"]
+            return {d["file"]: d["sha256"] for d in docs}
+        except Exception:
+            return None
+
     def _grant(task: TaskRequest, pipeline):
         if task.outcome_type == "dossier_check":
             scopes = {
@@ -805,6 +819,24 @@ def create_app(
                 return _run_view(run)
             if (
                 pending.kind == "option_choice"
+                and body.answer == "vẫn trình duyệt kèm cảnh báo"
+                and run.task.outcome_type == "dossier_check"
+            ):
+                # explicit human disposition of a failed dossier — recorded
+                # on the task context so the seal can bind it: the manifest
+                # outcome check reads verdict=fail + disposed=true instead
+                # of an unexplained all-green
+                run.task = replace(
+                    run.task,
+                    context={
+                        **run.task.context,
+                        "dossier_disposed": True,
+                    },
+                )
+                store.save_run(run)
+                return _run_view(run)
+            if (
+                pending.kind == "option_choice"
                 and body.answer == "bỏ qua dòng lệch và chạy lại"
             ):
                 pipeline = app.state.pipelines.get(
@@ -917,6 +949,10 @@ def create_app(
                 pipeline.result,
                 deliverables=run.deliverables,
                 source_dir=pipeline.dossier_dir,
+                recorded=_dossier_recorded_hashes(pipeline),
+                disposed=bool(
+                    run.task.context.get("dossier_disposed")
+                ),
             )
         else:
             checks = build_checks(

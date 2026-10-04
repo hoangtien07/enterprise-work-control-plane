@@ -253,48 +253,49 @@ def check_dossier(docs: list[ShipmentDoc]) -> DossierResult:
     # -- party_consistency: CI buyer tokens must appear in manifest text ----
     # Trade names differ legitimately (short vs registered form); we only
     # require that *significant* buyer tokens survive in the consignee doc.
-    ci, pkl = first(DocType.COMMERCIAL_INVOICE), first(DocType.PACKING_LIST)
-    man = first(DocType.MANIFEST)
+    # A dossier is one shipment: every CI buyer must agree with EVERY
+    # manifest's consignee — first-match logic let a conflicting second
+    # manifest (or a buyer-less CI) slip through.
     party_problems: list[str] = []
     party_refs: list[str] = []
+    party_compared = 0
     for cidoc in cis:
         buyer = cidoc.fields.get("buyer")
-        if not buyer:
-            continue
-        buyer_core = _core_name(buyer)
+        buyer_core = _core_name(buyer) if buyer else ""
         if not buyer_core:
             continue
-        matched_man = None
         for m in mans:
             consignee_core = _core_name(m.fields.get("consignee", ""))
-            if consignee_core and (
+            if not consignee_core:
+                continue
+            party_compared += 1
+            party_refs += [cidoc.source_file, m.source_file]
+            if not (
                 buyer_core in consignee_core
                 or consignee_core in buyer_core
             ):
-                matched_man = m
-                break
-        if matched_man is None:
-            party_problems.append(
-                f"buyer '{buyer}' ({cidoc.source_file}) không khớp "
-                "consignee nào trên manifest"
+                party_problems.append(
+                    f"buyer '{buyer}' ({cidoc.source_file}) không khớp "
+                    f"consignee '{m.fields.get('consignee', '')}' "
+                    f"({m.source_file})"
+                )
+    if party_compared == 0:
+        rows.append(
+            CheckRow(
+                "party_consistency",
+                CheckRowStatus.WARN,
+                "không đo được đủ số liệu để đối chiếu chéo",
+                tuple(
+                    d.source_file for d in cis + mans
+                ),
             )
-        else:
-            party_refs += [cidoc.source_file, matched_man.source_file]
-    if party_problems:
+        )
+    elif party_problems:
         rows.append(
             CheckRow(
                 "party_consistency",
                 CheckRowStatus.FAIL,
                 "; ".join(party_problems),
-                tuple(party_refs),
-            )
-        )
-    elif party_refs:
-        rows.append(
-            CheckRow(
-                "party_consistency",
-                CheckRowStatus.PASS,
-                "buyer/consignee khớp",
                 tuple(dict.fromkeys(party_refs)),
             )
         )
@@ -302,13 +303,9 @@ def check_dossier(docs: list[ShipmentDoc]) -> DossierResult:
         rows.append(
             CheckRow(
                 "party_consistency",
-                CheckRowStatus.WARN,
-                "thiếu CI buyer hoặc manifest — không đối chiếu được",
-                tuple(
-                    d.source_file
-                    for d in (ci, man)
-                    if d is not None
-                ),
+                CheckRowStatus.PASS,
+                "buyer/consignee khớp",
+                tuple(dict.fromkeys(party_refs)),
             )
         )
 
