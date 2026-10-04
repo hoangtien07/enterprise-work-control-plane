@@ -89,6 +89,7 @@ def _manifest_view(m: VerificationManifest) -> dict:
         "workrun_id": m.workrun_id,
         "manifest_hash": m.manifest_hash,
         "seal": m.seal,
+        "deliverables": [dict(d) for d in m.deliverables],
         "checks": [
             {
                 "name": c.name,
@@ -567,6 +568,7 @@ def create_app(
             except OSError:
                 continue
             store.delete_run(wid)
+            app.state.pipelines.pop(wid, None)
 
     @app.post("/outcomes/invoice_recon/run")
     @limiter.limit(run_rate_limit)
@@ -753,16 +755,22 @@ def create_app(
             # ask-back questions first — the approval only opens once
             # every question in the chain is answered
             raise HTTPException(409, "run has unanswered questions")
-        if any(
-            d.status is DecisionStatus.DECIDED
-            and d.kind == "approval"
-            and d.answer == "reject"
+        # only the *latest* approval-kind decision gates: a reject may
+        # be superseded by request_changes (new attempt) — an older
+        # reject must not wedge the corrected run forever. reject still
+        # blocks approve/request_changes… except request_changes itself
+        # stays reachable so a rejected result can be corrected at all.
+        decided_approvals = [
+            d
             for d in store.list_decisions(workrun_id)
+            if d.status is DecisionStatus.DECIDED
+            and d.kind == "approval"
+        ]
+        if (
+            decided_approvals
+            and decided_approvals[-1].answer == "reject"
+            and body.answer != "request_changes"
         ):
-            # a rejected result cannot be approved unchanged — correction
-            # means request_changes + a new attempt, after which a fresh
-            # approval is expected again (prior approve/request_changes
-            # answers must not wedge the corrected run)
             raise HTTPException(409, "run already rejected")
         try:
             decision = HumanDecision(
@@ -1103,22 +1111,37 @@ def create_app(
                 413, f"{len(files)} files > cap {max_zip_entries}"
             )
         try:
-            ev = json.loads(
-                await evidence_json.read(max_unpacked_bytes + 1)
-            )
+            ev_bytes = await evidence_json.read(max_unpacked_bytes + 1)
+            ev = json.loads(ev_bytes)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise HTTPException(400, f"evidence_json: not json ({exc})")
-        declared = {
-            d["deliverable_id"]: (d.get("sha256", ""), d.get("name", ""))
-            for d in ev.get("deliverables", [])
-        }
+        # per-file caps alone can't bound a many-file request — track
+        # aggregate so chunked-without-Content-Length uploads stop at
+        # the same combined limit
+        total_read = len(ev_bytes)
         supplied: dict[str, tuple[str, str]] = {}
         for f in files:
             data = await f.read(max_unpacked_bytes + 1)
+            total_read += len(data)
+            if total_read > max_unpacked_bytes:
+                raise HTTPException(
+                    413, "combined upload exceeds upload caps"
+                )
             supplied[f.filename or ""] = (
                 hashlib.sha256(data).hexdigest(),
                 f.filename or "",
             )
+        # declared digests come from the *manifest* (sealed + hashed),
+        # not the evidence bundle's loose array — a substituted
+        # deliverable declaration cannot survive the seal
+        man_pre = ev.get("manifest", {})
+        declared = {
+            d["deliverable_id"]: (
+                d.get("sha256", ""),
+                d.get("name", d["deliverable_id"]),
+            )
+            for d in man_pre.get("deliverables", ev.get("deliverables", []))
+        }
         artifacts = []
         for did, (want_sha, want_name) in declared.items():
             got = next(
@@ -1156,6 +1179,10 @@ def create_app(
                         c.get("evidence_hash"),
                     ]
                     for c in checks
+                ],
+                "deliverables": [
+                    [d.get("deliverable_id"), d.get("kind"), d.get("sha256")]
+                    for d in man.get("deliverables", [])
                 ],
             },
             sort_keys=True,

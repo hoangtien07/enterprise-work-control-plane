@@ -225,6 +225,10 @@ class SqliteStore:
             self._conn.execute(
                 "ALTER TABLE manifests ADD COLUMN seal TEXT"
             )
+        if "deliverables_json" not in manifest_cols:
+            self._conn.execute(
+                "ALTER TABLE manifests ADD COLUMN deliverables_json TEXT"
+            )
         self._lock = threading.Lock()
 
     def close(self) -> None:
@@ -337,20 +341,22 @@ class SqliteStore:
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT OR REPLACE INTO manifests"
-                " (workrun_id, checks_json, manifest_hash, seal)"
-                " VALUES (?,?,?,?)",
+                " (workrun_id, checks_json, manifest_hash, seal,"
+                "  deliverables_json)"
+                " VALUES (?,?,?,?,?)",
                 (
                     manifest.workrun_id,
                     _checks_to_json(manifest.checks),
                     manifest.manifest_hash,
                     manifest.seal,
+                    json.dumps(list(manifest.deliverables)),
                 ),
             )
 
     def load_manifest(self, workrun_id: str) -> VerificationManifest:
         row = self._conn.execute(
-            "SELECT checks_json, manifest_hash, seal FROM manifests"
-            " WHERE workrun_id=?",
+            "SELECT checks_json, manifest_hash, seal, deliverables_json"
+            " FROM manifests WHERE workrun_id=?",
             (workrun_id,),
         ).fetchone()
         if row is None:
@@ -360,6 +366,7 @@ class SqliteStore:
             checks=_checks_from_json(row[0]),
             manifest_hash=row[1],
             seal=row[2],
+            deliverables=tuple(json.loads(row[3] or "[]")),
         )
 
     # --- Spend ledger ---

@@ -173,8 +173,11 @@ class WorkRunEngine:
                 raise VerificationFailed(
                     f"manifest missing contract checks: {sorted(missing)}"
                 )
-        manifest = VerificationManifest.seal(
-            run.workrun_id, checks, seal_key=self._seal_key
+        manifest = VerificationManifest.create(
+            run.workrun_id,
+            checks,
+            deliverables=tuple(run.deliverables),
+            seal_key=self._seal_key,
         )
         run._transition(TaskStatus.VERIFIED)
         run.bundle = EvidenceBundle(

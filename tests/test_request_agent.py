@@ -316,7 +316,14 @@ def test_verify_pass_and_tamper_fail(client):
     assert resp.status_code == 200
     body = resp.json()
     assert body["verdict"] == "FAIL"
-    assert body["artifacts"][0]["ok"] is False
+    # artifacts are sorted by deliverable_id (manifest order) — locate
+    # the tampered one by id rather than by position
+    bad = next(
+        a
+        for a in body["artifacts"]
+        if a["deliverable_id"] == dl[0]["deliverable_id"]
+    )
+    assert bad["ok"] is False
 
 
 # -- router ------------------------------------------------------------------
@@ -576,3 +583,142 @@ def test_verify_file_cap(tmp_path, store_dir):
         + [("files", (f"f{i}", b"x")) for i in range(4)],
     )
     assert resp.status_code == 413
+
+
+def test_reject_then_request_changes_unwedges(client):
+    """Latest approval decision gates, not any historical reject:
+    reject -> request_changes -> new attempt -> approve must seal."""
+    resp = _post_task(client, intent="đối soát hóa đơn", files=_uploads())
+    wid = resp.json()["workrun_id"]
+    for q in resp.json()["pending_questions"]:
+        client.post(
+            f"/workruns/{wid}/decisions",
+            json={
+                "decided_by": "kt@x.vn",
+                "answer": (
+                    "xác nhận đúng"
+                    if q["kind"] == "anomaly_confirm"
+                    else "giữ nguyên và trình duyệt"
+                ),
+                "decision_id": q["decision_id"],
+            },
+        )
+    client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "kt@x.vn", "answer": "reject"},
+    )
+    assert client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "kt@x.vn", "answer": "approve"},
+    ).status_code == 409
+    resp = client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "kt@x.vn", "answer": "request_changes"},
+    )
+    assert resp.status_code == 200, resp.text
+    run = client.get(f"/workruns/{wid}").json()
+    assert run["status"] == "awaiting_input"
+    # rerun with the same inputs, answer the new questions, approve
+    inputs = {
+        "invoices_zip": _uploads()["invoices_zip"],
+        "books": _uploads()["books"],
+    }
+    resp = client.post(f"/tasks/{wid}/inputs", files=inputs)
+    assert resp.status_code == 200, resp.text
+    for q in resp.json()["pending_questions"]:
+        client.post(
+            f"/workruns/{wid}/decisions",
+            json={
+                "decided_by": "kt@x.vn",
+                "answer": (
+                    "xác nhận đúng"
+                    if q["kind"] == "anomaly_confirm"
+                    else "giữ nguyên và trình duyệt"
+                ),
+                "decision_id": q["decision_id"],
+            },
+        )
+    resp = client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "kt@x.vn", "answer": "approve"},
+    )
+    assert resp.json()["status"] == "verified"
+
+
+def test_substituted_deliverable_fails_verify(sealed_client):
+    """Declared digests live in the sealed manifest — editing the loose
+    evidence array cannot launder a replaced artifact."""
+    wid = _sealed_run(sealed_client)
+    ev_body = sealed_client.get(f"/workruns/{wid}/evidence").json()
+    files = _verify_files(sealed_client, wid, ev_body)
+    tampered = json.loads(json.dumps(ev_body))
+    # attacker substitutes a deliverable with different bytes and edits
+    # the loose declaration to match
+    bad = b"tampered report bytes"
+    bad_sha = hashlib.sha256(bad).hexdigest()
+    tampered["deliverables"][0]["sha256"] = bad_sha
+    files[0] = ("files", (tampered["deliverables"][0]["name"], bad))
+    resp = sealed_client.post(
+        "/verify",
+        files=[("evidence_json", ("e.json", json.dumps(tampered)))]
+        + files,
+    )
+    body = resp.json()
+    assert body["verdict"] == "FAIL"
+
+
+def test_direct_manifest_persists(store_dir, tmp_path):
+    """Constructing VerificationManifest without `seal` must default to
+    None — a class attr collision made it default to the factory method
+    and broke persistence."""
+    from ewcp.kernel.evidence import (
+        CheckResult,
+        StateCheck,
+        VerificationManifest,
+    )
+
+    store_dir.mkdir(parents=True, exist_ok=True)
+    store = SqliteStore(store_dir / "direct.db")
+    m = VerificationManifest(
+        workrun_id="wr-x",
+        checks=(StateCheck(name="c", result=CheckResult.PASS),),
+        manifest_hash="abc123",
+    )
+    assert m.seal is None
+    store.save_manifest(m)
+    loaded = store.load_manifest("wr-x")
+    assert loaded.seal is None
+    assert loaded.manifest_hash == "abc123"
+    store.close()
+
+
+def test_verify_aggregate_cap(tmp_path, store_dir):
+    """Many files each under the per-read bound still trip the combined
+    unpacked limit."""
+    app = create_app(
+        store_dir=store_dir,
+        work_dir=tmp_path / "work_agg",
+        max_unpacked_bytes=100,
+    )
+    c = TestClient(app)
+    resp = c.post(
+        "/verify",
+        files=[("evidence_json", ("e.json", "{}"))]
+        + [("files", (f"f{i}", b"x" * 40)) for i in range(3)],
+    )
+    assert resp.status_code == 413
+
+
+def test_retention_sweep_frees_pipeline(tmp_path, store_dir):
+    """Swept runs must not keep parsed inputs cached in app.state."""
+    app = create_app(
+        store_dir=store_dir,
+        work_dir=tmp_path / "work_ret",
+        retention_days=0,
+    )
+    c = TestClient(app)
+    resp = _post_task(c, intent="đối soát hóa đơn", files=_uploads())
+    wid = resp.json()["workrun_id"]
+    assert app.state.pipelines.get(wid) is not None
+    _post_task(c, intent="đối soát hóa đơn", files=_uploads())
+    assert app.state.pipelines.get(wid) is None
