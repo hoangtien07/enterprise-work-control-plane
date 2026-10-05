@@ -439,6 +439,32 @@ def test_tick_records_intake_metric(app, store_dir):
     assert ev[0]["outcome"] == "invoice_recon"
 
 
+def test_tick_does_not_resolve_open_clarify(app, store_dir):
+    """Boundary: a machine fire must not resolve a HUMAN's open clarify.
+    _fire_schedule records its intake event directly (never
+    _record_routed), so no 'clarify' resolution event may appear and
+    the clarify stays open for the human to answer."""
+    c = TestClient(app)
+    resp = c.post(
+        "/tasks",
+        data={"intent": "hôm nay trời đẹp", "tenant_id": "demo"},
+    )
+    assert resp.json()["status"] == "clarify"
+
+    _insert(store_dir, next_run_at=time.time() - 60)
+    fired = app.state.scheduler.tick()
+    assert len(fired) == 1
+
+    store = SqliteStore(store_dir / "runs.db")
+    # the fired intake is recorded, but nothing resolved the clarify
+    ev = store.list_metric_events("demo", kind="intake")
+    assert len(ev) == 2
+    assert ev[0]["outcome"] is None  # the human's clarify intake
+    assert ev[1]["route_via"] == "schedule"
+    assert store.clarify_resolutions("demo") == {}
+    assert store.open_clarify_intake("demo", 0) is not None
+
+
 def test_tick_no_required_inputs_executes(tmp_path):
     """A pack with no required inputs can't ask back — the fire runs the
     governed pipeline end to end like a direct run."""
