@@ -1060,3 +1060,39 @@ def test_run_view_decision_shows_latest_decided(client):
     view = client.get(f"/workruns/{wid}").json()
     assert view["decision"]["decided_by"] == "Kế toán trưởng"
     assert view["decision"]["answer"] == "approve"
+
+
+def test_run_view_decision_tracks_decided_at_not_created_at(client):
+    """Out-of-order answers: the view must show the LAST-ANSWERED
+    decision, not the last-created one — list_decisions orders by
+    created_at, so position in the list is not recency."""
+    resp = _post_task(
+        client, intent="đối soát hóa đơn", files=_uploads()
+    )
+    wid = resp.json()["workrun_id"]
+    qs = resp.json()["pending_questions"]
+    assert len(qs) >= 2
+
+    def ans(q, who):
+        answer = (
+            "xác nhận đúng"
+            if q["kind"] == "anomaly_confirm"
+            else "giữ nguyên và trình duyệt"
+        )
+        return client.post(
+            f"/workruns/{wid}/decisions",
+            json={
+                "decision_id": q["decision_id"],
+                "decided_by": who,
+                "answer": answer,
+            },
+        )
+
+    # answer the LAST-created question first, then the FIRST-created —
+    # the view must report the second answer (later decided_at)
+    resp = ans(qs[-1], "先に回答")
+    assert resp.status_code == 200, resp.text
+    resp = ans(qs[0], "後から回答")
+    assert resp.status_code == 200, resp.text
+    view = client.get(f"/workruns/{wid}").json()
+    assert view["decision"]["decided_by"] == "後から回答"
