@@ -599,6 +599,9 @@ def test_direct_outcome_run_counts_in_lane_not_intake(client):
     )
     assert resp.status_code == 200, resp.text
     wid = resp.json()["workrun_id"]
+    # direct-run gets the same ask-back chain as intake — approve only
+    # opens once the pending questions are decided
+    _answer_questions(client, wid, resp.json())
     client.post(
         f"/workruns/{wid}/decisions",
         json={"decided_by": "kt@x.vn", "answer": "approve"},
