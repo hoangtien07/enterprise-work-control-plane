@@ -1416,6 +1416,27 @@ def test_demo_fixture_zip_and_csv(client):
     assert client.get("/demo/fixtures/nope").status_code == 404
 
 
+def test_demo_fixture_three_way(client):
+    """three_way_match sample data — the pane's demo preset fetches these
+    names verbatim; the file slots get raw csv, the zip slot a bundle."""
+    for name, fname in (
+        ("three_way_po", "po_batch.csv"),
+        ("three_way_receipts", "receipts_main.csv"),
+        ("three_way_po_clean", "po_clean.csv"),
+        ("three_way_receipts_clean", "rcpt_clean.csv"),
+        ("three_way_po_corrupt", "po_bad.csv"),
+    ):
+        resp = client.get(f"/demo/fixtures/{name}")
+        assert resp.status_code == 200, name
+        assert fname in resp.headers.get("content-disposition", "")
+    for name in ("three_way_invoices", "three_way_invoices_clean"):
+        resp = client.get(f"/demo/fixtures/{name}")
+        assert resp.status_code == 200, name
+        assert resp.headers["content-type"] == "application/zip"
+        names = zipfile.ZipFile(io.BytesIO(resp.content)).namelist()
+        assert any(n.endswith(".xml") for n in names), name
+
+
 def test_decision_tied_decided_at_prefers_later_created(client, store_dir):
     """When answers share a decided_at instant, the view must still
     surface the later-created decision — tie-break by created_at."""

@@ -302,11 +302,12 @@ def test_verify_response_contract(client):
 # -- GET /workruns/{id} counts + /outcome payload ----------------------------
 
 def _assert_counts(counts: dict) -> None:
-    # frontend RunView.counts — int fields, not bool/float/str
+    # frontend RunView.counts — which keys exist is pack-owned
+    # (spec.summarize); every emitted entry is an int field, not
+    # bool/float/str
     assert isinstance(counts, dict)
-    assert type(counts["invoices"]) is int
-    assert type(counts["book_rows"]) is int
-    assert type(counts["docs"]) is int
+    for v in counts.values():
+        assert type(v) is int
 
 
 def test_recon_counts_and_outcome_contract(client):

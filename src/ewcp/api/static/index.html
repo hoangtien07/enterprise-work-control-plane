@@ -192,11 +192,16 @@ function renderRun(run) {
   sysMsg(`${pill(run.status)} <b>${esc(run.step_label || "")}</b>`);
 
   if (run.status === "candidate_complete" || run.status === "verified") {
+    // pack-owned counters — render whatever spec.summarize emitted,
+    // keyed by count name not outcome_type
     const counts = run.counts || {};
-    let h = run.outcome_type === "dossier_check"
-      ? `<div>Kết quả: ${esc(counts.docs ?? "?")} chứng từ đã kiểm tra.</div>`
-      : `<div>Kết quả: ${esc(counts.invoices ?? "?")} hóa đơn, ` +
-        `${esc(counts.book_rows ?? "?")} dòng sổ.</div>`;
+    const COUNT_LABEL = {
+      invoices: "hóa đơn", book_rows: "dòng sổ", docs: "chứng từ",
+      n_invoices: "hóa đơn", n_pos: "PO", n_receipts: "phiếu nhận",
+    };
+    const parts = Object.entries(counts)
+      .map(([k, v]) => `${v} ${COUNT_LABEL[k] || k}`);
+    let h = `<div>Kết quả: ${esc(parts.join(" · "))}.</div>`;
     if (run.ingest_errors?.length)
       h += `<div class="err">Lỗi đọc file: ${run.ingest_errors.map(esc).join("; ")}</div>`;
     if (run.skipped?.length)
