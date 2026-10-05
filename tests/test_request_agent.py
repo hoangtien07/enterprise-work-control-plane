@@ -1024,3 +1024,39 @@ def test_intake_with_zip_only_keeps_waiting_for_books(client, tmp_path):
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["status"] == "candidate_complete"
+
+
+def test_run_view_decision_shows_latest_decided(client):
+    """_run_view['decision'] must show the MOST RECENT decided decision
+    (the approval), not the first one answered — list_decisions orders
+    by created_at asc, so a naive next() returns the stalest answer."""
+    resp = _post_task(
+        client, intent="đối soát hóa đơn", files=_uploads()
+    )
+    wid = resp.json()["workrun_id"]
+    # answer every pending question first (mirrors
+    # test_ask_back_chain_then_approve)
+    for q in resp.json()["pending_questions"]:
+        answer = (
+            "xác nhận đúng"
+            if q["kind"] == "anomaly_confirm"
+            else "giữ nguyên và trình duyệt"
+        )
+        resp = client.post(
+            f"/workruns/{wid}/decisions",
+            json={
+                "decision_id": q["decision_id"],
+                "decided_by": "Kế toán viên",
+                "answer": answer,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+    # approve — the LAST decided decision
+    resp = client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "Kế toán trưởng", "answer": "approve"},
+    )
+    assert resp.status_code == 200, resp.text
+    view = client.get(f"/workruns/{wid}").json()
+    assert view["decision"]["decided_by"] == "Kế toán trưởng"
+    assert view["decision"]["answer"] == "approve"

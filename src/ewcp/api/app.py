@@ -351,7 +351,7 @@ def create_app(
         decided = next(
             (
                 d
-                for d in store.list_decisions(run.workrun_id)
+                for d in reversed(store.list_decisions(run.workrun_id))
                 if d.status is DecisionStatus.DECIDED
             ),
             None,
