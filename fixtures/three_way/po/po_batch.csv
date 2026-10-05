@@ -1,0 +1,11 @@
+so_po,ngay_po,mst_ncc,ten_ncc,mst_ben_mua,ten_ben_mua,ma_hang,ten_hang,dvt,so_luong,don_gia,thanh_tien,tien_te
+PO-001,2025-09-01,0100000001,Cong ty TNHH Mau Alpha,0300000001,Cong ty TNHH Mau Buyer,SKU-A,Hang hoa mau A,cai,10,100000,1000000,VND
+PO-002,2025-09-02,0100000001,Cong ty TNHH Mau Alpha,0300000001,Cong ty TNHH Mau Buyer,SKU-B,Vat tu B,cai,100,50000,5000000,VND
+PO-003,2025-09-03,0100000001,Cong ty TNHH Mau Alpha,0300000001,Cong ty TNHH Mau Buyer,SKU-C,Vat tu C,cai,20,30000,600000,VND
+PO-004,2025-09-05,0100000002,Cong ty TNHH Mau Beta,0300000001,Cong ty TNHH Mau Buyer,SKU-D,Vat tu D,cai,5,200,1000,USD
+PO-005,2025-09-04,0100000002,Cong ty TNHH Mau Beta,0300000001,Cong ty TNHH Mau Buyer,SKU-E,Vat tu E,cai,100,80000,8000000,VND
+PO-006,2025-09-05,0100000002,Cong ty TNHH Mau Beta,0300000001,Cong ty TNHH Mau Buyer,SKU-F,Vat tu F,cai,50,10000,500000,VND
+PO-007,2025-09-06,0100000002,Cong ty TNHH Mau Beta,0300000001,Cong ty TNHH Mau Buyer,SKU-G,Vat tu G,cai,10,100000,1000000,VND
+PO-008,2025-09-07,0100000002,Cong ty TNHH Mau Beta,0300000001,Cong ty TNHH Mau Buyer,SKU-J,Vat tu J,cai,10,5000,50000,VND
+PO-011,2025-09-08,0100000002,Cong ty TNHH Mau Beta,0300000001,Cong ty TNHH Mau Buyer,SKU-K,Vat tu K,cai,10,7000,70000,VND
+PO-012,2025-09-09,0100000002,Cong ty TNHH Mau Beta,0300000001,Cong ty TNHH Mau Buyer,SKU-L,Vat tu L,cai,5,15000,75000,VND

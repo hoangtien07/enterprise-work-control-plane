@@ -1,0 +1,18 @@
+{
+  "po:PO-001:L1": "MATCHED",
+  "po:PO-002:L1": "MATCHED",
+  "po:PO-004:L1": "CURRENCY_MISMATCH",
+  "po:PO-005:L1": "PARTIAL_RECEIPT",
+  "po:PO-006:L1": "OVER_BILLED",
+  "po:PO-007:L1": "PRICE_VARIANCE",
+  "po:PO-008:L1": "TERMS_MISMATCH",
+  "po:PO-010:L1": "MATCHED",
+  "po:PO-011:L1": "OVER_RECEIPT",
+  "po:PO-012:L1": "NO_RECEIPT",
+  "inv:inv_008.xml": "NO_PO",
+  "inv:inv_009.xml": "DUPLICATE",
+  "inv:inv_009b.xml": "DUPLICATE",
+  "inv:inv_010.xml:L2": "NEEDS_REVIEW",
+  "rcpt:receipts_main.csv:PNK-013": "NO_PO",
+  "po:po_batch.csv:PO-003": "DORMANT_PO"
+}

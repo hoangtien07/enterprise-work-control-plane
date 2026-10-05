@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SYNTHETIC fixture — TCT/QĐ1450 e-invoice shape; NOT from real data -->
+<HDon>
+  <DLHDon>
+    <TTChung>
+      <KHMSHDon>1</KHMSHDon>
+      <KHHDon>C25TAA</KHHDon>
+      <SHDon>0000204</SHDon>
+      <NLap>2025-09-13</NLap>
+      <DVTTe>VND</DVTTe>
+    </TTChung>
+    <NDHDon>
+      <NBan>
+        <Ten>Cong ty TNHH Mau Beta</Ten>
+        <MST>0100000002</MST>
+      </NBan>
+      <NMua>
+        <Ten>Cong ty TNHH Mau Buyer</Ten>
+        <MST>0300000001</MST>
+      </NMua>
+      <DSHHDVu>
+        <HHDVu>
+          <THHDVu>Vat tu D</THHDVu>
+          <SLuong>5</SLuong>
+          <DGia>200</DGia>
+          <ThTien>1000</ThTien>
+          <TSuat>0.1</TSuat>
+          <TThue>100</TThue>
+        </HHDVu>
+      </DSHHDVu>
+      <TToan>
+        <TgTCThue>1000</TgTCThue>
+        <TgTThue>100</TgTThue>
+        <TgTTTBSo>1100</TgTTTBSo>
+      </TToan>
+    </NDHDon>
+  </DLHDon>
+  <MCCQT>00AAA0000000000000000000000000000000000077</MCCQT>
+</HDon>
