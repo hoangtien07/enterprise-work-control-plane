@@ -1660,6 +1660,83 @@ def create_app(
             "artifacts": artifacts,
         }
 
+    # -- demo fixtures ------------------------------------------------------
+    # Public sample data so a first-time user can drive the whole flow
+    # (ask-back -> decision -> seal -> verify) without their own files.
+    # An allowlist maps names to repo-bundled fixture dirs/files — no
+    # path traversal, nothing tenant-scoped, nothing secret (the data
+    # ships in the public repo anyway).
+    _fixtures_root = Path(
+        os.environ.get("EWCP_FIXTURES_DIR")
+        or (Path(__file__).resolve().parents[3] / "fixtures")
+    )
+
+    def _zip_dir(src: Path, skip_prefixes: tuple[str, ...] = ()) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for p in sorted(src.rglob("*")):
+                if not p.is_file():
+                    continue
+                if p.name.startswith(("_", "README")) or any(
+                    p.name.startswith(s) for s in skip_prefixes
+                ):
+                    continue
+                z.write(p, str(p.relative_to(src)))
+        return buf.getvalue()
+
+    def _fixture_entry(name: str) -> tuple[bytes, str, str] | None:
+        """(content, media_type, filename) for allowlisted names."""
+        recon = _fixtures_root / "recon"
+        table: dict[
+            str, tuple[str, Path, tuple[str, ...]]
+        ] = {
+            "invoices": ("zip", recon / "invoices", ()),
+            "invoices_corrupt": (
+                "zip", recon / "demo_corrupt" / "invoices", ()
+            ),
+            "books": ("file", recon / "books" / "misa_export.csv", ()),
+            "books_corrupt": (
+                "file", recon / "demo_corrupt" / "misa_export.csv", ()
+            ),
+            "dossier": (
+                "zip", recon / "real_anonymized", ("Hồ_Sơ_TT",)
+            ),
+            "dossier_sea": ("zip", _fixtures_root / "dossier_sea", ()),
+        }
+        entry = table.get(name)
+        if entry is None:
+            return None
+        kind, src, skips = entry
+        if not src.exists():
+            return None
+        if kind == "zip":
+            return (
+                _zip_dir(src, skips),
+                "application/zip",
+                f"{name}.zip",
+            )
+        return (
+            src.read_bytes(),
+            "text/csv",
+            src.name,
+        )
+
+    @app.get("/demo/fixtures/{name}")
+    def demo_fixture(name: str):
+        got = _fixture_entry(name)
+        if got is None:
+            raise HTTPException(404, f"unknown fixture {name!r}")
+        content, media_type, fname = got
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="{fname}"'
+                )
+            },
+        )
+
     return app
 
 
