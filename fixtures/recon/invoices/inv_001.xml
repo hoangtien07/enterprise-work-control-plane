@@ -31,4 +31,8 @@
       <TgTTTBSo>1100000</TgTTTBSo>
     </TToan>
   </DLHDon>
+  <!-- mã của cơ quan thuế: fixture represents a tax-authority-issued
+       e-invoice, so the row can verify as MATCHED (no MCCQT => the same
+       match surfaces as UNVERIFIED_SOURCE) -->
+  <MCCQT>00AAA0000000000000000000000000000000000001</MCCQT>
 </HDon>

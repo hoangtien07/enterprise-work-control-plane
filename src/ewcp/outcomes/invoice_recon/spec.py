@@ -15,7 +15,7 @@ from ewcp.kernel.evidence import CheckResult, StateCheck
 from ewcp.kernel.models import Deliverable
 from ewcp.kernel.outcome import InputReq, OutcomeSpec
 
-from .model import Invoice, LedgerEntry
+from .model import Invoice, LedgerEntry, norm_currency
 from .recon.match import ReconResult, ReconStatus
 
 
@@ -74,10 +74,12 @@ def build_checks(
         ensure_ascii=False,
     )
 
-    # --- totals_match: row claims are re-derived from raw amounts.
-    #     MATCHED ⇒ invoice.total == book.total; AMOUNT_MISMATCH ⇒ !=.
-    #     And conservation: Σ invoice totals over invoice-primary rows
-    #     equals Σ input invoice totals. ---
+    # --- totals_match: row claims are re-derived from raw inputs.
+    #     MATCHED ⇒ same currency + invoice.total == book.total +
+    #     verifiable source (MCCQT); AMOUNT_MISMATCH ⇒ totals/tax differ;
+    #     UNVERIFIED_SOURCE ⇒ no MCCQT on the invoice. And conservation:
+    #     Σ invoice totals over invoice-primary rows equals Σ input
+    #     invoice totals. ---
     tot_ok = True
     tot_notes: list[str] = []
     sum_input = sum((i.total for i in invoices), Decimal("0"))
@@ -90,12 +92,34 @@ def build_checks(
                 tot_notes.append(f"unknown invoice ref {ref}")
                 continue
             sum_reported += inv.total
+            if row.status is ReconStatus.MATCHED and not (
+                inv.mccqt or ""
+            ).strip():
+                tot_ok = False
+                tot_notes.append(
+                    f"{ref}: MATCHED but source unverifiable (no MCCQT)"
+                )
+            if row.status is ReconStatus.UNVERIFIED_SOURCE and (
+                inv.mccqt or ""
+            ).strip():
+                tot_ok = False
+                tot_notes.append(
+                    f"{ref}: UNVERIFIED_SOURCE but invoice carries MCCQT"
+                )
             for brid in row.book_refs:
                 e = book_by_id.get(brid)
                 if e is None:
                     tot_ok = False
                     tot_notes.append(f"unknown book ref {brid}")
                     continue
+                if row.status is ReconStatus.MATCHED and (
+                    norm_currency(inv.currency) != norm_currency(e.currency)
+                ):
+                    tot_ok = False
+                    tot_notes.append(
+                        f"{ref}: MATCHED across currencies "
+                        f"{inv.currency}/{e.currency}"
+                    )
                 if row.status is ReconStatus.MATCHED and (
                     inv.total != e.total or inv.tax != e.tax
                 ):
@@ -105,7 +129,8 @@ def build_checks(
                         f" != {e.total}/{e.tax}"
                     )
                 if row.status is ReconStatus.AMOUNT_MISMATCH and (
-                    inv.total == e.total and inv.tax == e.tax
+                    norm_currency(inv.currency) == norm_currency(e.currency)
+                    and inv.total == e.total and inv.tax == e.tax
                 ):
                     tot_ok = False
                     tot_notes.append(f"{ref}: MISMATCH but amounts identical")

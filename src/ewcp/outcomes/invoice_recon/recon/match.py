@@ -1,7 +1,13 @@
 """Recon engine — match tiers per spec 001.
 
-Tier 1 exact: (seller MST, serial, normalized invoice number).
-Tier 2 candidate: same seller MST + equal total + |Δdate| <= day_tol.
+Tier 1 exact: (seller MST, serial, normalized invoice number) — and same
+currency: amounts in different units are never compared (USD != VND);
+a key-exact pair with different currencies is NEEDS_REVIEW.
+Tier 2 candidate: same seller MST + same currency + equal total +
+|Δdate| <= day_tol.
+Provenance: an invoice without MCCQT (mã của cơ quan thuế) cannot be
+source-verified on-prem — a clean match is surfaced as UNVERIFIED_SOURCE
+(RISKY_SUPPLIER degrade tier, spec 001 Q7), never as MATCHED.
 Everything else: exception row — never silently dropped.
 """
 from __future__ import annotations
@@ -12,7 +18,7 @@ from datetime import date
 from decimal import Decimal
 from enum import Enum
 
-from ..model import Invoice, LedgerEntry
+from ..model import Invoice, LedgerEntry, norm_currency
 
 
 class ReconStatus(Enum):
@@ -121,6 +127,12 @@ def _ym(d: str) -> str | None:
         return None
 
 
+_UNVERIFIED_NOTE = (
+    "unverified source: invoice lacks MCCQT (mã cơ quan thuế) — "
+    "provenance not established"
+)
+
+
 def reconcile(
     invoices: list[Invoice],
     books: list[LedgerEntry],
@@ -172,7 +184,16 @@ def reconcile(
             e = matches[0]
             consumed.add(e.row_id)
             bid = f"book_row_{e.row_id}"
-            if e.total != inv.total:
+            if norm_currency(e.currency) != norm_currency(inv.currency):
+                # units differ — comparing digits across currencies is a
+                # wrong match, not an amount mismatch
+                result.rows.append(ReconRow(
+                    ReconStatus.NEEDS_REVIEW, src, (src, bid),
+                    detail=(f"currency differs: invoice "
+                            f"{inv.currency or '?'} vs book "
+                            f"{e.currency or '?'} — amounts not compared"),
+                    invoice_refs=(src,), book_refs=(e.row_id,)))
+            elif e.total != inv.total:
                 result.rows.append(ReconRow(
                     ReconStatus.AMOUNT_MISMATCH, src, (src, bid),
                     detail=f"invoice {inv.total} vs book {e.total}",
@@ -199,6 +220,8 @@ def reconcile(
         for e in books:
             if e.row_id in consumed or e.mst_vendor != inv.seller.mst:
                 continue
+            if norm_currency(e.currency) != norm_currency(inv.currency):
+                continue  # same-unit amounts only — cross-currency pairs
             if e.total != inv.total:
                 continue
             ed = _days(e.date)
@@ -228,28 +251,50 @@ def reconcile(
                 ReconStatus.MISSING_INVOICE, rid, (rid,),
                 book_refs=(e.row_id,), detail="book entry without invoice"))
 
-    # task-context flags (buyer MST / kỳ) — opt-in: empty context values
-    # disable each check so headless runs behave exactly as before
-    if expected_buyer_mst.strip() or _parse_ky(ky):
-        inv_by_src = {i.source_file: i for i in invoices}
-        for i, row in enumerate(result.rows):
-            flags = [
-                f
-                for ref in row.invoice_refs
-                if (inv := inv_by_src.get(ref)) is not None
-                for f in _context_flags(
-                    inv, expected_buyer_mst.strip(), ky
+    # task-context flags (buyer MST / kỳ) + source provenance. Context
+    # checks stay opt-in — empty context values disable them so headless
+    # runs behave as before. Provenance is always on: an invoice without
+    # MCCQT cannot be source-verified on-prem (no TCT portal lookup) —
+    # the spec's RISKY_SUPPLIER tier ships as UNVERIFIED_SOURCE.
+    ctx_on = bool(expected_buyer_mst.strip() or _parse_ky(ky))
+    inv_by_src = {i.source_file: i for i in invoices}
+    for i, row in enumerate(result.rows):
+        refs = [
+            inv_by_src[ref]
+            for ref in row.invoice_refs
+            if ref in inv_by_src
+        ]
+        flags: list[str] = []
+        if ctx_on:
+            for inv in refs:
+                flags.extend(
+                    _context_flags(inv, expected_buyer_mst.strip(), ky)
                 )
-            ]
-            if not flags:
-                continue
-            why = "; ".join(dict.fromkeys(flags))
-            if row.status is ReconStatus.MATCHED:
+        unverified = any(not (inv.mccqt or "").strip() for inv in refs)
+        if not flags and not unverified:
+            continue
+        why = "; ".join(dict.fromkeys(flags))
+        if row.status is ReconStatus.MATCHED:
+            # precedence: NEEDS_REVIEW (hard anomaly) > UNVERIFIED_SOURCE;
+            # a row carrying both keeps the stronger status and notes both
+            if flags:
+                detail = why + ("; " + _UNVERIFIED_NOTE if unverified else "")
                 result.rows[i] = replace(
-                    row, status=ReconStatus.NEEDS_REVIEW, detail=why
+                    row, status=ReconStatus.NEEDS_REVIEW, detail=detail
                 )
             else:
-                detail = f"{row.detail}; flag: {why}" if row.detail else why
-                result.rows[i] = replace(row, detail=detail)
+                result.rows[i] = replace(
+                    row,
+                    status=ReconStatus.UNVERIFIED_SOURCE,
+                    detail=_UNVERIFIED_NOTE,
+                )
+        else:
+            extra = "; ".join(
+                b for b in (f"flag: {why}" if why else "",
+                            _UNVERIFIED_NOTE if unverified else "")
+                if b
+            )
+            detail = f"{row.detail}; {extra}" if row.detail else extra
+            result.rows[i] = replace(row, detail=detail)
 
     return result

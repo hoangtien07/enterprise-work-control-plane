@@ -59,7 +59,7 @@ def export_xlsx(
         "status", "primary_source", "invoice_file", "book_row",
         "seller_mst", "serial", "number", "date",
         "invoice_total", "book_total", "confidence", "detail",
-        "invoice_sha256", "book_sha256",
+        "invoice_sha256", "book_sha256", "invoice_ccy", "book_ccy",
     ])
     for r in result.rows:
         first_inv = inv.get(r.invoice_refs[0]) if r.invoice_refs else None
@@ -81,6 +81,8 @@ def export_xlsx(
                 r.detail,
                 first_inv.source_sha256 if first_inv else "",
                 first_book.source_sha256 if first_book else "",
+                first_inv.currency if first_inv else "",
+                first_book.currency if first_book else "",
             ]
         ])
     wb.save(path)

@@ -145,23 +145,25 @@ from ewcp.outcomes.invoice_recon.model import Invoice, LedgerEntry, Party
 
 
 def _inv(src, mst="0300000002", serial="1k26", number="70001",
-         total="1000", tax="80", date="2026-03-05", buyer_mst=""):
+         total="1000", tax="80", date="2026-03-05", buyer_mst="",
+         currency="VND", mccqt="00AAA0000000000000000000000000000000000001"):
     return Invoice(
         source_file=src, source_sha256="0" * 64, doc_type="VAT_INVOICE",
         serial=serial, number=number, date=date,
         seller=Party(mst=mst), buyer=Party(mst=buyer_mst),
         subtotal=Decimal(total) - Decimal(tax),
         tax=Decimal(tax), total=Decimal(total),
+        currency=currency, mccqt=mccqt,
     )
 
 
 def _book(row_id, mst="0300000002", serial="1k26", number="70001",
-          total="1000", tax="80", date="2026-03-05"):
+          total="1000", tax="80", date="2026-03-05", currency="VND"):
     return LedgerEntry(
         row_id=row_id, mst_vendor=mst, serial=serial, number=number,
         date=date, amount=Decimal(total) - Decimal(tax), tax=Decimal(tax),
         total=Decimal(total), source_file="books.csv",
-        source_sha256="1" * 64,
+        source_sha256="1" * 64, currency=currency,
     )
 
 
@@ -287,3 +289,154 @@ def test_xlsx_cells_never_formulas(tmp_path):
     ws = load_workbook(out).active
     serial_cell = ws.cell(row=2, column=6).value
     assert serial_cell == "'=1+1" and not serial_cell.startswith("=")
+
+
+# ---- currency-aware matching (moat-integrity: USD != VND) --------
+
+
+def test_currency_mismatch_never_matched():
+    """Mutation target: a USD invoice must never silently MATCH a VND
+    book row — equal digits in different units is not a match."""
+    invs = [_inv("usd.xml", currency="USD")]
+    books = [_book("r1", currency="VND")]
+    res = reconcile(invs, books)
+    row = next(r for r in res.rows if r.source == "usd.xml")
+    assert row.status is ReconStatus.NEEDS_REVIEW
+    assert "USD" in row.detail and "VND" in row.detail
+    # the book row is claimed by this key-exact invoice — not freed
+    # into MISSING_INVOICE for another claimant
+    assert not any(r.status is ReconStatus.MISSING_INVOICE for r in res.rows)
+
+
+def test_same_currency_still_matches():
+    invs = [_inv("usd.xml", currency="USD")]
+    books = [_book("r1", currency="USD")]
+    res = reconcile(invs, books)
+    assert res.rows[0].status is ReconStatus.MATCHED
+
+
+def test_tier2_cross_currency_not_candidate():
+    """Tier-2 (supplier + amount + date) must not pair across currencies
+    either — a USD invoice near a VND row is MISSING_BOOK, not a
+    'candidate' that a human then approves into a wrong match."""
+    invs = [_inv("usd.xml", currency="USD", number="99999")]
+    books = [_book("r1", currency="VND", number="88888", date="2026-03-06")]
+    res = reconcile(invs, books)
+    row = next(r for r in res.rows if r.source == "usd.xml")
+    assert row.status is ReconStatus.MISSING_BOOK
+
+
+def test_currency_normalization_vnd_variants():
+    """VNĐ/Đồng spellings on the books side compare equal to VND."""
+    invs = [_inv("a.xml")]
+    books = [_book("r1", currency="VNĐ")]
+    res = reconcile(invs, books)
+    assert res.rows[0].status is ReconStatus.MATCHED
+
+
+def test_mutation_currency_mismatch_labeled_matched_fails():
+    """A cross-currency pair relabeled MATCHED is corruption the
+    totals_match validator must catch (engine-bug coverage)."""
+    invs = [_inv("usd.xml", currency="USD")]
+    books = [_book("r1", currency="VND")]
+    result = reconcile(invs, books)
+    row = result.rows[0]
+    assert row.status is ReconStatus.NEEDS_REVIEW
+    result.rows[0] = ReconRow(
+        ReconStatus.MATCHED, row.source, row.sources, row.confidence,
+        row.detail, row.invoice_refs, row.book_refs,
+    )
+    checks = build_checks(invs, books, result)
+    assert any(
+        c.name == "totals_match" and c.result.value == "fail"
+        for c in checks
+    )
+
+
+def test_books_currency_column_parsed():
+    import io
+
+    from ewcp.outcomes.invoice_recon.ingest.books import parse_books_csv
+
+    csv = (
+        "stt,mst_ncc,so_hd,ky_hieu,ngay_hd,tien_hang,tien_thue,"
+        "tong_tien,loai_tien\n"
+        "1,0300000002,70001,1K26,2026-03-05,920,80,1000,USD\n"
+    )
+    entries = parse_books_csv(io.StringIO(csv), source_file="b.csv")
+    assert entries[0].currency == "USD"
+
+
+def test_books_no_currency_column_defaults_vnd():
+    """Defined behavior (spec 001): a ledger without a currency column is
+    read as VND — VN books post in VND; declared USD invoices then flag
+    instead of blind-matching."""
+    import io
+
+    from ewcp.outcomes.invoice_recon.ingest.books import parse_books_csv
+
+    csv = (
+        "stt,mst_ncc,so_hd,ky_hieu,ngay_hd,tien_hang,tien_thue,tong_tien\n"
+        "1,0300000002,70001,1K26,2026-03-05,920,80,1000\n"
+    )
+    entries = parse_books_csv(io.StringIO(csv), source_file="b.csv")
+    assert entries[0].currency == "VND"
+
+
+# ---- UNVERIFIED_SOURCE emission (RISKY_SUPPLIER degrade, spec 001 Q7)
+
+
+def test_unverified_source_emitted_for_invoice_without_mccqt():
+    """An invoice with no tax-authority code has unverifiable provenance —
+    a clean key match must surface UNVERIFIED_SOURCE, not MATCHED."""
+    invs = [_inv("plain.xml", mccqt="")]
+    books = [_book("r1")]
+    res = reconcile(invs, books)
+    assert res.rows[0].status is ReconStatus.UNVERIFIED_SOURCE
+    assert "MCCQT" in res.rows[0].detail or "provenance" in res.rows[0].detail
+
+
+def test_mccqt_invoice_stays_matched():
+    invs = [_inv("tct.xml", mccqt="00AAA0000000000000000000000000000000000001")]
+    books = [_book("r1")]
+    res = reconcile(invs, books)
+    assert res.rows[0].status is ReconStatus.MATCHED
+
+
+def test_unverified_flag_appended_not_promoted():
+    """A failing row keeps its real status; unverified provenance is
+    appended to detail, never promoted over the actual failure."""
+    invs = [_inv("plain.xml", mccqt="", total="1000")]
+    books = [_book("r1", total="2000")]
+    res = reconcile(invs, books)
+    row = res.rows[0]
+    assert row.status is ReconStatus.AMOUNT_MISMATCH
+    assert "unverified" in row.detail.lower()
+
+
+def test_unverified_missing_book_keeps_status():
+    invs = [_inv("plain.xml", mccqt="", number="99999")]
+    books = [_book("r1", number="88888", total="9999", date="2026-03-06")]
+    res = reconcile(invs, books)
+    row = next(r for r in res.rows if r.source == "plain.xml")
+    assert row.status is ReconStatus.MISSING_BOOK
+    assert "unverified" in row.detail.lower()
+
+
+def test_mutation_unverified_labeled_matched_fails():
+    """A no-MCCQT row relabeled MATCHED is corruption the validator
+    must catch."""
+    invs = [_inv("plain.xml", mccqt="")]
+    books = [_book("r1")]
+    result = reconcile(invs, books)
+    row = result.rows[0]
+    assert row.status is ReconStatus.UNVERIFIED_SOURCE
+    result.rows[0] = ReconRow(
+        ReconStatus.MATCHED, row.source, row.sources, row.confidence,
+        row.detail, row.invoice_refs, row.book_refs,
+    )
+    checks = build_checks(invs, books, result)
+    assert any(
+        c.name == "totals_match" and c.result.value == "fail"
+        for c in checks
+    )

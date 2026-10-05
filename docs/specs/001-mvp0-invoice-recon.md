@@ -26,7 +26,9 @@ OutcomeSpec(
 
 - `input_partition`: mọi invoice/book line vào đúng 1 nhóm trạng thái — không
   dòng nào bị rơi (golden-free validator).
-- `totals_match`: tổng hóa đơn đầu vào = tổng matched + tổng exceptions.
+- `totals_match`: tổng hóa đơn đầu vào = tổng matched + tổng exceptions; và
+  ràng buộc nhãn — `MATCHED` ⇒ cùng currency + có MCCQT + bằng số tiền/thuế,
+  `UNVERIFIED_SOURCE` ⇒ không có MCCQT (label sai = FAIL).
 - `traceability`: mọi dòng `reconciliation.xlsx` truy vết về file/XML gốc
   (số HĐ + sha256 input).
 - Manifest phải ghi `validator_ref` + `evidence_hash` per check (đã có trong
@@ -56,9 +58,24 @@ OutcomeSpec(
   1. (MST NCC, ký hiệu + số HĐ) — exact.
   2. (MST NCC, số tiền, ngày ±N) — candidate, đánh confidence.
   3. Không khớp → vào danh sách ngoại lệ.
+  **Ràng buộc tiền tệ (P0.5, 2026-10-05):** cả 2 tier chỉ so số tiền khi hai
+  phía cùng currency — invoice USD không bao giờ khớp dòng sổ VND dù chữ số
+  trùng. Key-exact khác currency → `NEEDS_REVIEW` nêu rõ 2 currency; khác
+  currency ở tier-2 → không candidate. `LedgerEntry.currency`: sổ **không có
+  cột currency → mặc định VND** (sổ kế toán VN hạch toán VNĐ — ngoại tệ phải
+  quy đổi trước khi vào sổ); có cột (`loại tiền`/`currency`/…) → đọc giá trị,
+  `VNĐ`/`Đồng` chuẩn hóa về `VND`.
+  **Provenance (`UNVERIFIED_SOURCE`, Q7):** invoice thiếu `MCCQT` (mã cơ quan
+  thuế — chỉ có trên HĐĐT qua cổng thuế; PDF bản thể hiện và hóa đơn pre-mã
+  không có) = nguồn không verify được on-prem. Row sạch (sẽ MATCHED) →
+  `UNVERIFIED_SOURCE`; row đang lỗi giữ status + flag trong `detail`.
+  Precedence: `NEEDS_REVIEW` > `UNVERIFIED_SOURCE` > `MATCHED`. "Verified" ở
+  đây = file mang mã MCCQT; bản thân mã chưa được đối chiếu cổng TCT (offline)
+  — nâng cấp bằng bước tra TCT khi có net.
 - **Phát hiện:** hóa đơn có trong dữ liệu thuế nhưng chưa hạch toán; bút toán
   không có hóa đơn; trùng (cùng khóa match ≥2 bút toán); lệch tiền/thuế; MST NCC
-  ngừng hoạt động (tra nguồn công khai TCT — cần xác minh API/đầu vào).
+  ngừng hoạt động (tra nguồn công khai TCT — cần xác minh API/đầu vào; degrade
+  offline = tier `UNVERIFIED_SOURCE` trên).
 - **Deliverables:**
   - `reconciliation.xlsx` — bảng match với trạng thái: `MATCHED / MISSING_BOOK /
     MISSING_INVOICE / DUPLICATE / AMOUNT_MISMATCH / RISKY_SUPPLIER /

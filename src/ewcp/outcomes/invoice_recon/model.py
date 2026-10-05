@@ -61,3 +61,17 @@ class LedgerEntry:
     note: str = ""
     source_file: str = ""
     source_sha256: str = ""
+    # posting currency — VN ledgers post in VND, so a books export
+    # without a currency column is read as VND (spec 001)
+    currency: str = "VND"
+
+
+_VND_SPELLINGS = {"VND", "VNĐ", "ĐỒNG", "DONG", "VNĐỒNG"}
+
+
+def norm_currency(raw: str) -> str:
+    """Normalize a currency tag for comparison: upper-cased, common VND
+    spellings folded to 'VND'. Unknown values pass through upper-cased —
+    an unrecognized tag still constrains (it can only match itself)."""
+    c = (raw or "").strip().upper()
+    return "VND" if c in _VND_SPELLINGS else c
