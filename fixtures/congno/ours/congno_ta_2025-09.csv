@@ -1,0 +1,12 @@
+BẢNG ĐỐI CHIẾU CÔNG NỢ KỲ 2025-09 - BÊN TA (ẨN DANH)
+Công ty TNHH Mẫu Ta - MST 0300000001
+Số chứng từ,Ngày CT,Kỳ,Diễn giải,Phát sinh nợ,Phát sinh có,Tiền tệ
+HD-001,02/09/2025,2025-09,Bán hàng A theo HĐ mẫu,1.000.000,,VND
+HD-002,05/09/2025,2025-09,Bán hàng B theo HĐ mẫu,2.000.000,,VND
+HD-003,07/09/2025,2025-09,Bán hàng C theo HĐ mẫu,3.000.000,,VND
+HD-004,09/09/2025,2025-09,Bán hàng D theo HĐ mẫu,4.000.000,,VND
+HD-005,11/09/2025,2025-09,Bán hàng E theo HĐ mẫu,5.000.000,,VND
+HD-006,12/09/2025,2025-09,Đối tác thanh toán đợt 1,,500.000,VND
+HD-007,13/09/2025,2025-09,Bán hàng F (ghi trùng),700.000,,VND
+HD-007,13/09/2025,2025-09,Bán hàng F (dòng lặp),700.000,,VND
+,14/09/2025,,Phát sinh thiếu số chứng từ,100.000,,VND

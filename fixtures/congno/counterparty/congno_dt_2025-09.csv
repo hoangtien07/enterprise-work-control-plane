@@ -1,0 +1,10 @@
+SO SANH CONG NO PHAI TRA - BEN DOI TAC (AN DANH)
+Cong ty Doi Tac Mau - MST 0400000001
+Số CT,Ngày hóa đơn,Kỳ ghi nhận,Nội dung,Phát sinh nợ,Phát sinh có,Loại tiền
+HD-001,02/09/2025,2025-09,Mua hàng A,,1.000.000,VND
+HD-002,05/09/2025,2025-08,Mua hàng B - ghi kỳ trước,,2.000.000,VND
+HD-003,07/09/2025,2025-09,Mua hàng C - sai số,,3.500.000,VND
+HD-004,09/09/2025,2025-09,Mua hàng D,,4.000.000,USD
+HD-006,12/09/2025,2025-09,Thanh toán đợt 1,500.000,,VND
+HD-008,15/09/2025,2025-09,Mua hàng G - bên ta thiếu,,8.000.000,VND
+HD-007,13/09/2025,2025-09,Mua hàng F,,700.000,VND
