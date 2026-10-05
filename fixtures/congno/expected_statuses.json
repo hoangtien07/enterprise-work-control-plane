@@ -1,0 +1,14 @@
+{
+  "doc:hd001": "MATCHED",
+  "doc:hd002": "TIMING_DIFF",
+  "doc:hd003": "AMOUNT_DIFF",
+  "doc:hd004": "CURRENCY_MISMATCH",
+  "doc:hd006": "MATCHED",
+  "doc:hd009": "MATCHED",
+  "ours:hd005": "MISSING_COUNTERPARTY",
+  "cp:hd008": "MISSING_OURS",
+  "dup:ours:congno_ta_2025-09.csv:L10": "DUPLICATE",
+  "dup:ours:congno_ta_2025-09.csv:L11": "DUPLICATE",
+  "amb:cp:congno_dt_2025-09.csv:L10": "NEEDS_REVIEW",
+  "nr:ours:congno_ta_2025-09.csv:L12": "NEEDS_REVIEW"
+}
