@@ -1439,3 +1439,29 @@ def test_decision_tied_decided_at_prefers_later_created(client, store_dir):
         )
     view = client.get(f"/workruns/{wid}").json()
     assert view["decision"]["decided_by"] == "decider-1"
+
+
+def test_ewcp_namespaced_api_key_header(store_dir, tmp_path):
+    """The extension contract header X-Ewcp-Api-Key must authenticate the
+    same as the legacy X-Api-Key name."""
+    app = create_app(
+        store_dir=store_dir,
+        work_dir=tmp_path / "work_auth2",
+        tenant_keys={"k1": "demo"},
+    )
+    c = TestClient(app)
+    assert (
+        c.get("/workruns?tenant_id=demo",
+              headers={"x-ewcp-api-key": "k1"}).status_code
+        == 200
+    )
+    assert (
+        c.get("/workruns?tenant_id=demo",
+              headers={"x-api-key": "k1"}).status_code
+        == 200
+    )
+    assert (
+        c.get("/workruns?tenant_id=demo",
+              headers={"x-ewcp-api-key": "bogus"}).status_code
+        == 401
+    )

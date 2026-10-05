@@ -249,10 +249,17 @@ def create_app(
     # signature to decide whether to pass it. Only *valid* keys get a
     # per-key bucket — bogus/rotating keys share the client-IP bucket,
     # so they can't mint fresh quotas to brute-force or bypass limits.
+    def _api_key(request: Request) -> str:
+        """Tenant key from X-Ewcp-Api-Key (extension contract) or the
+        legacy X-Api-Key name direct clients still use."""
+        return request.headers.get("x-ewcp-api-key") or request.headers.get(
+            "x-api-key", ""
+        )
+
     limiter = Limiter(
         key_func=lambda request: (
-            request.headers.get("x-api-key")
-            if request.headers.get("x-api-key") in tenant_keys
+            _api_key(request)
+            if _api_key(request) in tenant_keys
             else get_remote_address(request)
         ),
         default_limits=[rate_limit],
@@ -272,7 +279,7 @@ def create_app(
         configured) where callers claim tenant_id themselves."""
         if not tenant_keys:
             return None
-        tenant = tenant_keys.get(request.headers.get("x-api-key", ""))
+        tenant = tenant_keys.get(_api_key(request))
         if tenant is None:
             raise HTTPException(401, "missing or invalid X-Api-Key")
         return tenant
