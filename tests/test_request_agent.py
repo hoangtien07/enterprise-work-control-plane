@@ -1389,3 +1389,27 @@ def test_evidence_zip_feeds_post_verify(sealed_client):
         + files,
     )
     assert resp.json()["verdict"] == "PASS"
+
+
+# -- demo fixtures endpoint ---------------------------------------------------
+
+def test_demo_fixture_zip_and_csv(client):
+    resp = client.get("/demo/fixtures/invoices")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "application/zip"
+    names = zipfile.ZipFile(io.BytesIO(resp.content)).namelist()
+    assert any(n.endswith(".xml") for n in names)
+
+    resp = client.get("/demo/fixtures/books")
+    assert resp.status_code == 200
+    assert b"," in resp.content[:200]  # csv-ish
+
+    resp = client.get("/demo/fixtures/dossier")
+    assert resp.status_code == 200
+    names = zipfile.ZipFile(io.BytesIO(resp.content)).namelist()
+    assert not any(
+        n.startswith("Hồ_Sơ_TT") or n.startswith("_") for n in names
+    )
+
+    assert client.get("/demo/fixtures/../etc/passwd").status_code == 404
+    assert client.get("/demo/fixtures/nope").status_code == 404
