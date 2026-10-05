@@ -33,6 +33,27 @@ def _zip_of(dirpath: Path) -> bytes:
     return buf.getvalue()
 
 
+def _answer_pending(client, body: dict, headers: dict | None = None) -> None:
+    """Direct-run posts the same ask-back chain as /tasks — an approval
+    or reject only opens once every pending question is decided."""
+    for q in body["pending_questions"]:
+        answer = (
+            "xác nhận đúng"
+            if q["kind"] == "anomaly_confirm"
+            else "giữ nguyên và trình duyệt"
+        )
+        resp = client.post(
+            f"/workruns/{body['workrun_id']}/decisions",
+            json={
+                "decided_by": "kt@x.vn",
+                "answer": answer,
+                "decision_id": q["decision_id"],
+            },
+            headers=headers or {},
+        )
+        assert resp.status_code == 200, resp.text
+
+
 def test_invoice_recon_run_to_verified(client):
     invoices_zip = _zip_of(FIX / "invoices")
     books = (FIX / "books" / "misa_export.csv").read_bytes()
@@ -56,11 +77,18 @@ def test_invoice_recon_run_to_verified(client):
     assert {d["kind"] for d in body["deliverables"]} >= {
         "reconciliation", "exceptions_report"
     }
+    # same fixture as /tasks -> the same ask-back questions; the
+    # approval is gated on answering them (parity across entry paths)
+    assert {q["kind"] for q in body["pending_questions"]} == {
+        "option_choice", "anomaly_confirm"
+    }
 
     # status endpoint
     resp = client.get(f"/workruns/{wid}")
     assert resp.status_code == 200
     assert resp.json()["status"] == "candidate_complete"
+
+    _answer_pending(client, body)
 
     # human decision -> close -> VERIFIED + manifest
     resp = client.post(
@@ -83,6 +111,44 @@ def test_invoice_recon_run_to_verified(client):
 def test_manifest_404_until_closed(client):
     resp = client.get("/workruns/nonexistent/manifest")
     assert resp.status_code == 404
+
+
+def test_direct_run_posts_ask_back_like_intake(client):
+    """Boundary parity: POST /outcomes/{t}/run and POST /tasks must gate
+    approval on the SAME spec-declared human questions — a governed run
+    cannot skip ask-back by choosing the programmatic entry path."""
+    invoices_zip = _zip_of(FIX / "invoices")
+    books = (FIX / "books" / "misa_export.csv").read_bytes()
+    files = {
+        "invoices_zip": ("invoices.zip", invoices_zip, "application/zip"),
+        "books": ("misa_export.csv", books, "text/csv"),
+    }
+    direct = client.post(
+        "/outcomes/invoice_recon/run",
+        data={
+            "tenant_id": "t",
+            "mst_doanh_nghiep": "0300000001",
+            "ky": "2025-09",
+        },
+        files=files,
+    ).json()
+    routed = client.post(
+        "/tasks",
+        data={"intent": "đối soát hóa đơn", "tenant_id": "t"},
+        files=files,
+    ).json()
+    assert direct["status"] == routed["status"] == "candidate_complete"
+    direct_kinds = {q["kind"] for q in direct["pending_questions"]}
+    routed_kinds = {q["kind"] for q in routed["pending_questions"]}
+    assert direct_kinds == routed_kinds
+    assert direct_kinds  # the fixture really triggers ask-back
+
+    # approval is blocked on the direct run exactly like the routed one
+    resp = client.post(
+        f"/workruns/{direct['workrun_id']}/decisions",
+        json={"decided_by": "kt@x.vn", "answer": "approve"},
+    )
+    assert resp.status_code == 409
 
 
 def test_runs_partitioned_by_tenant(client):
@@ -116,6 +182,7 @@ def test_decision_reject_does_not_verify(client):
             "books": ("b.csv", books, "text/csv"),
         },
     )
+    _answer_pending(client, r.json())
     wid = r.json()["workrun_id"]
     resp = client.post(
         f"/workruns/{wid}/decisions",
@@ -149,7 +216,9 @@ def _run_one(client):
 
 
 def test_decisions_invalid_answer_422(client):
-    wid = _run_one(client)["workrun_id"]
+    body = _run_one(client)
+    _answer_pending(client, body)
+    wid = body["workrun_id"]
     resp = client.post(
         f"/workruns/{wid}/decisions",
         json={"decided_by": "x@x.com", "answer": "maybe"},
@@ -244,6 +313,9 @@ def test_approve_after_fresh_app_rebuilds_pipeline(tmp_path):
 
     c2 = TestClient(create_app(store_dir=tmp_path / "store",
                                work_dir=tmp_path / "work"))
+    # ask-back questions persist across the rebuild — the fresh app
+    # enforces the same gate before approval opens
+    _answer_pending(c2, c2.get(f"/workruns/{wid}").json())
     resp = c2.post(
         f"/workruns/{wid}/decisions",
         json={"decided_by": "ketoan.mau@example.com", "answer": "approve"},
@@ -539,7 +611,9 @@ def test_retention_sweep_on_run(tmp_path):
 
 def test_decision_surfaced_on_run_view(keyed_client):
     h = {"X-Api-Key": "k-a"}
-    wid = _post_run_keyed(keyed_client, "k-a").json()["workrun_id"]
+    body = _post_run_keyed(keyed_client, "k-a").json()
+    _answer_pending(keyed_client, body, headers=h)
+    wid = body["workrun_id"]
     keyed_client.post(
         f"/workruns/{wid}/decisions", headers=h,
         json={"decided_by": "boss@cty.vn", "answer": "reject"},

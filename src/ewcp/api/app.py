@@ -1187,6 +1187,7 @@ def create_app(
         finally:
             _write_summary(task.task_id, outcome_type, pipeline)
         app.state.pipelines[run.workrun_id] = pipeline
+        _post_run_decisions(run, pipeline)
         return _run_view(run)
 
     @app.get("/workruns")
