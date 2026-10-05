@@ -140,6 +140,10 @@ class InvoiceReconPipeline:
             entries = parse_books_csv(
                 self.books_file, source_file=self.books_file.name
             )
+        except OSError:
+            # a ledger that cannot be read is not "zero rows" — failing
+            # loud beats a sealed report claiming every book row missing
+            raise
         except Exception as exc:
             # unparseable ledger (bad rows, wrong encoding, …) => every
             # invoice reconciles as missing-book; still surfaced via

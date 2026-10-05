@@ -1319,7 +1319,9 @@ def create_app(
             raise HTTPException(404, "no outcome result for run")
         p = Path(d.uri).resolve()
         try:
-            p.relative_to(work_dir.resolve())
+            # bound to THIS task's dir — a shared work_dir ancestor must
+            # not let a declared URI serve another run's result
+            p.relative_to((work_dir / run.task.task_id).resolve())
         except ValueError:
             raise HTTPException(403, "outcome outside work boundary")
         if not p.is_file():

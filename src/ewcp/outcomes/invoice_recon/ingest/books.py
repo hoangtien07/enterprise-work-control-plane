@@ -98,7 +98,7 @@ def parse_books_csv(
     if missing:
         raise BooksParseError(
             f"{source_file}: missing required columns {sorted(missing)} "
-            f"(header: {reader.fieldnames})"
+            f"(header: {len(reader.fieldnames)} cols)"
         )
 
     entries: list[LedgerEntry] = []
@@ -110,7 +110,9 @@ def parse_books_csv(
 
         row_id = g("row_id") or str(i - 1)
         if row_id in seen_ids:
-            raise BooksParseError(f"{source_file}:line {i}: duplicate row id {row_id}")
+            raise BooksParseError(
+                f"{source_file}:line {i}: duplicate row id {row_id!r}"
+            )
         seen_ids.add(row_id)
         try:
             entries.append(
