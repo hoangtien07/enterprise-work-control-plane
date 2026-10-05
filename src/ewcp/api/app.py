@@ -519,6 +519,28 @@ def create_app(
                 },
             )
             store.save_run(run)
+        # unreadable inputs are surfaced for a human call instead of
+        # silently counted out of the result — continue means the run
+        # stands with the files that did parse, fix pauses for a
+        # corrected upload
+        errs = list(getattr(pipeline, "ingest_errors", None) or [])
+        if errs:
+            store.save_decision(
+                HumanDecision(
+                    workrun_id=run.workrun_id,
+                    prompt=(
+                        f"{len(errs)} file không đọc được "
+                        f"({'; '.join(errs[:3])}"
+                        f"{'…' if len(errs) > 3 else ''}) "
+                        "— xử lý thế nào?"
+                    ),
+                    options=(
+                        "tiếp tục bỏ qua file lỗi",
+                        "dừng lại sửa file rồi chạy lại",
+                    ),
+                    kind="option_choice",
+                )
+            )
         if run.task.outcome_type == "dossier_check":
             _post_dossier_decisions(run, pipeline)
             return
@@ -846,6 +868,23 @@ def create_app(
                     },
                 )
                 store.save_run(run)
+                return _run_view(run)
+            if (
+                pending.kind == "option_choice"
+                and body.answer == "dừng lại sửa file rồi chạy lại"
+            ):
+                # ingest-error fix path: pause for corrected inputs —
+                # the slot dir is replaced wholesale on resume
+                run.mark_awaiting_input()
+                store.save_run(run)
+                store.save_decision(
+                    HumanDecision(
+                        workrun_id=workrun_id,
+                        prompt="Upload file đã sửa (zip và/hoặc csv)",
+                        options=("provided",),
+                        kind="missing_input",
+                    )
+                )
                 return _run_view(run)
             if (
                 pending.kind == "option_choice"
@@ -1256,6 +1295,38 @@ def create_app(
             "thread_id": thread_id,
             "runs": [_run_view(r) for r in runs],
         }
+
+    @app.get("/workruns/{workrun_id}/outcome")
+    def outcome_detail(workrun_id: str, request: Request):
+        """Structured outcome result for the studio pane: dossier
+        verdict+checks+documents or recon rows — read from the exported
+        result json so it survives restarts without a pipeline rebuild."""
+        run = _load_scoped(workrun_id, request)
+        name = (
+            "dossier_result.json"
+            if run.task.outcome_type == "dossier_check"
+            else "reconciliation.json"
+        )
+        out_parent = work_dir / run.task.task_id / "out"
+        run_id = (
+            Path(run.deliverables[0].uri).parent.name
+            if run.deliverables
+            else None
+        )
+        base = out_parent / run_id / name if run_id else None
+        if base is None or not base.is_file():
+            found = sorted(
+                out_parent.glob(f"*/{name}"),
+                key=lambda p: p.stat().st_mtime,
+            )
+            base = found[-1] if found else None
+        if base is None or not base.is_file():
+            raise HTTPException(404, "no outcome result for run")
+        try:
+            result = json.loads(base.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise HTTPException(500, f"outcome unreadable: {exc}")
+        return {"outcome_type": run.task.outcome_type, "result": result}
 
     @app.get("/workruns/{workrun_id}/evidence")
     def evidence(workrun_id: str, request: Request):

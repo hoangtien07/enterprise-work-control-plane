@@ -263,6 +263,25 @@ def test_dossier_check_e2e_sealed(client):
     assert ev["outcome_type"] == "dossier_check"
 
 
+def test_dossier_outcome_endpoint(client):
+    resp = client.post(
+        "/tasks",
+        data={
+            "intent": "kiểm tra hồ sơ chứng từ lô hàng",
+            "tenant_id": "demo",
+        },
+        files={"dossier_zip": ("d.zip", _dossier_zip(), "application/zip")},
+    )
+    wid = resp.json()["workrun_id"]
+    resp = client.get(f"/workruns/{wid}/outcome")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["outcome_type"] == "dossier_check"
+    assert body["result"]["verdict"] in ("pass", "fail")
+    assert body["result"]["rows"]
+    assert body["result"]["documents"]
+
+
 def test_dossier_missing_input_ask_back(client):
     resp = client.post(
         "/tasks",

@@ -15,9 +15,9 @@ from typing import Callable
 from ewcp.kernel.models import Deliverable, TaskRequest
 
 from .export.xlsx import export_exceptions, export_json, export_xlsx
-from .ingest.books import parse_books_csv
+from .ingest.books import BooksParseError, parse_books_csv
 from .ingest.pdf_parser import parse_pdf_text
-from .ingest.xml_parser import parse_invoice_xml
+from .ingest.xml_parser import InvoiceParseError, parse_invoice_xml
 from .model import Invoice, LedgerEntry
 from .recon.match import ReconResult, reconcile
 
@@ -86,19 +86,30 @@ class InvoiceReconPipeline:
             p for p in self.invoices_dir.iterdir()
             if p.is_file() and p.suffix.lower() in {".xml", ".pdf", ".txt"}
         )
+        # per-file quarantine: a corrupt document is reported, not
+        # allowed to kill the whole run — the caller decides whether
+        # the partial result is usable (error-depth ask-back)
         for p in (d for d in docs if d.suffix.lower() == ".xml"):
-            invoices.append(parse_invoice_xml(p))
+            try:
+                invoices.append(parse_invoice_xml(p))
+            except InvoiceParseError as exc:
+                self.ingest_errors.append(str(exc))
         for p in (d for d in docs if d.suffix.lower() != ".xml"):
-            sha = hashlib.sha256(p.read_bytes()).hexdigest()
-            if p.suffix.lower() == ".pdf":
-                from pypdf import PdfReader
+            try:
+                sha = hashlib.sha256(p.read_bytes()).hexdigest()
+                if p.suffix.lower() == ".pdf":
+                    from pypdf import PdfReader
 
-                text = "\n".join(
-                    pg.extract_text() or "" for pg in PdfReader(p).pages
-                )
-            else:
-                text = p.read_text()
-            doc = parse_pdf_text(text, p.name, sha)
+                    text = "\n".join(
+                        pg.extract_text() or ""
+                        for pg in PdfReader(p).pages
+                    )
+                else:
+                    text = p.read_text()
+                doc = parse_pdf_text(text, p.name, sha)
+            except Exception as exc:
+                self.ingest_errors.append(f"{p.name}: {exc}")
+                continue
             self.ingest_errors.extend(doc.errors)
             if doc.invoice is not None:
                 invoices.append(doc.invoice)
@@ -111,12 +122,18 @@ class InvoiceReconPipeline:
             self.input_hashes[i.source_file] = i.source_sha256
 
     def ingest_books(self) -> None:
-        self.books = [
-            e
-            for e in parse_books_csv(
+        try:
+            entries = parse_books_csv(
                 self.books_file, source_file=self.books_file.name
             )
-            if e.row_id not in self.exclude_sources
+        except BooksParseError as exc:
+            # unparseable ledger => every invoice reconciles as
+            # missing-book; still surfaced via ingest_errors for the
+            # fix-or-continue question rather than a hard 422
+            self.ingest_errors.append(str(exc))
+            entries = []
+        self.books = [
+            e for e in entries if e.row_id not in self.exclude_sources
         ]
         for e in self.books:
             self.input_hashes[f"book_row_{e.row_id}"] = e.source_sha256
