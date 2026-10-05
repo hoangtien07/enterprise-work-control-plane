@@ -6,7 +6,8 @@ Everything else: exception row — never silently dropped.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal
 from enum import Enum
@@ -66,12 +67,73 @@ def _days(d: str) -> int | None:
         return None
 
 
+_KY_YM = re.compile(r"(\d{4})-(\d{1,2})")       # 2025-09
+_KY_MY = re.compile(r"(\d{1,2})/(\d{4})")       # 09/2025
+
+
+def _parse_ky(ky: str) -> str | None:
+    """Normalize a kỳ value to 'YYYY-MM'; None when unparseable — a
+    malformed context value disables the check rather than flagging
+    every invoice."""
+    ky = ky.strip()
+    m = _KY_YM.fullmatch(ky)
+    if m:
+        return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}"
+    m = _KY_MY.fullmatch(ky)
+    if m:
+        return f"{int(m.group(2)):04d}-{int(m.group(1)):02d}"
+    return None
+
+
+def _context_flags(
+    inv: Invoice, expected_buyer_mst: str, ky: str
+) -> list[str]:
+    """Task-context checks the router collects but recon previously
+    ignored: the invoice must belong to this company (buyer MST) and
+    to this period (kỳ)."""
+    flags: list[str] = []
+    if expected_buyer_mst:
+        bm = inv.buyer.mst.strip()
+        if not bm:
+            flags.append(
+                "buyer MST missing on invoice — cannot verify against "
+                "mst_doanh_nghiep"
+            )
+        elif bm != expected_buyer_mst:
+            flags.append(
+                f"buyer MST {bm} != mst_doanh_nghiep {expected_buyer_mst}"
+            )
+    ky_norm = _parse_ky(ky) if ky else None
+    if ky_norm:
+        inv_ym = _ym(inv.date)
+        if inv_ym is None or inv_ym != ky_norm:
+            flags.append(
+                f"invoice date {inv.date or '?'} outside ky {ky_norm}"
+            )
+    return flags
+
+
+def _ym(d: str) -> str | None:
+    try:
+        y, m, _dd = (int(x) for x in d.split("-"))
+        return f"{y:04d}-{m:02d}"
+    except (ValueError, AttributeError):
+        return None
+
+
 def reconcile(
     invoices: list[Invoice],
     books: list[LedgerEntry],
     day_tol: int = 3,
+    expected_buyer_mst: str = "",
+    ky: str = "",
 ) -> ReconResult:
-    """Match invoices vs book entries. Duplicate book row_id = bad input."""
+    """Match invoices vs book entries. Duplicate book row_id = bad input.
+
+    `expected_buyer_mst`/`ky` come from the task context
+    (`mst_doanh_nghiep`, `kỳ`). A flagged invoice folds into
+    NEEDS_REVIEW when it would otherwise be MATCHED; rows already in a
+    failure status keep it and the reason is appended to `detail`."""
     book_ids = [e.row_id for e in books]
     if len(set(book_ids)) != len(book_ids):
         raise ValueError("books input has duplicate row_id — ambiguous primary")
@@ -165,5 +227,29 @@ def reconcile(
             result.rows.append(ReconRow(
                 ReconStatus.MISSING_INVOICE, rid, (rid,),
                 book_refs=(e.row_id,), detail="book entry without invoice"))
+
+    # task-context flags (buyer MST / kỳ) — opt-in: empty context values
+    # disable each check so headless runs behave exactly as before
+    if expected_buyer_mst.strip() or _parse_ky(ky):
+        inv_by_src = {i.source_file: i for i in invoices}
+        for i, row in enumerate(result.rows):
+            flags = [
+                f
+                for ref in row.invoice_refs
+                if (inv := inv_by_src.get(ref)) is not None
+                for f in _context_flags(
+                    inv, expected_buyer_mst.strip(), ky
+                )
+            ]
+            if not flags:
+                continue
+            why = "; ".join(dict.fromkeys(flags))
+            if row.status is ReconStatus.MATCHED:
+                result.rows[i] = replace(
+                    row, status=ReconStatus.NEEDS_REVIEW, detail=why
+                )
+            else:
+                detail = f"{row.detail}; flag: {why}" if row.detail else why
+                result.rows[i] = replace(row, detail=detail)
 
     return result
