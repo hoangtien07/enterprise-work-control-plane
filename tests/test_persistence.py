@@ -174,3 +174,25 @@ def test_pending_decisions_listable(tmp_path):
     pending = _store(tmp_path).list_pending_decisions("wr-1")
     assert len(pending) == 1
     assert pending[0].prompt == "a?"
+
+
+def test_decision_row_with_null_options_loads(tmp_path):
+    # rows written by older/other writers can carry JSON-null (or SQL NULL
+    # via older schemas) options — loading must not crash the run view
+    import sqlite3
+
+    store = _store(tmp_path)
+    store.save_decision(HumanDecision(workrun_id="wr-1", prompt="a?"))
+    conn = sqlite3.connect(tmp_path / "ewcp.db")
+    conn.execute(
+        "INSERT INTO decisions (decision_id, workrun_id, prompt,"
+        " options_json, status, created_at, kind)"
+        " VALUES ('d-null', 'wr-1', 'legacy?', 'null', 'pending', 1.0,"
+        " 'approval')"
+    )
+    conn.commit()
+    conn.close()
+
+    loaded = _store(tmp_path).load_decision("d-null")
+    assert loaded.options == ()
+    assert loaded.status.value == "pending"
