@@ -7,6 +7,7 @@ step exposes `deliverables` so the executor can declare them.
 from __future__ import annotations
 
 import hashlib
+import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,11 +16,22 @@ from typing import Callable
 from ewcp.kernel.models import Deliverable, TaskRequest
 
 from .export.xlsx import export_exceptions, export_json, export_xlsx
-from .ingest.books import BooksParseError, parse_books_csv
+from .ingest.books import parse_books_csv
 from .ingest.pdf_parser import parse_pdf_text
-from .ingest.xml_parser import InvoiceParseError, parse_invoice_xml
+from .ingest.xml_parser import parse_invoice_xml
 from .model import Invoice, LedgerEntry
 from .recon.match import ReconResult, reconcile
+
+_QUOTED = re.compile(r"'[^']*'")
+
+
+def _quarantine(errors: list[str], name: str, exc: Exception) -> None:
+    """Record a per-file failure for the user-facing ingest_errors list:
+    the filename and structural error stay, but quoted values are
+    stripped — raw cell contents from customer files never reach
+    prompts or run views."""
+    msg = _QUOTED.sub("'…'", str(exc))
+    errors.append(msg if msg.startswith(name) else f"{name}: {msg}")
 
 
 def _res(p: Path) -> str:
@@ -92,8 +104,8 @@ class InvoiceReconPipeline:
         for p in (d for d in docs if d.suffix.lower() == ".xml"):
             try:
                 invoices.append(parse_invoice_xml(p))
-            except InvoiceParseError as exc:
-                self.ingest_errors.append(str(exc))
+            except Exception as exc:  # untrusted input — quarantine, never abort
+                _quarantine(self.ingest_errors, p.name, exc)
         for p in (d for d in docs if d.suffix.lower() != ".xml"):
             try:
                 sha = hashlib.sha256(p.read_bytes()).hexdigest()
@@ -108,9 +120,11 @@ class InvoiceReconPipeline:
                     text = p.read_text()
                 doc = parse_pdf_text(text, p.name, sha)
             except Exception as exc:
-                self.ingest_errors.append(f"{p.name}: {exc}")
+                _quarantine(self.ingest_errors, p.name, exc)
                 continue
-            self.ingest_errors.extend(doc.errors)
+            self.ingest_errors.extend(
+                _QUOTED.sub("'…'", e) for e in doc.errors
+            )
             if doc.invoice is not None:
                 invoices.append(doc.invoice)
             else:
@@ -126,11 +140,11 @@ class InvoiceReconPipeline:
             entries = parse_books_csv(
                 self.books_file, source_file=self.books_file.name
             )
-        except BooksParseError as exc:
-            # unparseable ledger => every invoice reconciles as
-            # missing-book; still surfaced via ingest_errors for the
-            # fix-or-continue question rather than a hard 422
-            self.ingest_errors.append(str(exc))
+        except Exception as exc:
+            # unparseable ledger (bad rows, wrong encoding, …) => every
+            # invoice reconciles as missing-book; still surfaced via
+            # ingest_errors for the fix-or-continue question, never 422
+            _quarantine(self.ingest_errors, self.books_file.name, exc)
             entries = []
         self.books = [
             e for e in entries if e.row_id not in self.exclude_sources

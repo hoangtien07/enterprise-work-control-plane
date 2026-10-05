@@ -469,6 +469,74 @@ def test_outcome_endpoint_recon(client):
     assert body["result"]  # exported recon rows
 
 
+def test_outcome_requires_declared_deliverable(client, store_dir):
+    # no directory-scan fallback: a run whose record declares no matching
+    # deliverable must 404 even though the export file exists under out/
+    wid = _sealed_run(client)
+    store = SqliteStore(store_dir / "runs.db")
+    run = store.load_run(wid)
+    run.deliverables = ()
+    store.save_run(run)
+    resp = client.get(f"/workruns/{wid}/outcome")
+    assert resp.status_code == 404
+
+
+def test_ingest_error_nonnumeric_amount_quarantined(client):
+    # Decimal('abc') raises InvalidOperation outside InvoiceParseError —
+    # still one bad file, not a dead run
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        xml = (FIX / "invoices" / "inv_001.xml").read_text().replace(
+            "<ThanhTien>1000000</ThanhTien>", "<ThanhTien>abc</ThanhTien>"
+        )
+        z.writestr("bad_amount.xml", xml)
+        z.writestr(
+            "inv_002.xml",
+            (FIX / "invoices" / "inv_002.xml").read_bytes(),
+        )
+    resp = _post_task(
+        client,
+        intent="đối soát hóa đơn",
+        files={
+            "invoices_zip": (
+                "invoices.zip", buf.getvalue(), "application/zip"
+            ),
+            "books": (
+                "misa_export.csv",
+                (FIX / "books" / "misa_export.csv").read_bytes(),
+                "text/csv",
+            ),
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "candidate_complete"
+    assert any("bad_amount.xml" in e for e in body["ingest_errors"])
+
+
+def test_ingest_error_undecodable_books_quarantined(client):
+    # non-UTF-8 ledger raises UnicodeDecodeError outside BooksParseError —
+    # quarantine + fix-or-continue question, not a dead run
+    resp = _post_task(
+        client,
+        intent="đối soát hóa đơn",
+        files={
+            "invoices_zip": (
+                "invoices.zip", _zip_of(FIX / "invoices"),
+                "application/zip",
+            ),
+            "books": (
+                "misa_export.csv", b"\xff\xfe ma s\xf4,5000", "text/csv"
+            ),
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "candidate_complete"
+    assert any("books.csv" in e for e in body["ingest_errors"])
+    assert any(q["kind"] == "option_choice" for q in body["pending_questions"])
+
+
 # -- router ------------------------------------------------------------------
 
 def test_router_keyword():

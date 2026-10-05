@@ -1299,33 +1299,35 @@ def create_app(
     @app.get("/workruns/{workrun_id}/outcome")
     def outcome_detail(workrun_id: str, request: Request):
         """Structured outcome result for the studio pane: dossier
-        verdict+checks+documents or recon rows — read from the exported
-        result json so it survives restarts without a pipeline rebuild."""
+        verdict+checks+documents or recon rows — served only through the
+        run's DECLARED deliverables (never a directory scan), inside the
+        work boundary."""
         run = _load_scoped(workrun_id, request)
-        name = (
-            "dossier_result.json"
-            if run.task.outcome_type == "dossier_check"
-            else "reconciliation.json"
-        )
-        out_parent = work_dir / run.task.task_id / "out"
-        run_id = (
-            Path(run.deliverables[0].uri).parent.name
-            if run.deliverables
-            else None
-        )
-        base = out_parent / run_id / name if run_id else None
-        if base is None or not base.is_file():
-            found = sorted(
-                out_parent.glob(f"*/{name}"),
-                key=lambda p: p.stat().st_mtime,
-            )
-            base = found[-1] if found else None
-        if base is None or not base.is_file():
+        want = {
+            "dossier_check": "dossier_result.json",
+            "invoice_recon": "reconciliation.json",
+        }.get(run.task.outcome_type)
+        d = next(
+            (
+                x
+                for x in run.deliverables
+                if x.uri and Path(x.uri).name == want
+            ),
+            None,
+        ) if want else None
+        if d is None:
             raise HTTPException(404, "no outcome result for run")
+        p = Path(d.uri).resolve()
         try:
-            result = json.loads(base.read_text())
-        except (OSError, json.JSONDecodeError) as exc:
-            raise HTTPException(500, f"outcome unreadable: {exc}")
+            p.relative_to(work_dir.resolve())
+        except ValueError:
+            raise HTTPException(403, "outcome outside work boundary")
+        if not p.is_file():
+            raise HTTPException(404, "outcome file missing")
+        try:
+            result = json.loads(p.read_text())
+        except (OSError, json.JSONDecodeError):
+            raise HTTPException(500, "outcome unreadable")
         return {"outcome_type": run.task.outcome_type, "result": result}
 
     @app.get("/workruns/{workrun_id}/evidence")
