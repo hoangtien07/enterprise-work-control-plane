@@ -7,6 +7,7 @@ Endpoints:
   GET    /workruns/{id}              run status + deliverables + ingest errors
   GET    /workruns/{id}/deliverables/{did}  download a produced artifact
   POST   /workruns/{id}/decisions    human approval -> close -> manifest
+  GET    /metrics/summary            P1.5 telemetry: involvement x in-lane
   GET    /workruns/{id}/manifest     sealed manifest once VERIFIED
   GET    /workruns/{id}/evidence     evidence export (manifest + digests)
   GET    /workruns/{id}/evidence.zip evidence + deliverables as one zip
@@ -41,13 +42,15 @@ import logging
 import os
 import shutil
 import time
+import unicodedata
 import zipfile
+from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -143,6 +146,14 @@ def _approval_check(decision: HumanDecision) -> StateCheck:
     )
 
 
+def _intent_hash(intent: str) -> str:
+    """sha256[:16] of the normalized intent — per-intent demand
+    telemetry without persisting the raw text (PII-free). NFC +
+    lowercase so rephrasing case/diacritic variants group together."""
+    norm = unicodedata.normalize("NFC", intent.strip().lower())
+    return hashlib.sha256(norm.encode()).hexdigest()[:16]
+
+
 def _tenant_keys_from_env() -> dict[str, str]:
     """`EWCP_TENANT_KEYS` as JSON {"api_key": "tenant_id"} or a
     comma-separated "key:tenant" list."""
@@ -170,6 +181,8 @@ def create_app(
     max_unpacked_bytes: int = 200 * 1024 * 1024,
     retention_days: int | None = None,
     idempotency_ttl_s: float = 24 * 3600,
+    clarify_ttl_s: float | None = None,
+    abandoned_ttl_s: float | None = None,
     require_auth: bool | None = None,
     llm_api_key: str | None = None,
     llm_model: str = "gemini-3.5-flash",
@@ -194,6 +207,17 @@ def create_app(
         )
     if retention_days is None:
         retention_days = int(os.environ.get("EWCP_RETENTION_DAYS", "30"))
+    if clarify_ttl_s is None:
+        # a clarify with no routed follow-up inside this window counts
+        # as a conversion fail (dead) at read time
+        clarify_ttl_s = float(
+            os.environ.get("EWCP_CLARIFY_TTL_S", str(24 * 3600))
+        )
+    if abandoned_ttl_s is None:
+        # a governed run untouched past this window counts as abandoned
+        abandoned_ttl_s = float(
+            os.environ.get("EWCP_ABANDONED_TTL_S", str(24 * 3600))
+        )
 
     # HMAC key sealing manifests: without it /verify can only prove file
     # integrity, not that this service produced the manifest. Deploys
@@ -241,7 +265,8 @@ def create_app(
         # last process took down with it — fail them before serving, so
         # the UI shows a terminal state instead of an infinite spinner.
         # Paused statuses resume via decisions/inputs — left untouched.
-        engine.reconcile_interrupted()
+        for r in engine.reconcile_interrupted():
+            _record_run_resolution(r, "failed")
         yield
 
     app = FastAPI(title="EWCP intake", version="0.2", lifespan=_lifespan)
@@ -316,6 +341,74 @@ def create_app(
         p = _summary_path(task_id)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(summary, ensure_ascii=False))
+
+    # -- P1.5 telemetry: emit-only events feeding GET /metrics/summary --
+
+    def _record_clarify(tenant: str, intent_hash: str, via: str) -> None:
+        """An intake that fell through to clarify. The previous open
+        clarify (still inside its answer window) resolves as
+        'reclarified' — its follow-up failed to route too."""
+        prev = store.open_clarify_intake(
+            tenant, time.time() - clarify_ttl_s
+        )
+        store.save_metric_event(
+            tenant,
+            "intake",
+            intent_hash=intent_hash,
+            route_via=via,
+            outcome=None,
+        )
+        if prev is not None:
+            store.save_metric_event(
+                tenant,
+                "clarify",
+                resolution="reclarified",
+                intent_hash=prev[1],
+                detail={"intake_id": prev[0]},
+            )
+
+    def _record_routed(
+        tenant: str,
+        intent_hash: str,
+        via: str,
+        outcome: str,
+        workrun_id: str,
+    ) -> None:
+        """An intake that routed into a governed lane — resolving any
+        open clarify as 'converted' (the follow-up found its lane)."""
+        prev = store.open_clarify_intake(
+            tenant, time.time() - clarify_ttl_s
+        )
+        store.save_metric_event(
+            tenant,
+            "intake",
+            intent_hash=intent_hash,
+            route_via=via,
+            outcome=outcome,
+            workrun_id=workrun_id,
+        )
+        if prev is not None:
+            store.save_metric_event(
+                tenant,
+                "clarify",
+                resolution="converted",
+                intent_hash=prev[1],
+                outcome=outcome,
+                workrun_id=workrun_id,
+                detail={"intake_id": prev[0]},
+            )
+
+    def _record_run_resolution(
+        run: WorkRun, resolution: str, detail: dict | None = None
+    ) -> None:
+        store.save_metric_event(
+            run.task.tenant_id,
+            "run",
+            workrun_id=run.workrun_id,
+            outcome=run.task.outcome_type,
+            resolution=resolution,
+            detail=detail,
+        )
 
     _STEP_LABELS = {
         "received": "Đã nhận yêu cầu",
@@ -569,15 +662,34 @@ def create_app(
     ) -> tuple[WorkRun, object]:
         pipeline = _pipeline_for(task)
         req_engine = _engine_for(task, pipeline)
-        run = req_engine.run(
-            task, ExecutionStrategy.DETERMINISTIC, workrun_id=workrun_id
-        )
+        try:
+            run = req_engine.run(
+                task, ExecutionStrategy.DETERMINISTIC,
+                workrun_id=workrun_id,
+            )
+        except Exception:
+            # the engine already persisted the run FAILED — count it
+            wid = workrun_id
+            if wid is None and req_engine.runs():
+                wid = req_engine.runs()[-1].workrun_id
+            store.save_metric_event(
+                task.tenant_id,
+                "run",
+                workrun_id=wid,
+                outcome=task.outcome_type,
+                resolution="failed",
+            )
+            raise
         return run, pipeline
 
     def _sync_resume(run: WorkRun) -> tuple[WorkRun, object]:
         pipeline = _pipeline_for(run.task)
         req_engine = _engine_for(run.task, pipeline)
-        req_engine.resume(run, ExecutionStrategy.DETERMINISTIC)
+        try:
+            req_engine.resume(run, ExecutionStrategy.DETERMINISTIC)
+        except Exception:
+            _record_run_resolution(run, "failed")
+            raise
         return run, pipeline
 
     def _post_run_decisions(
@@ -835,6 +947,152 @@ def create_app(
     def get_run(workrun_id: str, request: Request):
         return _run_view(_load_scoped(workrun_id, request))
 
+    @app.get("/metrics/summary")
+    def metrics_summary(
+        request: Request,
+        days: int = Query(30, ge=1, le=365),
+        tenant_id: str | None = None,
+    ):
+        """P1.5 telemetry (breadth-council ROUND2) — raw counts behind
+            governed_resolution_rate = involvement_rate x in_lane_success
+        plus diagnostics: clarify conversion, per-intent unmapped
+        ranking, misroute signals. Tenant-scoped like every other read;
+        no dashboard, just numbers in a ?days=N window.
+
+        Definitions (pinned by tests/test_intake_metrics.py):
+        - intake: every POST /tasks reaching the router. clarify =
+          fall-through (outcome NULL). involvement_rate = routed/total.
+        - clarify: converted = follow-up intake routed inside the TTL;
+          reclarified = follow-up fell through again; dead = no
+          follow-up inside clarify_ttl_s; pending = still open.
+        - runs: per-run latest class — sealed_approved (VERIFIED),
+          rejected / resubmit (latest approval decision), failed,
+          cancelled, abandoned (untouched past abandoned_ttl_s), open.
+          in_lane_success = sealed_approved / runs-in-window.
+        - decision_events: approval decisions by answer in the window
+          (misroute signals — reject/request_changes after a candidate).
+        """
+        tenant = _auth_tenant(request) or tenant_id
+        if not tenant:
+            raise HTTPException(
+                422, "tenant_id required when no api keys are configured"
+            )
+        now = time.time()
+        since = now - days * 86400
+
+        intakes = store.list_metric_events(
+            tenant, kind="intake", since_ts=since
+        )
+        clarify_rows = [e for e in intakes if e["outcome"] is None]
+        res_map = store.clarify_resolutions(tenant)
+        clar = {
+            "opened": len(clarify_rows),
+            "converted": 0,
+            "reclarified": 0,
+            "dead": 0,
+            "pending": 0,
+        }
+        for e in clarify_rows:
+            res = res_map.get(e["id"])
+            if res == "converted":
+                clar["converted"] += 1
+            elif res == "reclarified":
+                clar["reclarified"] += 1
+            elif e["ts"] < now - clarify_ttl_s:
+                clar["dead"] += 1
+            else:
+                clar["pending"] += 1
+        clar_done = clar["converted"] + clar["reclarified"] + clar["dead"]
+        clar["conversion_rate"] = (
+            clar["converted"] / clar_done if clar_done else None
+        )
+
+        run_rows = store.runs_created_since(tenant, since)
+        runs = {
+            k: 0
+            for k in (
+                "sealed_approved", "rejected", "resubmit", "failed",
+                "cancelled", "abandoned", "open",
+            )
+        }
+        decision_events: dict[str, int] = {
+            "approve": 0, "reject": 0, "request_changes": 0,
+        }
+        for wid, status, _created, updated in run_rows:
+            decided = [
+                d
+                for d in store.list_decisions(wid)
+                if d.kind == "approval"
+                and d.status is DecisionStatus.DECIDED
+            ]
+            for d in decided:
+                if (
+                    d.decided_at is not None
+                    and d.decided_at >= since
+                    and d.answer in decision_events
+                ):
+                    decision_events[d.answer] += 1
+            if status == TaskStatus.VERIFIED.value:
+                runs["sealed_approved"] += 1
+            elif status == TaskStatus.FAILED.value:
+                runs["failed"] += 1
+            elif status == TaskStatus.CANCELLED.value:
+                runs["cancelled"] += 1
+            else:
+                latest = decided[-1].answer if decided else None
+                if latest == "reject":
+                    runs["rejected"] += 1
+                elif latest == "request_changes":
+                    runs["resubmit"] += 1
+                elif updated < now - abandoned_ttl_s:
+                    runs["abandoned"] += 1
+                else:
+                    runs["open"] += 1
+
+        involvement = (
+            (len(intakes) - len(clarify_rows)) / len(intakes)
+            if intakes
+            else None
+        )
+        in_lane = (
+            runs["sealed_approved"] / len(run_rows) if run_rows else None
+        )
+        return {
+            "tenant_id": tenant,
+            "window_days": days,
+            "generated_at": now,
+            "since_ts": since,
+            "clarify_ttl_s": clarify_ttl_s,
+            "abandoned_ttl_s": abandoned_ttl_s,
+            "intake": {
+                "total": len(intakes),
+                "routed": len(intakes) - len(clarify_rows),
+                "clarify": len(clarify_rows),
+                "involvement_rate": involvement,
+                "by_via": dict(
+                    Counter(e["route_via"] for e in intakes)
+                ),
+                "top_unmapped_intents": [
+                    {"intent_hash": h, "count": n}
+                    for h, n in Counter(
+                        e["intent_hash"] for e in clarify_rows
+                    ).most_common(10)
+                ],
+            },
+            "clarify": clar,
+            "runs": {
+                "total": len(run_rows),
+                **runs,
+                "decision_events": decision_events,
+                "in_lane_success": in_lane,
+            },
+            "governed_resolution_rate": (
+                involvement * in_lane
+                if involvement is not None and in_lane is not None
+                else None
+            ),
+        }
+
     @app.get("/workruns/{workrun_id}/deliverables/{deliverable_id}")
     def get_deliverable(
         workrun_id: str, deliverable_id: str, request: Request
@@ -1011,9 +1269,12 @@ def create_app(
                     kind="missing_input",
                 )
             )
+            _record_run_resolution(run, "resubmit")
             return _run_view(run)
         if body.answer != "approve":
-            # rejected: run stays candidate, decision recorded
+            # rejected: run stays candidate, decision recorded — and a
+            # misroute signal (candidate rejected = deliverable refused)
+            _record_run_resolution(run, "rejected")
             return {**_run_view(run), "decision": decision.status.value}
         pipeline = app.state.pipelines.get(
             workrun_id
@@ -1033,6 +1294,7 @@ def create_app(
             manifest = engine.close(run, checks)
         except Exception as exc:
             raise HTTPException(422, f"close failed: {exc}")
+        _record_run_resolution(run, "sealed_approved")
         out = _run_view(run)
         out["manifest_hash"] = manifest.manifest_hash
         return out
@@ -1084,6 +1346,7 @@ def create_app(
         intent = str(form.get("intent") or "").strip()
         if not intent:
             raise HTTPException(422, "intent is empty")
+        intent_h = _intent_hash(intent)
         idem_key = (request.headers.get("idempotency-key") or "").strip()
         if len(idem_key) > 255:
             raise HTTPException(
@@ -1099,6 +1362,14 @@ def create_app(
                 except Exception:
                     run = None  # stale key — run deleted under it
                 if run is not None:
+                    store.save_metric_event(
+                        tenant,
+                        "intake",
+                        intent_hash=intent_h,
+                        route_via="idempotent_replay",
+                        outcome=run.task.outcome_type,
+                        workrun_id=wid,
+                    )
                     return JSONResponse(
                         _run_view(run),
                         headers={"Idempotent-Replay": "true"},
@@ -1121,6 +1392,7 @@ def create_app(
             # budget exhausted / provider down — degrade to keyword
             routed = route_intent(intent, outcomes)
         if routed.outcome_type is None:
+            _record_clarify(tenant, intent_h, routed.via)
             return {
                 "status": "clarify",
                 "clarify_question": routed.clarify_question
@@ -1166,10 +1438,22 @@ def create_app(
                 tenant, idem_key, run, idempotency_ttl_s
             )
             if claimed_wid != run.workrun_id:
+                store.save_metric_event(
+                    tenant,
+                    "intake",
+                    intent_hash=intent_h,
+                    route_via="idempotent_replay",
+                    outcome=routed.outcome_type,
+                    workrun_id=claimed_wid,
+                )
                 return JSONResponse(
                     _run_view(store.load_run(claimed_wid)),
                     headers={"Idempotent-Replay": "true"},
                 )
+        _record_routed(
+            tenant, intent_h, routed.via, routed.outcome_type,
+            run.workrun_id,
+        )
 
         # persist whatever was already supplied, whether or not the run
         # can start yet: a partial upload must still be on disk when the

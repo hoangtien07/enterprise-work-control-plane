@@ -53,7 +53,8 @@ CREATE TABLE IF NOT EXISTS workruns (
     status TEXT NOT NULL,
     receipt_json TEXT,
     deliverables_json TEXT,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    created_at REAL
 );
 CREATE TABLE IF NOT EXISTS bundles (
     workrun_id TEXT PRIMARY KEY,
@@ -100,6 +101,20 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     created_at REAL NOT NULL,
     PRIMARY KEY (tenant_id, idem_key)
 );
+CREATE TABLE IF NOT EXISTS metric_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ts REAL NOT NULL,
+    intent_hash TEXT,
+    route_via TEXT,
+    outcome TEXT,
+    workrun_id TEXT,
+    resolution TEXT,
+    detail_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_metric_events_tenant_kind_ts
+    ON metric_events(tenant_id, kind, ts);
 """
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -238,6 +253,22 @@ class SqliteStore:
             self._conn.execute(
                 "ALTER TABLE manifests ADD COLUMN deliverables_json TEXT"
             )
+        # migration: workruns.created_at — first-persist time, the bucket
+        # key for metrics windows (updated_at tracks activity instead).
+        # Existing rows backfill from updated_at.
+        workrun_cols = {
+            r[1] for r in self._conn.execute(
+                "PRAGMA table_info(workruns)"
+            )
+        }
+        if "created_at" not in workrun_cols:
+            self._conn.execute(
+                "ALTER TABLE workruns ADD COLUMN created_at REAL"
+            )
+            self._conn.execute(
+                "UPDATE workruns SET created_at=updated_at"
+                " WHERE created_at IS NULL"
+            )
         self._lock = threading.Lock()
 
     def close(self) -> None:
@@ -252,11 +283,21 @@ class SqliteStore:
     def _save_run_rows(self, run: WorkRun) -> None:
         """save_run without the lock/tx wrapper — for callers already
         inside `with self._lock, self._conn` composing one transaction."""
+        # UPSERT (not REPLACE) so a re-save keeps the row's first-persist
+        # time in created_at — REPLACE would delete+insert and lose it.
+        now = time.time()
         self._conn.execute(
-            "INSERT OR REPLACE INTO workruns"
+            "INSERT INTO workruns"
             " (workrun_id, tenant_id, task_json, status, receipt_json,"
-            "  deliverables_json, updated_at)"
-            " VALUES (?,?,?,?,?,?,?)",
+            "  deliverables_json, updated_at, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(workrun_id) DO UPDATE SET"
+            " tenant_id=excluded.tenant_id,"
+            " task_json=excluded.task_json,"
+            " status=excluded.status,"
+            " receipt_json=excluded.receipt_json,"
+            " deliverables_json=excluded.deliverables_json,"
+            " updated_at=excluded.updated_at",
             (
                 run.workrun_id,
                 run.task.tenant_id,
@@ -264,7 +305,8 @@ class SqliteStore:
                 run.status.value,
                 _receipt_to_json(run.receipt),
                 _deliverables_to_json(run.deliverables),
-                time.time(),
+                now,
+                now,
             ),
         )
         self._conn.execute(
@@ -596,10 +638,143 @@ class SqliteStore:
             )
         ]
 
+    # --- Metric events (P1.5 telemetry) ---
+    #
+    # Append-only counters feeding governed_resolution_rate
+    # (involvement_rate x in_lane_success, breadth-council ROUND2).
+    # kind:  "intake"  — one row per POST /tasks reaching the router
+    #                   (outcome NULL = fell through to clarify)
+    #        "clarify" — a clarify turn resolved: "converted" (the
+    #                   follow-up routed) or "reclarified" (it fell
+    #                   through again); a clarify unanswered past its
+    #                   TTL is dead — computed at read, never written.
+    #        "run"     — run resolution: "sealed_approved" | "rejected"
+    #                   | "resubmit" | "failed" ("abandoned" is an
+    #                   age-derived state, also read-computed).
+    # Rows carry hashes/ids only — intent text never lands here (PII).
+
+    def save_metric_event(
+        self,
+        tenant_id: str,
+        kind: str,
+        *,
+        intent_hash: str | None = None,
+        route_via: str | None = None,
+        outcome: str | None = None,
+        workrun_id: str | None = None,
+        resolution: str | None = None,
+        detail: dict | None = None,
+        ts: float | None = None,
+    ) -> None:
+        """Append one telemetry row. `detail` must be small structured
+        data (ids/flags) — never free text."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO metric_events"
+                " (tenant_id, kind, ts, intent_hash, route_via, outcome,"
+                "  workrun_id, resolution, detail_json)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    tenant_id,
+                    kind,
+                    time.time() if ts is None else ts,
+                    intent_hash,
+                    route_via,
+                    outcome,
+                    workrun_id,
+                    resolution,
+                    json.dumps(detail, sort_keys=True)
+                    if detail is not None
+                    else None,
+                ),
+            )
+
+    def list_metric_events(
+        self,
+        tenant_id: str,
+        *,
+        kind: str | None = None,
+        since_ts: float | None = None,
+    ) -> list[dict]:
+        """Tenant-partitioned event stream, oldest first."""
+        sql = (
+            "SELECT id, kind, ts, intent_hash, route_via, outcome,"
+            " workrun_id, resolution, detail_json"
+            " FROM metric_events WHERE tenant_id=?"
+        )
+        params: list[Any] = [tenant_id]
+        if kind is not None:
+            sql += " AND kind=?"
+            params.append(kind)
+        if since_ts is not None:
+            sql += " AND ts>=?"
+            params.append(since_ts)
+        sql += " ORDER BY id"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        cols = (
+            "id", "kind", "ts", "intent_hash", "route_via", "outcome",
+            "workrun_id", "resolution", "detail_json",
+        )
+        return [dict(zip(cols, r)) for r in rows]
+
+    def open_clarify_intake(
+        self, tenant_id: str, min_ts: float
+    ) -> tuple[int, str | None] | None:
+        """The tenant's newest UNRESOLVED clarify intake still inside
+        its answer window (ts >= min_ts), as (event_id, intent_hash).
+
+        "Unresolved" = no 'clarify' event references it via
+        detail.intake_id. At most one is open at a time: every intake
+        resolves the previous open clarify before it can open another.
+        """
+        with self._lock:
+            return self._conn.execute(
+                "SELECT e.id, e.intent_hash FROM metric_events e"
+                " WHERE e.tenant_id=? AND e.kind='intake'"
+                " AND e.outcome IS NULL AND e.ts>=?"
+                " AND NOT EXISTS ("
+                "   SELECT 1 FROM metric_events r"
+                "   WHERE r.tenant_id=e.tenant_id AND r.kind='clarify'"
+                "   AND json_extract(r.detail_json,'$.intake_id')=e.id"
+                " )"
+                " ORDER BY e.id DESC LIMIT 1",
+                (tenant_id, min_ts),
+            ).fetchone()
+
+    def clarify_resolutions(self, tenant_id: str) -> dict[int, str]:
+        """{intake_event_id: resolution} — which clarify intakes are
+        resolved and how ('converted' | 'reclarified')."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT json_extract(detail_json,'$.intake_id'),"
+                " resolution FROM metric_events"
+                " WHERE tenant_id=? AND kind='clarify'",
+                (tenant_id,),
+            ).fetchall()
+        return {i: r for i, r in rows if i is not None}
+
+    def runs_created_since(
+        self, tenant_id: str, since_ts: float
+    ) -> list[tuple[str, str, float, float]]:
+        """(workrun_id, status, created_at, updated_at) for tenant runs
+        created inside the metrics window — created_at is the bucket
+        key so a stale run still counts in the window it entered."""
+        with self._lock:
+            return self._conn.execute(
+                "SELECT workrun_id, status, created_at, updated_at"
+                " FROM workruns WHERE tenant_id=? AND created_at>=?"
+                " ORDER BY created_at",
+                (tenant_id, since_ts),
+            ).fetchall()
+
     def delete_run(self, workrun_id: str) -> None:
         """Remove a run and every dependent row (retention/delete).
 
-        Tenant scoping is the caller's job — this deletes by id only."""
+        Tenant scoping is the caller's job — this deletes by id only.
+        metric_events rows deliberately survive: they hold hashes and
+        ids (no PII) and are the telemetry history retention is not
+        meant to rewrite."""
         with self._lock, self._conn:
             for table in (
                 "workruns", "attempts", "bundles", "manifests",
