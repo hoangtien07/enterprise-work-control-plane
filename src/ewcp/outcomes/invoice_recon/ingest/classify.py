@@ -28,10 +28,17 @@ def classify(text: str) -> DocType:
         return DocType.DEBIT_NOTE
     if "TỜ KHAI" in t or ("HẢI QUAN" in t and "NGƯỜI NHẬP KHẩU" in t):
         return DocType.CUSTOMS_DECL
+    # a document whose own title is the arrival notice stays an arrival
+    # notice even when it cites the bill of lading it covers
+    arrival_title = (
+        "ARRIVAL NOTICE" in t
+        or "GIẤY BÁO HÀNG ĐẾN" in text
+        or "THÔNG BÁO HÀNG ĐẾN" in text
+    )
     # sea-freight transport doc — checked before ARRIVAL (a B/L's own
     # boilerplate can mention arrival) and before MANIFEST (a
     # non-negotiable B/L also carries the "NOT NEGOTIABLE" marker)
-    if (
+    if not arrival_title and (
         "BILL OF LADING" in t
         or "SEA WAYBILL" in t
         or "VẬN ĐƠN ĐƯỜNG BIỂN" in text

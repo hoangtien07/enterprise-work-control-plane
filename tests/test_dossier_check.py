@@ -785,3 +785,26 @@ def test_bl_line_item_packages_do_not_override_total():
         DocType.BILL_OF_LADING,
     )
     assert f["pieces"] == "7"
+
+
+def test_arrival_notice_citing_bl_still_arrival():
+    """A sea arrival notice that names the B/L it covers must not
+    classify as the transport doc itself."""
+    text = (
+        "GIẤY BÁO HÀNG ĐẾN/ARRIVAL NOTICE\n"
+        "Please present BILL OF LADING SAMP26040001 when picking up.\n"
+        "LÔ HÀNG NHẬP\n"
+    )
+    assert classify(text) is DocType.ARRIVAL_NOTICE
+
+
+def test_bl_subtotal_packages_does_not_win():
+    from ewcp.outcomes.dossier_check.ingest.extract import extract_fields
+
+    f = extract_fields(
+        "BILL OF LADING\nB/L NO: X1\n"
+        "Subtotal Packages: 3\n"
+        "Total Packages: 7\n",
+        DocType.BILL_OF_LADING,
+    )
+    assert f["pieces"] == "7"
