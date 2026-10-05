@@ -423,7 +423,7 @@ class SqliteStore:
             decision_id=row[0],
             workrun_id=row[1],
             prompt=row[2],
-            options=tuple(json.loads(row[3])),
+            options=tuple(json.loads(row[3] or "[]") or ()),
             status=DecisionStatus(row[4]),
             decided_by=row[5],
             answer=row[6],
