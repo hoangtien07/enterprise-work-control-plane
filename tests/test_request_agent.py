@@ -372,6 +372,103 @@ def test_verify_legacy_manifest_tamper_not_missing(client):
     assert bad["got_sha256"] == hashlib.sha256(tampered).hexdigest()
 
 
+# -- ingest-error ask-back ----------------------------------------------------
+
+def test_ingest_error_offers_fix_or_continue(client):
+    """A zip mixing good and corrupt docs opens a fix-or-continue
+    question instead of silently dropping the bad file."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        first = sorted((FIX / "invoices").glob("*.xml"))[0]
+        z.write(first, first.name)
+        z.writestr("broken.xml", b"<invoice><unclosed")
+    resp = _post_task(
+        client,
+        intent="đối soát hóa đơn",
+        files={
+            "invoices_zip": ("inv.zip", buf.getvalue(), "application/zip"),
+            "books": (
+                "misa_export.csv",
+                (FIX / "books" / "misa_export.csv").read_bytes(),
+                "text/csv",
+            ),
+        },
+    )
+    body = resp.json()
+    assert body["status"] == "candidate_complete"
+    wid = body["workrun_id"]
+    assert body["ingest_errors"]
+    q = next(
+        q
+        for q in body["pending_questions"]
+        if "tiếp tục bỏ qua file lỗi" in q["options"]
+    )
+    # fix path pauses the run for a corrected upload
+    resp = client.post(
+        f"/workruns/{wid}/decisions",
+        json={
+            "decided_by": "kt@x.vn",
+            "answer": "dừng lại sửa file rồi chạy lại",
+            "decision_id": q["decision_id"],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "awaiting_input"
+    assert any(
+        qq["kind"] == "missing_input" for qq in body["pending_questions"]
+    )
+
+
+def test_ingest_error_continue_records_answer(client):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        first = sorted((FIX / "invoices").glob("*.xml"))[0]
+        z.write(first, first.name)
+        z.writestr("broken.xml", b"not xml at all")
+    resp = _post_task(
+        client,
+        intent="đối soát hóa đơn",
+        files={
+            "invoices_zip": ("inv.zip", buf.getvalue(), "application/zip"),
+            "books": (
+                "misa_export.csv",
+                (FIX / "books" / "misa_export.csv").read_bytes(),
+                "text/csv",
+            ),
+        },
+    )
+    body = resp.json()
+    wid = body["workrun_id"]
+    q = next(
+        q
+        for q in body["pending_questions"]
+        if "tiếp tục bỏ qua file lỗi" in q["options"]
+    )
+    resp = client.post(
+        f"/workruns/{wid}/decisions",
+        json={
+            "decided_by": "kt@x.vn",
+            "answer": "tiếp tục bỏ qua file lỗi",
+            "decision_id": q["decision_id"],
+        },
+    )
+    assert resp.status_code == 200
+    # answered and still a candidate — no rerun, no input pause
+    assert resp.json()["status"] == "candidate_complete"
+
+
+# -- outcome detail -----------------------------------------------------------
+
+def test_outcome_endpoint_recon(client):
+    wid = _sealed_run(client)
+    resp = client.get(f"/workruns/{wid}/outcome")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["outcome_type"] == "invoice_recon"
+    assert body["result"]  # exported recon rows
+
+
 # -- router ------------------------------------------------------------------
 
 def test_router_keyword():
@@ -530,12 +627,16 @@ def test_reject_still_blocks_approve(client):
     assert resp.status_code == 409
 
 
-def test_pipeline_error_sanitized(client):
-    """422 on pipeline failure carries the exception type only — never
-    filenames or field values from the uploaded data."""
+def test_ingest_error_sanitized(client):
+    """Quarantined ingest errors echo the uploader's own filename (needed
+    for the fix-or-continue question) but must not leak file CONTENT —
+    error text is user-facing, so parse detail stays structural."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
-        z.writestr("evil_secret_name.xml", "<broken")
+        z.writestr(
+            "evil_secret_name.xml",
+            "<broken>SECRET_CELL_VALUE_42",
+        )
     resp = _post_task(
         client,
         intent="đối soát hóa đơn",
@@ -544,10 +645,12 @@ def test_pipeline_error_sanitized(client):
             "books": _uploads()["books"],
         },
     )
-    assert resp.status_code == 422
-    detail = resp.json()["detail"]
-    assert "evil_secret_name.xml" not in detail
-    assert "<broken" not in detail
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ingest_errors"]
+    text = " ".join(body["ingest_errors"])
+    assert "evil_secret_name.xml" in text  # which file failed = feature
+    assert "SECRET_CELL_VALUE_42" not in text  # not the content
 
 
 # -- seal: manifest authenticity ----------------------------------------------
