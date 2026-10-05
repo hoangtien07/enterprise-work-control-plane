@@ -324,6 +324,10 @@ def test_verify_pass_and_tamper_fail(client):
         if a["deliverable_id"] == dl[0]["deliverable_id"]
     )
     assert bad["ok"] is False
+    # name-match found the file — wrong digest reads as tampered,
+    # not as "chưa upload"
+    assert bad["missing"] is False
+    assert bad["got_sha256"] == hashlib.sha256(tampered).hexdigest()
 
 
 # -- router ------------------------------------------------------------------

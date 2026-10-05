@@ -12,6 +12,7 @@ import hmac
 import json
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 
 from .errors import VerificationFailed
 
@@ -94,6 +95,10 @@ class VerificationManifest:
                 or d["deliverable_id"],
                 "kind": getattr(d, "kind", None) or d["kind"],
                 "sha256": getattr(d, "sha256", None) or d["sha256"],
+                # name pins the verify display: name-match + sha-mismatch
+                # reads as tampered, not missing
+                "name": Path(getattr(d, "uri", "") or "").name
+                or getattr(d, "deliverable_id", None) or d["deliverable_id"],
             }
             for d in deliverables
         ]

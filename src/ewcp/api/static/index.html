@@ -193,12 +193,14 @@ function renderRun(run) {
 
   if (run.status === "candidate_complete" || run.status === "verified") {
     const counts = run.counts || {};
-    let h = `<div>Kết quả: ${esc(counts.invoices ?? "?")} hóa đơn, ` +
-      `${esc(counts.book_rows ?? "?")} dòng sổ.</div>`;
+    let h = run.outcome_type === "dossier_check"
+      ? `<div>Kết quả: ${esc(counts.docs ?? "?")} chứng từ đã kiểm tra.</div>`
+      : `<div>Kết quả: ${esc(counts.invoices ?? "?")} hóa đơn, ` +
+        `${esc(counts.book_rows ?? "?")} dòng sổ.</div>`;
     if (run.ingest_errors?.length)
       h += `<div class="err">Lỗi đọc file: ${run.ingest_errors.map(esc).join("; ")}</div>`;
     if (run.skipped?.length)
-      h += `<div class="info">Bỏ qua (không phải hóa đơn): ${run.skipped.map(esc).join(", ")}</div>`;
+      h += `<div class="info">Bỏ qua (không nhận diện được): ${run.skipped.map(esc).join(", ")}</div>`;
     for (const d of run.deliverables || []) {
       const url = `/workruns/${run.workrun_id}/deliverables/${d.deliverable_id}`;
       h += `<div>📄 <a href="${url}" data-dl data-name="${esc(d.name || d.kind)}">Tải ${esc(d.kind)} (${esc(d.name || "xlsx")})</a></div>`;
@@ -232,11 +234,11 @@ function renderRun(run) {
       b.className = cls; b.textContent = label;
       b.onclick = async () => {
         opts.querySelectorAll("button").forEach(x => x.disabled = true);
-        userMsg(esc(label));
         try {
           const j = await post(`/workruns/${run.workrun_id}/decisions`, {
             decided_by: who(), answer: ans,
           }, true);
+          userMsg(esc(label));
           renderRun(j);
         } catch (e) { sysMsg(`<span class="err">${esc(e.message)}</span>`); }
       };
@@ -273,7 +275,6 @@ document.getElementById("send").onclick = async () => {
   const btn = document.getElementById("send");
   btn.disabled = true;
   document.getElementById("sendErr").textContent = "";
-  userMsg(esc(intent));
   const fd = new FormData();
   fd.append("intent", intent);
   if (!key()) fd.append("tenant_id", tenant());
@@ -285,6 +286,7 @@ document.getElementById("send").onclick = async () => {
   if (ds) fd.append("dossier_zip", ds);
   try {
     const j = await post("/tasks", fd);
+    userMsg(esc(intent));
     if (j.status === "clarify") {
       sysMsg(esc(j.clarify_question || "Mô tả lại giúp tôi?"));
     } else {
