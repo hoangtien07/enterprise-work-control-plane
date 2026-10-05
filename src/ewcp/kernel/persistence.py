@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -142,6 +143,8 @@ CREATE INDEX IF NOT EXISTS idx_schedules_due
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _TENANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+_log = logging.getLogger(__name__)
 
 
 def _task_to_json(task: TaskRequest) -> str:
@@ -369,31 +372,47 @@ class SqliteStore:
         )
         return run
 
+    def _load_each(self, workrun_ids: list[str]) -> list[WorkRun]:
+        """Load a batch of enumerated ids, skipping rows that vanished
+        between enumeration and load (retention sweep, concurrent
+        delete) — one gone row must not poison the whole listing."""
+        runs: list[WorkRun] = []
+        for wid in workrun_ids:
+            try:
+                runs.append(self.load_run(wid))
+            except KernelError:
+                _log.warning("run %s vanished mid-listing; skipped", wid)
+        return runs
+
     def list_runs(self, tenant_id: str) -> list[WorkRun]:
         """Tenant-partitioned listing — cross-tenant reads don't exist."""
-        return [
-            self.load_run(wr)
-            for (wr,) in self._conn.execute(
-                "SELECT workrun_id FROM workruns WHERE tenant_id=?"
-                " ORDER BY updated_at",
-                (tenant_id,),
-            )
-        ]
+        return self._load_each(
+            [
+                wr
+                for (wr,) in self._conn.execute(
+                    "SELECT workrun_id FROM workruns WHERE tenant_id=?"
+                    " ORDER BY updated_at",
+                    (tenant_id,),
+                )
+            ]
+        )
 
     def list_runs_by_thread(
         self, tenant_id: str, thread_id: str
     ) -> list[WorkRun]:
         """Runs sharing a task thread (task.context.thread_id) — the
         request-agent UI groups a conversation of runs by it."""
-        return [
-            self.load_run(wr)
-            for (wr,) in self._conn.execute(
-                "SELECT workrun_id FROM workruns WHERE tenant_id=?"
-                " AND json_extract(task_json,'$.context.thread_id')=?"
-                " ORDER BY updated_at",
-                (tenant_id, thread_id),
-            )
-        ]
+        return self._load_each(
+            [
+                wr
+                for (wr,) in self._conn.execute(
+                    "SELECT workrun_id FROM workruns WHERE tenant_id=?"
+                    " AND json_extract(task_json,'$.context.thread_id')=?"
+                    " ORDER BY updated_at",
+                    (tenant_id, thread_id),
+                )
+            ]
+        )
 
     # --- Idempotency keys (POST /tasks dedupe) ---
 

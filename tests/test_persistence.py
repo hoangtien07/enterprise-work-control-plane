@@ -127,6 +127,48 @@ def test_recover_missing_run_raises(tmp_path):
         _engine(_store(tmp_path)).recover("wr-nope")
 
 
+def _flaky_load(store, vanished_id):
+    real_load = store.load_run
+
+    def flaky(workrun_id):
+        if workrun_id == vanished_id:
+            raise KernelError(f"unknown workrun {workrun_id!r}")
+        return real_load(workrun_id)
+
+    return flaky
+
+
+def test_list_runs_skips_run_vanished_mid_listing(tmp_path, monkeypatch):
+    """A run row can disappear between the id enumeration and load_run
+    (retention sweep, concurrent delete) — the listing skips it instead
+    of 500ing the whole tenant rail."""
+    store = _store(tmp_path)
+    engine = _engine(store)
+    engine._registry.register(ExecutionStrategy.DETERMINISTIC, _Completing())
+    r1 = engine.run(_governed(tenant="acme"), ExecutionStrategy.DETERMINISTIC)
+    r2 = engine.run(_governed(tenant="acme"), ExecutionStrategy.DETERMINISTIC)
+
+    monkeypatch.setattr(store, "load_run", _flaky_load(store, r2.workrun_id))
+    runs = store.list_runs(tenant_id="acme")
+    assert [r.workrun_id for r in runs] == [r1.workrun_id]
+
+
+def test_list_runs_by_thread_skips_vanished(tmp_path, monkeypatch):
+    store = _store(tmp_path)
+    engine = _engine(store)
+    engine._registry.register(ExecutionStrategy.DETERMINISTIC, _Completing())
+    task = _governed(tenant="acme")
+    task.context["thread_id"] = "t1"
+    r1 = engine.run(task, ExecutionStrategy.DETERMINISTIC)
+    task2 = _governed(tenant="acme")
+    task2.context["thread_id"] = "t1"
+    r2 = engine.run(task2, ExecutionStrategy.DETERMINISTIC)
+
+    monkeypatch.setattr(store, "load_run", _flaky_load(store, r2.workrun_id))
+    runs = store.list_runs_by_thread("acme", "t1")
+    assert [r.workrun_id for r in runs] == [r1.workrun_id]
+
+
 def test_cas_roundtrip_and_dedup(tmp_path):
     cas = FileCAS(tmp_path / "cas")
     sha = cas.put("acme", b"invoice-bytes")
