@@ -186,9 +186,9 @@ def _zip_dir(dirpath: Path) -> bytes:
 
 def test_run_view_counts_spec_driven(client):
     """The wire's counts must reflect the pack's own summarize(): a
-    dossier run reports docs and stays 0 on the recon keys; a
-    three-way run surfaces pos/receipts instead of faking them into
-    the canonical recon labels."""
+    dossier run reports docs and omits the recon keys; a three-way
+    run surfaces pos/receipts instead of faking the canonical recon
+    labels with zeros."""
     r = client.post(
         "/outcomes/dossier_check/run",
         data={"tenant_id": "t"},
@@ -201,7 +201,7 @@ def test_run_view_counts_spec_driven(client):
     assert r.status_code == 200, r.text
     counts = r.json()["counts"]
     assert counts["docs"] > 0
-    assert counts["invoices"] == 0 and counts["book_rows"] == 0
+    assert "invoices" not in counts and "book_rows" not in counts
     assert all(type(v) is int for v in counts.values())
 
     files = [
@@ -236,7 +236,7 @@ def test_run_view_counts_spec_driven(client):
     assert counts["pos"] > 0
     assert counts["receipts"] > 0
     assert counts["invoices"] > 0
-    assert counts["docs"] == 0  # canonical defaults stay 0, not faked
+    assert "docs" not in counts  # not this pack's counter: absent, not 0
     assert all(type(v) is int for v in counts.values())
 
 

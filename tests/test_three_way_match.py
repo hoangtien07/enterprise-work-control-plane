@@ -662,15 +662,15 @@ def test_e2e_full_lifecycle(client):
 
 def test_e2e_counts_are_pack_owned(client):
     """Run view `counts` carries THIS pack's spec.summarize keys
-    (n_pos/n_receipts verbatim, n_invoices under its legacy display
-    name) — not zero-filled recon/dossier counters."""
+    (n_* keys surface stripped of the summarize() prefix) — not
+    zero-filled recon/dossier counters."""
     resp = _post_three_way(client, _uploads())
     assert resp.status_code == 200, resp.text
     wid = resp.json()["workrun_id"]
 
     counts = client.get(f"/workruns/{wid}").json()["counts"]
-    assert counts["n_pos"] > 0
-    assert counts["n_receipts"] > 0
+    assert counts["pos"] > 0
+    assert counts["receipts"] > 0
     assert counts["invoices"] > 0
     for v in counts.values():
         assert type(v) is int
