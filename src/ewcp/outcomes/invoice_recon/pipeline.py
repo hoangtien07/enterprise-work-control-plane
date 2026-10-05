@@ -41,6 +41,13 @@ def _res(p: Path) -> str:
     return str(p).lstrip("/")
 
 
+def _sha_or_none(p: Path) -> str | None:
+    try:
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 @dataclass
 class PipelineStep:
     """Deterministic Step implementation bound to a pipeline callable."""
@@ -85,6 +92,11 @@ class InvoiceReconPipeline:
         self.input_hashes: dict[str, str] = {}
         self.ingest_errors: list[str] = []
         self.skipped: list[str] = []
+        # name+sha of every input the run dropped — the ingest report
+        # seals these so a verifier can identify excluded bytes/rows
+        self.quarantined_files: list[dict[str, str | None]] = []
+        self.skipped_files: list[dict[str, str | None]] = []
+        self.excluded_sources_detail: list[dict[str, str | None]] = []
         self.deliverables: tuple[Deliverable, ...] = ()
 
     # -- stage callables ----------------------------------------------------
@@ -107,6 +119,9 @@ class InvoiceReconPipeline:
                 invoices.append(parse_invoice_xml(p))
             except Exception as exc:  # untrusted input — quarantine, never abort
                 _quarantine(self.ingest_errors, p.name, exc)
+                self.quarantined_files.append(
+                    {"name": p.name, "sha256": _sha_or_none(p)}
+                )
         for p in (d for d in docs if d.suffix.lower() != ".xml"):
             try:
                 sha = hashlib.sha256(p.read_bytes()).hexdigest()
@@ -122,6 +137,9 @@ class InvoiceReconPipeline:
                 doc = parse_pdf_text(text, p.name, sha)
             except Exception as exc:
                 _quarantine(self.ingest_errors, p.name, exc)
+                self.quarantined_files.append(
+                    {"name": p.name, "sha256": _sha_or_none(p)}
+                )
                 continue
             self.ingest_errors.extend(
                 _QUOTED.sub("'…'", e) for e in doc.errors
@@ -130,6 +148,12 @@ class InvoiceReconPipeline:
                 invoices.append(doc.invoice)
             else:
                 self.skipped.append(p.name)
+                self.skipped_files.append({"name": p.name, "sha256": sha})
+        self.excluded_sources_detail.extend(
+            {"name": i.source_file, "sha256": i.source_sha256, "kind": "invoice"}
+            for i in invoices
+            if i.source_file in self.exclude_sources
+        )
         self.invoices = [
             i for i in invoices if i.source_file not in self.exclude_sources
         ]
@@ -150,7 +174,19 @@ class InvoiceReconPipeline:
             # invoice reconciles as missing-book; still surfaced via
             # ingest_errors for the fix-or-continue question, never 422
             _quarantine(self.ingest_errors, self.books_file.name, exc)
+            self.quarantined_files.append(
+                {"name": self.books_file.name, "sha256": _sha_or_none(self.books_file)}
+            )
             entries = []
+        self.excluded_sources_detail.extend(
+            {
+                "name": f"book_row_{e.row_id}",
+                "sha256": e.source_sha256,
+                "kind": "book_row",
+            }
+            for e in entries
+            if e.row_id in self.exclude_sources
+        )
         self.books = [
             e for e in entries if e.row_id not in self.exclude_sources
         ]
@@ -183,6 +219,9 @@ class InvoiceReconPipeline:
                 {
                     "ingest_errors": self.ingest_errors,
                     "skipped": self.skipped,
+                    "quarantined_files": self.quarantined_files,
+                    "skipped_files": self.skipped_files,
+                    "excluded_sources": self.excluded_sources_detail,
                 },
                 ensure_ascii=False,
                 indent=2,

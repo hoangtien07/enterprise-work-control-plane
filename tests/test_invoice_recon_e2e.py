@@ -3,6 +3,7 @@
 Pipeline: ingest -> recon -> export -> human approval -> close with
 contract checks -> VERIFIED + sealed manifest persisted in store.
 """
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -252,3 +253,46 @@ def test_sealed_evidence_includes_excluded_inputs(tmp_path):
     assert any(
         "inv_corrupt_006.xml" in e for e in report["ingest_errors"]
     )
+    # the seal identifies WHICH bytes were dropped, not just the error
+    # text — two corrupt files producing the same parse error still
+    # yield distinct reports
+    q = {f["name"]: f["sha256"] for f in report["quarantined_files"]}
+    assert q["inv_corrupt_006.xml"] == hashlib.sha256(
+        corrupt.read_bytes()
+    ).hexdigest()
+
+
+def test_excluded_rows_named_in_ingest_report(tmp_path):
+    """Rows the user chose to drop ('bỏ qua dòng lệch' rerun) must stay
+    inside the seal — excluded_sources entries with hashes."""
+    engine, registry = _engine(tmp_path)
+    task = TaskRequest(
+        intent="Đối soát",
+        mode=TaskMode.GOVERNED_OUTCOME,
+        outcome_type="invoice_recon",
+        tenant_id="t",
+    )
+    dropped = sorted(p.name for p in (FIX / "invoices").glob("*.xml"))[-1]
+    pipeline = InvoiceReconPipeline(
+        invoices_dir=FIX / "invoices",
+        books_file=FIX / "books" / "misa_export.csv",
+        work_dir=tmp_path / "out6",
+        exclude_sources=frozenset({dropped}),
+    )
+    registry.register(
+        ExecutionStrategy.DETERMINISTIC,
+        DeterministicExecutor(
+            steps=pipeline.steps(),
+            gateway=CapabilityGateway(),
+            grant=_grant_for(task, pipeline),
+        ),
+    )
+    run = engine.run(task, ExecutionStrategy.DETERMINISTIC)
+    assert all(i.source_file != dropped for i in pipeline.invoices)
+
+    d = next(x for x in run.deliverables if x.kind == "ingest_report")
+    report = json.loads(Path(d.uri).read_text())
+    exc = {
+        e["name"]: e for e in report["excluded_sources"] if e["kind"] == "invoice"
+    }
+    assert dropped in exc and len(exc[dropped]["sha256"]) == 64

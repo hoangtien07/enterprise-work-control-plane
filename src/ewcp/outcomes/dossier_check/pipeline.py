@@ -68,6 +68,7 @@ class DossierCheckPipeline:
         self.result: DossierResult | None = None
         self.input_hashes: dict[str, str] = {}
         self.ingest_errors: list[str] = []
+        self.quarantined_files: list[dict[str, str | None]] = []
         self.deliverables: tuple[Deliverable, ...] = ()
 
     def ingest(self) -> None:
@@ -82,6 +83,7 @@ class DossierCheckPipeline:
                 text = _doc_text(p)
             except Exception as exc:  # unreadable -> reported, not dropped
                 self.ingest_errors.append(f"{p.name}: {exc}")
+                self.quarantined_files.append({"name": p.name, "sha256": sha})
                 self.docs.append(
                     ShipmentDoc(
                         source_file=p.name,
@@ -120,7 +122,10 @@ class DossierCheckPipeline:
         ingest_report = self.out_dir / "ingest_report.json"
         ingest_report.write_text(
             json.dumps(
-                {"ingest_errors": self.ingest_errors},
+                {
+                    "ingest_errors": self.ingest_errors,
+                    "quarantined_files": self.quarantined_files,
+                },
                 ensure_ascii=False,
                 indent=2,
             )
