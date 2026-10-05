@@ -59,6 +59,72 @@ def test_xml_missing_required_field(tmp_path):
     assert "nomst.xml" in str(exc.value)
 
 
+# ---- XML real TCT schema (QĐ1450 sửa đổi QĐ1510) ----------------------------
+
+TCT = FIX / "tct_schema"
+
+
+def test_xml_tct_schema_with_envelope():
+    """Real tax-authority XML inside TDiep/DLieu/HDon envelope parses."""
+    inv = parse_invoice_xml(TCT / "inv_tct_001.xml")
+    assert inv.seller.mst == "0100000002"
+    assert inv.buyer.mst == "0300000001"
+    # printed ký hiệu = KHMSHDon + KHHDon joined
+    assert inv.serial == "1C25TAA" and inv.number == "0000201"
+    assert inv.date == "2025-09-10"
+    assert inv.subtotal == Decimal("2000000")
+    assert inv.tax == Decimal("200000") and inv.total == Decimal("2200000")
+    assert inv.currency == "VND"
+    assert inv.mccqt == "00AAA0000000000000000000000000000000000001"
+    assert len(inv.lines) == 1
+    line = inv.lines[0]
+    assert line.description == "Hang hoa mau B"
+    assert line.quantity == Decimal("4")
+    assert line.amount == Decimal("2000000")
+    assert line.tax_rate == "10%" and line.tax_amount == Decimal("200000")
+    assert inv.source_sha256 == _sha(TCT / "inv_tct_001.xml")
+
+
+def test_xml_tct_schema_without_envelope():
+    """Bare <HDon> root (provider download, no TDiep) also parses."""
+    inv = parse_invoice_xml(TCT / "inv_tct_002_noenvelope.xml")
+    assert inv.seller.mst == "0100000003"
+    assert inv.buyer.mst == "0300000001"
+    assert inv.serial == "1C25TAA" and inv.number == "0000305"
+    assert inv.date == "2025-09-18"
+    assert inv.total == Decimal("825000")
+    assert inv.mccqt == ""  # no MCCQT tag present
+
+
+def test_xml_tct_batch_file_rejected(tmp_path):
+    """A TDiep carrying several HDon is quarantined honestly, not parsed
+    as its first invoice."""
+    f = tmp_path / "batch.xml"
+    f.write_text(
+        "<TDiep><DLieu>"
+        "<HDon><DLHDon><NDHDon><NBan><MST>1</MST></NBan></NDHDon></DLHDon></HDon>"
+        "<HDon><DLHDon><NDHDon><NBan><MST>2</MST></NBan></NDHDon></DLHDon></HDon>"
+        "</DLieu></TDiep>"
+    )
+    with pytest.raises(Exception) as exc:
+        parse_invoice_xml(f)
+    assert "batch.xml" in str(exc.value)
+
+
+def test_xml_tct_missing_seller_mst(tmp_path):
+    """Missing required NBan/MST still fails with the filename."""
+    f = tmp_path / "tct_nomst.xml"
+    f.write_text(
+        "<HDon><DLHDon><TTChung><SHDon>1</SHDon><NLap>2025-09-01</NLap>"
+        "</TTChung><NDHDon><NBan><Ten>X</Ten></NBan>"
+        "<TToan><TgTCThue>1</TgTCThue><TgTThue>0</TgTThue>"
+        "<TgTTTBSo>1</TgTTTBSo></TToan></NDHDon></DLHDon></HDon>"
+    )
+    with pytest.raises(Exception) as exc:
+        parse_invoice_xml(f)
+    assert "tct_nomst.xml" in str(exc.value)
+
+
 # ---- doc-type classifier ---------------------------------------------------
 
 @pytest.mark.parametrize(

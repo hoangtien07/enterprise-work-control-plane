@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SYNTHETIC fixture in the REAL QĐ1450/QĐ-TCT schema (as amended by
+     QĐ1510) — hand-written, NOT from real data. Structure follows the
+     decree: TDiep/DLieu/HDon envelope, DLHDon/{TTChung,NDHDon},
+     HDon/MCCQT. -->
+<TDiep>
+  <TTChung>
+    <PBan>2.0.1</PBan>
+    <MNGui>V0100000002</MNGui>
+    <MNNhan>TCT</MNNhan>
+    <MLTDiep>200</MLTDiep>
+    <MTDiep>TEST0000000001</MTDiep>
+    <MST>0100000002</MST>
+    <SLuong>1</SLuong>
+  </TTChung>
+  <DLieu>
+    <HDon>
+      <DLHDon>
+        <TTChung>
+          <PBan>2.0.1</PBan>
+          <THDon>Hóa đơn giá trị gia tăng</THDon>
+          <KHMSHDon>1</KHMSHDon>
+          <KHHDon>C25TAA</KHHDon>
+          <SHDon>0000201</SHDon>
+          <NLap>2025-09-10</NLap>
+          <DVTTe>VND</DVTTe>
+          <TGia>1</TGia>
+          <HTTToan>TM/CK</HTTToan>
+          <MSTTCGP>0101554000</MSTTCGP>
+        </TTChung>
+        <NDHDon>
+          <NBan>
+            <Ten>Cong ty TNHH Mau Beta</Ten>
+            <MST>0100000002</MST>
+            <DChi>123 Pho Hue, Ha Noi</DChi>
+          </NBan>
+          <NMua>
+            <Ten>Cong ty TNHH Mau Buyer</Ten>
+            <MST>0300000001</MST>
+            <DChi>456 Nguyen Trai, Ha Noi</DChi>
+          </NMua>
+          <DSHHDVu>
+            <HHDVu>
+              <TChat>1</TChat>
+              <STT>1</STT>
+              <THHDVu>Hang hoa mau B</THHDVu>
+              <DVTinh>Cai</DVTinh>
+              <SLuong>4</SLuong>
+              <DGia>500000</DGia>
+              <ThTien>2000000</ThTien>
+              <TSuat>10%</TSuat>
+              <TThue>200000</TThue>
+            </HHDVu>
+          </DSHHDVu>
+          <TToan>
+            <THTTLTSuat>
+              <LTSuat>
+                <TSuat>10%</TSuat>
+                <ThTien>2000000</ThTien>
+                <TThue>200000</TThue>
+              </LTSuat>
+            </THTTLTSuat>
+            <TgTCThue>2000000</TgTCThue>
+            <TgTThue>200000</TgTThue>
+            <TgTTTBSo>2200000</TgTTTBSo>
+            <TgTTTBChu>Hai trieu hai tram nghin dong</TgTTTBChu>
+          </TToan>
+        </NDHDon>
+      </DLHDon>
+      <MCCQT>00AAA0000000000000000000000000000000000001</MCCQT>
+    </HDon>
+  </DLieu>
+</TDiep>
