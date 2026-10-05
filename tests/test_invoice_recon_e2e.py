@@ -211,3 +211,44 @@ def test_pdf_txt_ingest(tmp_path):
     pipeline.ingest()
     assert len(pipeline.invoices) == 1
     assert pipeline.invoices[0].total > 0
+
+
+def test_sealed_evidence_includes_excluded_inputs(tmp_path):
+    """The seal must attest what it dropped: a submitted invoice that
+    fails parsing is quarantined — the sealed deliverables must carry an
+    ingest report naming it, not just the reconciled rows."""
+    inv_dir = tmp_path / "inv_corrupt"
+    inv_dir.mkdir()
+    for p in sorted((FIX / "invoices").glob("*.xml")):
+        (inv_dir / p.name).write_bytes(p.read_bytes())
+    corrupt = FIX / "demo_corrupt" / "invoices" / "inv_corrupt_006.xml"
+    (inv_dir / corrupt.name).write_bytes(corrupt.read_bytes())
+
+    engine, registry = _engine(tmp_path)
+    task = TaskRequest(
+        intent="Đối soát hóa đơn",
+        mode=TaskMode.GOVERNED_OUTCOME,
+        outcome_type="invoice_recon",
+        tenant_id="t",
+    )
+    pipeline = InvoiceReconPipeline(
+        invoices_dir=inv_dir,
+        books_file=FIX / "books" / "misa_export.csv",
+        work_dir=tmp_path / "out5",
+    )
+    registry.register(
+        ExecutionStrategy.DETERMINISTIC,
+        DeterministicExecutor(
+            steps=pipeline.steps(),
+            gateway=CapabilityGateway(),
+            grant=_grant_for(task, pipeline),
+        ),
+    )
+    run = engine.run(task, ExecutionStrategy.DETERMINISTIC)
+    assert pipeline.ingest_errors, "corrupt file should be quarantined"
+
+    d = next(x for x in run.deliverables if x.kind == "ingest_report")
+    report = json.loads(Path(d.uri).read_text())
+    assert any(
+        "inv_corrupt_006.xml" in e for e in report["ingest_errors"]
+    )

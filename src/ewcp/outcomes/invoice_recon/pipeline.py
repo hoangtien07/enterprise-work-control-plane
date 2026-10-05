@@ -7,6 +7,7 @@ step exposes `deliverables` so the executor can declare them.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import uuid
 from dataclasses import dataclass
@@ -174,6 +175,19 @@ class InvoiceReconPipeline:
         h_xlsx = export_xlsx(self.result, self.invoices, self.books, xlsx)
         export_json(self.result, js)
         h_exc = export_exceptions(self.result, exc)
+        # a sealed result must also attest what it EXCLUDED — a submitted
+        # file dropped by ingest quarantine is part of what the seal covers
+        ingest_report = self.out_dir / "ingest_report.json"
+        ingest_report.write_text(
+            json.dumps(
+                {
+                    "ingest_errors": self.ingest_errors,
+                    "skipped": self.skipped,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         self.deliverables = (
             Deliverable("recon-xlsx", h_xlsx, "reconciliation", str(xlsx)),
             Deliverable("recon-exceptions", h_exc, "exceptions_report", str(exc)),
@@ -182,6 +196,12 @@ class InvoiceReconPipeline:
                 hashlib.sha256(js.read_bytes()).hexdigest(),
                 "reconciliation_json",
                 str(js),
+            ),
+            Deliverable(
+                "recon-ingest",
+                hashlib.sha256(ingest_report.read_bytes()).hexdigest(),
+                "ingest_report",
+                str(ingest_report),
             ),
         )
 

@@ -3,6 +3,7 @@ steps over one directory of shipment documents."""
 from __future__ import annotations
 
 import hashlib
+import json
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -114,6 +115,16 @@ class DossierCheckPipeline:
         h_xlsx = export_xlsx(self.result, self.docs, xlsx)
         export_json(self.result, self.docs, js)
         h_exc = export_exceptions(self.result, exc)
+        # sealed evidence attests exclusions too — an unreadable doc kept
+        # as UNKNOWN is declared inside the seal, not just in run_summary
+        ingest_report = self.out_dir / "ingest_report.json"
+        ingest_report.write_text(
+            json.dumps(
+                {"ingest_errors": self.ingest_errors},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         self.deliverables = (
             Deliverable("dossier-xlsx", h_xlsx, "dossier_report", str(xlsx)),
             Deliverable("dossier-exceptions", h_exc, "exceptions_report", str(exc)),
@@ -122,6 +133,12 @@ class DossierCheckPipeline:
                 hashlib.sha256(js.read_bytes()).hexdigest(),
                 "dossier_json",
                 str(js),
+            ),
+            Deliverable(
+                "dossier-ingest",
+                hashlib.sha256(ingest_report.read_bytes()).hexdigest(),
+                "ingest_report",
+                str(ingest_report),
             ),
         )
 
