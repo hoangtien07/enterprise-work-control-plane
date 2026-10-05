@@ -46,7 +46,7 @@ def test_no_matched_on_conflict():
 def test_validator_input_partition():
     invoices, books = _inputs()
     result = reconcile(invoices, books)
-    checks = build_checks(invoices, books, result)
+    checks = build_checks({"invoices": invoices, "books": books}, result)
     part = next(c for c in checks if c.name == "input_partition")
     assert part.result.value == "pass"
 
@@ -54,7 +54,7 @@ def test_validator_input_partition():
 def test_validator_totals_match():
     invoices, books = _inputs()
     result = reconcile(invoices, books)
-    checks = build_checks(invoices, books, result)
+    checks = build_checks({"invoices": invoices, "books": books}, result)
     tot = next(c for c in checks if c.name == "totals_match")
     assert tot.result.value == "pass"
 
@@ -62,7 +62,7 @@ def test_validator_totals_match():
 def test_validator_traceability():
     invoices, books = _inputs()
     result = reconcile(invoices, books)
-    checks = build_checks(invoices, books, result)
+    checks = build_checks({"invoices": invoices, "books": books}, result)
     tr = next(c for c in checks if c.name == "traceability")
     assert tr.result.value == "pass"
 
@@ -83,7 +83,7 @@ def _fresh_result():
 def test_mutation_drop_row_fails():
     invoices, books, result = _fresh_result()
     result.rows.pop(0)  # drop a report row -> partition breaks
-    checks = build_checks(invoices, books, result)
+    checks = build_checks({"invoices": invoices, "books": books}, result)
     assert any(
         c.name == "input_partition" and c.result.value == "fail" for c in checks
     )
@@ -92,7 +92,7 @@ def test_mutation_drop_row_fails():
 def test_mutation_dup_row_fails():
     invoices, books, result = _fresh_result()
     result.rows.append(result.rows[0])  # duplicate a report row
-    checks = build_checks(invoices, books, result)
+    checks = build_checks({"invoices": invoices, "books": books}, result)
     assert any(
         c.name == "input_partition" and c.result.value == "fail" for c in checks
     )
@@ -106,7 +106,7 @@ def test_mutation_mislabel_status_fails():
         ReconStatus.MATCHED, mm.source, mm.sources, mm.confidence,
         mm.detail, mm.invoice_refs, mm.book_refs,
     )
-    checks = build_checks(invoices, books, result)
+    checks = build_checks({"invoices": invoices, "books": books}, result)
     assert any(
         c.name == "totals_match" and c.result.value == "fail" for c in checks
     )
@@ -118,7 +118,7 @@ def test_mutation_strip_sources_fails():
     result.rows[0] = ReconRow(
         r.status, r.source, (), r.confidence, r.detail, (), (),
     )
-    checks = build_checks(invoices, books, result)
+    checks = build_checks({"invoices": invoices, "books": books}, result)
     assert any(c.result.value == "fail" for c in checks)
 
 
@@ -132,7 +132,7 @@ def test_mutation_dup_book_row_fails():
 def test_all_checks_pass_clean():
     invoices, books = _inputs()
     result = reconcile(invoices, books)
-    checks = build_checks(invoices, books, result)
+    checks = build_checks({"invoices": invoices, "books": books}, result)
     assert all(c.result.value == "pass" for c in checks)
     assert {c.name for c in checks} == {
         "input_partition", "totals_match", "traceability"
@@ -346,7 +346,7 @@ def test_mutation_currency_mismatch_labeled_matched_fails():
         ReconStatus.MATCHED, row.source, row.sources, row.confidence,
         row.detail, row.invoice_refs, row.book_refs,
     )
-    checks = build_checks(invs, books, result)
+    checks = build_checks({"invoices": invs, "books": books}, result)
     assert any(
         c.name == "totals_match" and c.result.value == "fail"
         for c in checks
@@ -435,7 +435,7 @@ def test_mutation_unverified_labeled_matched_fails():
         ReconStatus.MATCHED, row.source, row.sources, row.confidence,
         row.detail, row.invoice_refs, row.book_refs,
     )
-    checks = build_checks(invs, books, result)
+    checks = build_checks({"invoices": invs, "books": books}, result)
     assert any(
         c.name == "totals_match" and c.result.value == "fail"
         for c in checks
