@@ -76,6 +76,8 @@ class InvoiceReconPipeline:
         work_dir: Path,
         run_id: str | None = None,
         exclude_sources: frozenset[str] = frozenset(),
+        expected_buyer_mst: str = "",
+        ky: str = "",
     ) -> None:
         self.invoices_dir = Path(invoices_dir)
         self.books_file = Path(books_file)
@@ -85,6 +87,10 @@ class InvoiceReconPipeline:
         # "bỏ qua dòng lệch") — excluded at ingest so recon only sees
         # the kept rows
         self.exclude_sources = exclude_sources
+        # task context the recon step enforces: buyer identity (the
+        # company whose books these are) + the accounting period
+        self.expected_buyer_mst = expected_buyer_mst
+        self.ky = ky
         self.out_dir = self.work_dir / self.run_id
         self.invoices: list[Invoice] = []
         self.books: list[LedgerEntry] = []
@@ -200,7 +206,12 @@ class InvoiceReconPipeline:
         self.ingest_books()
 
     def recon(self) -> None:
-        self.result = reconcile(self.invoices, self.books)
+        self.result = reconcile(
+            self.invoices,
+            self.books,
+            expected_buyer_mst=self.expected_buyer_mst,
+            ky=self.ky,
+        )
 
     def export(self) -> None:
         assert self.result is not None, "export before recon"

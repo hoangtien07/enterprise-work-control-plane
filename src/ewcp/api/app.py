@@ -471,6 +471,8 @@ def create_app(
             exclude_sources=frozenset(
                 task.context.get("exclude_sources", ())
             ),
+            expected_buyer_mst=task.context.get("mst_doanh_nghiep", ""),
+            ky=task.context.get("ky", ""),
         )
 
     def _sync_execute(task: TaskRequest) -> tuple[WorkRun, InvoiceReconPipeline]:
@@ -661,6 +663,8 @@ def create_app(
             books_path,
             out_parent,
             run_id=run_id,
+            expected_buyer_mst=run.task.context.get("mst_doanh_nghiep", ""),
+            ky=run.task.context.get("ky", ""),
             exclude_sources=frozenset(
                 run.task.context.get("exclude_sources", ())
             ),

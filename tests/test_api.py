@@ -157,6 +157,62 @@ def test_decisions_invalid_answer_422(client):
     assert resp.status_code == 422
 
 
+def test_context_flags_buyer_mst_and_ky(client):
+    """The router collects mst_doanh_nghiep + ky into task context —
+    recon must enforce them: an invoice for another company or outside
+    the period can no longer come back MATCHED."""
+    invoices_zip = _zip_of(FIX / "invoices")
+    books = (FIX / "books" / "misa_export.csv").read_bytes()
+
+    def _rows(body):
+        did = next(
+            d["deliverable_id"]
+            for d in body["deliverables"]
+            if d["kind"] == "reconciliation_json"
+        )
+        r = client.get(
+            f"/workruns/{body['workrun_id']}/deliverables/{did}"
+        )
+        assert r.status_code == 200
+        # input files land renamed with a NNNN- ordering prefix
+        return {
+            row["source"].split("-", 1)[-1]: row for row in r.json()
+        }
+
+    # wrong buyer MST -> what was MATCHED folds into NEEDS_REVIEW
+    r = client.post(
+        "/outcomes/invoice_recon/run",
+        data={"tenant_id": "t", "mst_doanh_nghiep": "9999999999",
+              "ky": "2025-09"},
+        files={
+            "invoices_zip": ("z.zip", invoices_zip, "application/zip"),
+            "books": ("b.csv", books, "text/csv"),
+        },
+    )
+    assert r.status_code == 200, r.text
+    rows = _rows(r.json())
+    assert rows["inv_001.xml"]["status"] == "NEEDS_REVIEW"
+    assert "9999999999" in rows["inv_001.xml"]["detail"]
+    # an already-failing row keeps its real status, flag appended
+    assert rows["inv_003.xml"]["status"] == "AMOUNT_MISMATCH"
+    assert "flag:" in rows["inv_003.xml"]["detail"]
+
+    # wrong kỳ -> same flag path
+    r = client.post(
+        "/outcomes/invoice_recon/run",
+        data={"tenant_id": "t", "mst_doanh_nghiep": "0300000001",
+              "ky": "2025-10"},
+        files={
+            "invoices_zip": ("z.zip", invoices_zip, "application/zip"),
+            "books": ("b.csv", books, "text/csv"),
+        },
+    )
+    assert r.status_code == 200, r.text
+    rows = _rows(r.json())
+    assert rows["inv_001.xml"]["status"] == "NEEDS_REVIEW"
+    assert "outside ky" in rows["inv_001.xml"]["detail"]
+
+
 def test_deliverable_download(client):
     body = _run_one(client)
     did = next(d["deliverable_id"] for d in body["deliverables"]

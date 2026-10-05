@@ -145,11 +145,12 @@ from ewcp.outcomes.invoice_recon.model import Invoice, LedgerEntry, Party
 
 
 def _inv(src, mst="0300000002", serial="1k26", number="70001",
-         total="1000", tax="80", date="2026-03-05"):
+         total="1000", tax="80", date="2026-03-05", buyer_mst=""):
     return Invoice(
         source_file=src, source_sha256="0" * 64, doc_type="VAT_INVOICE",
         serial=serial, number=number, date=date,
-        seller=Party(mst=mst), subtotal=Decimal(total) - Decimal(tax),
+        seller=Party(mst=mst), buyer=Party(mst=buyer_mst),
+        subtotal=Decimal(total) - Decimal(tax),
         tax=Decimal(tax), total=Decimal(total),
     )
 
@@ -188,6 +189,73 @@ def test_tax_differs_is_amount_mismatch():
     row = result.rows[0]
     assert row.status is ReconStatus.AMOUNT_MISMATCH
     assert "tax" in row.detail
+
+
+# ---- task-context flags (mst_doanh_nghiep / kỳ) ------------------
+
+
+def test_buyer_mst_mismatch_flags_matched_row():
+    """Buyer MST != context mst_doanh_nghiep: a clean match must not
+    stay MATCHED — folds into NEEDS_REVIEW with the reason."""
+    invs = [_inv("a.xml", buyer_mst="0999999999")]
+    books = [_book("r1")]
+    res = reconcile(invs, books, expected_buyer_mst="0300000002")
+    row = res.rows[0]
+    assert row.status is ReconStatus.NEEDS_REVIEW
+    assert "0999999999" in row.detail and "0300000002" in row.detail
+
+
+def test_buyer_mst_missing_flagged_when_context_set():
+    invs = [_inv("a.xml")]  # no buyer MST parsed
+    books = [_book("r1")]
+    res = reconcile(invs, books, expected_buyer_mst="0300000002")
+    assert res.rows[0].status is ReconStatus.NEEDS_REVIEW
+    assert "missing" in res.rows[0].detail
+
+
+def test_buyer_mst_match_keeps_matched():
+    invs = [_inv("a.xml", buyer_mst="0300000002")]
+    books = [_book("r1")]
+    res = reconcile(invs, books, expected_buyer_mst="0300000002")
+    assert res.rows[0].status is ReconStatus.MATCHED
+
+
+def test_ky_outside_period_flags_matched_row():
+    invs = [_inv("a.xml", date="2026-03-05")]
+    books = [_book("r1")]
+    res = reconcile(invs, books, ky="2026-04")
+    row = res.rows[0]
+    assert row.status is ReconStatus.NEEDS_REVIEW
+    assert "outside ky 2026-04" in row.detail
+
+
+def test_ky_inside_period_keeps_matched():
+    for ky in ("2026-03", "03/2026"):
+        invs = [_inv("a.xml", date="2026-03-05")]
+        books = [_book("r1")]
+        res = reconcile(invs, books, ky=ky)
+        assert res.rows[0].status is ReconStatus.MATCHED, ky
+
+
+def test_flag_appends_reason_without_changing_failure_status():
+    """An already-failing row keeps its status; the flag is appended
+    to detail, not promoted over the real failure."""
+    invs = [_inv("a.xml", buyer_mst="0999999999", total="1000")]
+    books = [_book("r1", total="2000")]
+    res = reconcile(
+        invs, books, expected_buyer_mst="0300000002", ky="2026-04"
+    )
+    row = res.rows[0]
+    assert row.status is ReconStatus.AMOUNT_MISMATCH
+    assert "flag:" in row.detail and "outside ky" in row.detail
+
+
+def test_empty_context_no_flags():
+    """No context -> identical behavior to before: nothing flagged."""
+    invs = [_inv("a.xml", buyer_mst="0999999999", date="1999-01-01")]
+    books = [_book("r1")]
+    res = reconcile(invs, books)
+    assert res.rows[0].status is ReconStatus.MATCHED
 
 
 def test_xlsx_cells_never_formulas(tmp_path):
