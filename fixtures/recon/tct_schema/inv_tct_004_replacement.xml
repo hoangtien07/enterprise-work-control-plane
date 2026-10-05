@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SYNTHETIC fixture: hóa đơn THAY THẾ per QĐ1510 —
+     TTChung/TTHDLDon=2 (thay thế), TTHDLQuan references the
+     superseded original (serial 1C25TAA, number 0000201, dated
+     2025-09-10). Issued with a NEW number (0000307) — the ledger
+     keeps the original number, so matching must follow the ref. -->
+<TDiep>
+  <TTChung>
+    <PBan>2.0.1</PBan>
+    <MNGui>V0100000002</MNGui>
+    <MNNhan>TCT</MNNhan>
+    <MLTDiep>200</MLTDiep>
+    <MTDiep>TEST0000000003</MTDiep>
+    <MST>0100000002</MST>
+    <SLuong>1</SLuong>
+  </TTChung>
+  <DLieu>
+    <HDon>
+      <DLHDon>
+        <TTChung>
+          <PBan>2.0.1</PBan>
+          <THDon>Hóa đơn giá trị gia tăng</THDon>
+          <KHMSHDon>1</KHMSHDon>
+          <KHHDon>C25TAA</KHHDon>
+          <SHDon>0000307</SHDon>
+          <NLap>2025-09-16</NLap>
+          <DVTTe>VND</DVTTe>
+          <TGia>1</TGia>
+          <HTTToan>TM/CK</HTTToan>
+          <MSTTCGP>0101554000</MSTTCGP>
+          <TTHDLDon>2</TTHDLDon>
+          <TTHDLQuan>
+            <KHMSHDCLQuan>1</KHMSHDCLQuan>
+            <KHHDCLQuan>C25TAA</KHHDCLQuan>
+            <SHDCLQuan>0000201</SHDCLQuan>
+            <NLapCLQuan>2025-09-10</NLapCLQuan>
+          </TTHDLQuan>
+        </TTChung>
+        <NDHDon>
+          <NBan>
+            <Ten>Cong ty TNHH Mau Beta</Ten>
+            <MST>0100000002</MST>
+            <DChi>123 Pho Hue, Ha Noi</DChi>
+          </NBan>
+          <NMua>
+            <Ten>Cong ty TNHH Mau Buyer</Ten>
+            <MST>0300000001</MST>
+            <DChi>456 Nguyen Trai, Ha Noi</DChi>
+          </NMua>
+          <DSHHDVu>
+            <HHDVu>
+              <TChat>1</TChat>
+              <STT>1</STT>
+              <THHDVu>Hang hoa mau B (thay the)</THHDVu>
+              <DVTinh>Cai</DVTinh>
+              <SLuong>5</SLuong>
+              <DGia>500000</DGia>
+              <ThTien>2500000</ThTien>
+              <TSuat>10%</TSuat>
+              <TThue>250000</TThue>
+            </HHDVu>
+          </DSHHDVu>
+          <TToan>
+            <THTTLTSuat>
+              <LTSuat>
+                <TSuat>10%</TSuat>
+                <ThTien>2500000</ThTien>
+                <TThue>250000</TThue>
+              </LTSuat>
+            </THTTLTSuat>
+            <TgTCThue>2500000</TgTCThue>
+            <TgTThue>250000</TgTThue>
+            <TgTTTBSo>2750000</TgTTTBSo>
+            <TgTTTBChu>Hai trieu bay tram nam muoi nghin dong</TgTTTBChu>
+          </TToan>
+        </NDHDon>
+      </DLHDon>
+      <MCCQT>00AAA0000000000000000000000000000000000003</MCCQT>
+    </HDon>
+  </DLieu>
+</TDiep>

@@ -36,6 +36,13 @@ def _dec(v: str | None) -> Decimal | None:
         return None
 
 
+def _date_vn(v: str) -> str:
+    """Date part of a VN-layout timestamp ('15/03/2026 14:20:10' or
+    '15/03/2026') normalized to ISO for comparison; '' when absent."""
+    m = re.match(r"\s*(\d{2})/(\d{2})/(\d{4})", v or "")
+    return f"{m.group(3)}-{m.group(2)}-{m.group(1)}" if m else ""
+
+
 _SUFFIX_STOP = {
     "co", "ltd", "tnhh", "company", "cong", "ty", "công",
     "limited", "jsc", "corp", "corporation", "of", "and", "inc",
@@ -336,6 +343,196 @@ def check_dossier(docs: list[ShipmentDoc]) -> DossierResult:
                 tuple(dict.fromkeys(party_refs)),
             )
         )
+
+    # -- incoterm_freight: điều kiện giao hàng <-> chứng từ cước ---------
+    # Incoterms split by who pays main freight: buyer-pays terms (EXW/
+    # FCA/FAS/FOB) pair with freight COLLECT, seller-pays terms with
+    # PREPAID. A seller term with COLLECT contradicts the declared duty
+    # allocation — FAIL; buyer term with PREPAID only WARNs (shipper
+    # prepaying on the buyer's behalf is common [suy luận: không phải
+    # sai số học, là bất thường]).
+    _BUYER_PAYS = {"EXW", "FCA", "FAS", "FOB"}
+    _SELLER_PAYS = {
+        "CFR", "CIF", "CPT", "CIP", "DAP", "DPU", "DDP", "DAT",
+    }
+    inco_fail: list[str] = []
+    inco_warn: list[str] = []
+    inco_refs: list[str] = []
+    inco_compared = 0
+    decl_terms = [
+        (d, d.fields["incoterm"].upper())
+        for d in cuss
+        if "incoterm" in d.fields
+    ]
+    ci_terms = [
+        (d, d.fields["incoterm"].upper())
+        for d in cis
+        if "incoterm" in d.fields
+    ]
+    freight_docs = [
+        (d, d.fields["freight_term"].upper())
+        for d in by_type.get(DocType.MANIFEST, [])
+        + by_type.get(DocType.BILL_OF_LADING, [])
+        if "freight_term" in d.fields
+    ]
+    for ddoc, dterm in decl_terms:
+        for cidoc, cterm in ci_terms:
+            inco_compared += 1
+            inco_refs += [ddoc.source_file, cidoc.source_file]
+            if dterm != cterm:
+                inco_fail.append(
+                    f"incoterm mâu thuẫn: {ddoc.source_file} khai "
+                    f"{dterm} nhưng {cidoc.source_file} ghi {cterm}"
+                )
+    for doc, term in (*decl_terms, *ci_terms):
+        for mdoc, fterm in freight_docs:
+            inco_compared += 1
+            inco_refs += [doc.source_file, mdoc.source_file]
+            if term in _SELLER_PAYS and fterm == "COLLECT":
+                inco_fail.append(
+                    f"{doc.source_file}: điều kiện {term} (người bán "
+                    f"trả cước) nhưng {mdoc.source_file} ghi "
+                    "freight COLLECT"
+                )
+            elif term in _BUYER_PAYS and fterm == "PREPAID":
+                inco_warn.append(
+                    f"{doc.source_file}: điều kiện {term} (người mua "
+                    f"trả cước) nhưng {mdoc.source_file} ghi "
+                    "freight PREPAID"
+                )
+    if inco_fail:
+        inco_status = CheckRowStatus.FAIL
+        inco_detail = "; ".join(inco_fail)
+    elif inco_compared == 0:
+        inco_status = CheckRowStatus.WARN
+        inco_detail = "không đo được đủ số liệu để đối chiếu chéo"
+    elif inco_warn:
+        inco_status = CheckRowStatus.WARN
+        inco_detail = "; ".join(inco_warn)
+    else:
+        inco_status = CheckRowStatus.PASS
+        inco_detail = "điều kiện giao hàng nhất quán với cước"
+    rows.append(
+        CheckRow(
+            "incoterm_freight",
+            inco_status,
+            inco_detail,
+            tuple(dict.fromkeys(inco_refs)),
+        )
+    )
+
+    # -- customs_value: trị giá hóa đơn khai <-> CI total -------------------
+    # The declaration's 'Tổng trị giá hóa đơn' is the invoice value the
+    # shipment was cleared on; a CI claiming a materially different
+    # amount means a mis-declaration or a substituted invoice — 2% band.
+    _CUSTOMS_VALUE_TOL = Decimal("0.02")
+    val_fail: list[str] = []
+    val_warn: list[str] = []
+    val_refs: list[str] = []
+    val_compared = 0
+    for cus in cuss:
+        dv = _dec(cus.fields.get("decl_value"))
+        dc = (cus.fields.get("decl_currency") or "").upper()
+        tv = _dec(cus.fields.get("tax_value"))
+        for ci in cis:
+            cv = _dec(ci.fields.get("total_amount"))
+            cc = (ci.fields.get("total_currency") or "").upper()
+            if dv is None or cv is None:
+                continue
+            val_compared += 1
+            val_refs += [cus.source_file, ci.source_file]
+            if dc and cc and dc != cc:
+                val_warn.append(
+                    f"{cus.source_file} khai {dv} {dc} vs "
+                    f"{ci.source_file} CI {cv} {cc} — khác loại tiền, "
+                    "không so số được"
+                )
+                continue
+            if cv and abs(dv - cv) > abs(cv) * _CUSTOMS_VALUE_TOL:
+                val_fail.append(
+                    f"{cus.source_file}: tổng trị giá hóa đơn khai "
+                    f"{dv} {dc or '?'} != {ci.source_file} CI total "
+                    f"{cv} {cc or '?'} (vượt dung sai 2%)"
+                )
+        # internal invariant: VND trị giá tính thuế must not sit below
+        # a declared invoice value quoted in VND [giả định: trị giá
+        # tính thuế = trị giá HĐ + điều chỉnh, nên >= trị giá HĐ]
+        if dc == "VND" and dv is not None and tv is not None:
+            val_refs.append(cus.source_file)
+            if tv < dv * (Decimal("1") - _CUSTOMS_VALUE_TOL):
+                val_warn.append(
+                    f"{cus.source_file}: trị giá tính thuế {tv} VND < "
+                    f"trị giá hóa đơn khai {dv} VND"
+                )
+    if val_fail:
+        val_status = CheckRowStatus.FAIL
+        val_detail = "; ".join(val_fail)
+    elif val_compared == 0:
+        val_status = CheckRowStatus.WARN
+        val_detail = "không đo được đủ số liệu để đối chiếu chéo"
+    elif val_warn:
+        val_status = CheckRowStatus.WARN
+        val_detail = "; ".join(val_warn)
+    else:
+        val_status = CheckRowStatus.PASS
+        val_detail = "trị giá hóa đơn khai nhất quán với CI"
+    rows.append(
+        CheckRow(
+            "customs_value",
+            val_status,
+            val_detail,
+            tuple(dict.fromkeys(val_refs)),
+        )
+    )
+
+    # -- clearance_arrival: ngày thông quan <-> ngày hàng đến ----------------
+    # Clearance cannot precede physical arrival; the tờ khai's declared
+    # arrival must equal the arrival notice's ETA.
+    arr_fail: list[str] = []
+    arr_refs: list[str] = []
+    arr_compared = 0
+    notices = by_type.get(DocType.ARRIVAL_NOTICE, [])
+    for cus in cuss:
+        cleared = _date_vn(cus.fields.get("cleared_at", ""))
+        arrived = _date_vn(cus.fields.get("arrival_date", ""))
+        if cleared and arrived:
+            arr_compared += 1
+            arr_refs.append(cus.source_file)
+            if cleared < arrived:
+                arr_fail.append(
+                    f"{cus.source_file}: thông quan "
+                    f"{cus.fields['cleared_at']} trước ngày hàng đến "
+                    f"{cus.fields['arrival_date']} — trình tự không thể"
+                )
+        for n in notices:
+            eta = _date_vn(n.fields.get("arrival_date", ""))
+            if arrived and eta:
+                arr_compared += 1
+                arr_refs += [cus.source_file, n.source_file]
+                if arrived != eta:
+                    arr_fail.append(
+                        f"ngày hàng đến: {cus.source_file} khai "
+                        f"{cus.fields['arrival_date']} != "
+                        f"{n.source_file} ETA "
+                        f"{n.fields['arrival_date']}"
+                    )
+    if arr_fail:
+        arr_status = CheckRowStatus.FAIL
+        arr_detail = "; ".join(arr_fail)
+    elif arr_compared == 0:
+        arr_status = CheckRowStatus.WARN
+        arr_detail = "không đo được đủ số liệu để đối chiếu chéo"
+    else:
+        arr_status = CheckRowStatus.PASS
+        arr_detail = "ngày thông quan nhất quán với ngày hàng đến"
+    rows.append(
+        CheckRow(
+            "clearance_arrival",
+            arr_status,
+            arr_detail,
+            tuple(dict.fromkeys(arr_refs)),
+        )
+    )
 
     verdict = "fail" if any(
         r.status is CheckRowStatus.FAIL for r in rows

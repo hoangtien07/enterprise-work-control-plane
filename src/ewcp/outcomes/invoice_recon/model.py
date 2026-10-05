@@ -44,6 +44,16 @@ class Invoice:
     # mã của cơ quan thuế — present on tax-authority-issued e-invoices
     # (HDon/MCCQT, QĐ1450/QĐ-TCT); "" for PDF-sourced or pre-mã invoices
     mccqt: str = ""
+    # invoice kind per TTChung/TTHDLDon (QĐ1510): original(1),
+    # replacement(2), adjustment(3), replaced(4), adjusted(5). An
+    # adjustment nets into the referenced original; a replacement
+    # supersedes it — matching singles would double-count.
+    kind: str = "original"  # original|replacement|adjustment|replaced|adjusted
+    # related-invoice reference (TTChung/TTHDLQuan): the original this
+    # document adjusts or replaces — "" when absent/unparseable.
+    ref_number: str = ""
+    ref_serial: str = ""
+    ref_date: str = ""
 
 
 @dataclass(frozen=True)

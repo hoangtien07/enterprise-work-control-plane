@@ -146,7 +146,8 @@ from ewcp.outcomes.invoice_recon.model import Invoice, LedgerEntry, Party
 
 def _inv(src, mst="0300000002", serial="1k26", number="70001",
          total="1000", tax="80", date="2026-03-05", buyer_mst="",
-         currency="VND", mccqt="00AAA0000000000000000000000000000000000001"):
+         currency="VND", mccqt="00AAA0000000000000000000000000000000000001",
+         kind="original", ref_number="", ref_serial="", ref_date=""):
     return Invoice(
         source_file=src, source_sha256="0" * 64, doc_type="VAT_INVOICE",
         serial=serial, number=number, date=date,
@@ -154,6 +155,8 @@ def _inv(src, mst="0300000002", serial="1k26", number="70001",
         subtotal=Decimal(total) - Decimal(tax),
         tax=Decimal(tax), total=Decimal(total),
         currency=currency, mccqt=mccqt,
+        kind=kind, ref_number=ref_number,
+        ref_serial=ref_serial, ref_date=ref_date,
     )
 
 
@@ -440,3 +443,191 @@ def test_mutation_unverified_labeled_matched_fails():
         c.name == "totals_match" and c.result.value == "fail"
         for c in checks
     )
+
+
+# ---- hóa đơn điều chỉnh / thay thế — group-aware matching ------------------
+# QĐ1450 TTHDLDon kinds: adjustment (3) nets against its referenced
+# original; replacement (2) supersedes it. Matching each document as a
+# separate single would double-count — the group is the unit.
+
+
+def test_adjustment_nets_into_original_matched():
+    """Gốc 1000 + điều chỉnh -200, sổ ghi 800 theo số gốc → one MATCHED
+    row covering both files; the adjustment must not match or flag
+    separately (that is the old double-count bug)."""
+    orig = _inv("orig.xml", number="70001", total="1000", tax="80")
+    adj = _inv(
+        "adj.xml", number="70009", total="-200", tax="-20",
+        kind="adjustment", ref_number="70001", ref_serial="1k26",
+    )
+    books = [_book("r1", number="70001", total="800", tax="60")]
+    result = reconcile([orig, adj], books)
+    assert len(result.rows) == 1
+    row = result.rows[0]
+    assert row.status is ReconStatus.MATCHED
+    assert set(row.invoice_refs) == {"orig.xml", "adj.xml"}
+    assert row.book_refs == ("r1",)
+    assert "800" in row.detail or "net" in row.detail.lower()
+
+
+def test_adjustment_book_gross_is_amount_mismatch():
+    """Same group but the ledger still holds the pre-adjustment gross
+    (1000 not 800) — AMOUNT_MISMATCH naming the expected net."""
+    orig = _inv("orig.xml", number="70001", total="1000", tax="80")
+    adj = _inv(
+        "adj.xml", number="70009", total="-200", tax="-20",
+        kind="adjustment", ref_number="70001",
+    )
+    books = [_book("r1", number="70001", total="1000", tax="80")]
+    result = reconcile([orig, adj], books)
+    row = result.rows[0]
+    assert row.status is ReconStatus.AMOUNT_MISMATCH
+    assert "800" in row.detail
+    assert set(row.invoice_refs) == {"orig.xml", "adj.xml"}
+
+
+def test_adjustments_sum_both_directions():
+    """Multiple adjustments — one +200 tăng and one -50 giảm — net into
+    the same original: 1000 + 200 - 50 = 1150."""
+    orig = _inv("orig.xml", number="70001", total="1000", tax="80")
+    adj_up = _inv(
+        "adj_up.xml", number="70009", total="200", tax="20",
+        kind="adjustment", ref_number="70001",
+    )
+    adj_dn = _inv(
+        "adj_dn.xml", number="70010", total="-50", tax="-5",
+        kind="adjustment", ref_number="70001",
+    )
+    books = [_book("r1", number="70001", total="1150", tax="95")]
+    result = reconcile([orig, adj_up, adj_dn], books)
+    assert len(result.rows) == 1
+    row = result.rows[0]
+    assert row.status is ReconStatus.MATCHED
+    assert set(row.invoice_refs) == {"orig.xml", "adj_up.xml", "adj_dn.xml"}
+
+
+def test_replacement_supersedes_original():
+    """Gốc + hóa đơn thay thế in batch; sổ keeps the ORIGINAL number but
+    the replacement's amounts — MATCHED on the replacement's totals."""
+    orig = _inv("orig.xml", number="70001", total="1000", tax="80")
+    repl = _inv(
+        "repl.xml", number="70020", total="1100", tax="90",
+        kind="replacement", ref_number="70001", ref_serial="1k26",
+    )
+    books = [_book("r1", number="70001", total="1100", tax="90")]
+    result = reconcile([orig, repl], books)
+    assert len(result.rows) == 1
+    row = result.rows[0]
+    assert row.status is ReconStatus.MATCHED
+    assert set(row.invoice_refs) == {"orig.xml", "repl.xml"}
+    assert "repl.xml" in row.detail or "thay" in row.detail.lower()
+
+
+def test_replacement_alone_matches_book_via_ref():
+    """Replacement in batch WITHOUT its original: the ledger row still
+    sits at the original number — the ref is the bridge."""
+    repl = _inv(
+        "repl.xml", number="70020", total="1100", tax="90",
+        kind="replacement", ref_number="70001", ref_serial="1k26",
+    )
+    books = [_book("r1", number="70001", total="1100", tax="90")]
+    result = reconcile([repl], books)
+    assert len(result.rows) == 1
+    row = result.rows[0]
+    assert row.status is ReconStatus.MATCHED
+    assert row.book_refs == ("r1",)
+    # the book row is consumed — no MISSING_INVOICE ghost
+    assert not any(
+        r.status is ReconStatus.MISSING_INVOICE for r in result.rows
+    )
+
+
+def test_adjustment_without_original_flags_review():
+    """Điều chỉnh tham chiếu gốc không có trong lô — cannot verify the
+    net; flag NEEDS_REVIEW (never a lone MATCHED/MISSING_BOOK)."""
+    adj = _inv(
+        "adj.xml", number="70009", total="-200", tax="-20",
+        kind="adjustment", ref_number="70001",
+    )
+    books = [_book("r2", number="88888", total="500", date="2026-03-06")]
+    result = reconcile([adj], books)
+    row = next(r for r in result.rows if r.source == "adj.xml")
+    assert row.status is ReconStatus.NEEDS_REVIEW
+    assert "gốc" in row.detail or "70001" in row.detail
+
+
+def test_adjustment_booked_standalone_flags_review():
+    """A book row keyed to the adjustment's OWN number exists — link it
+    so the reviewer sees both sides, still NEEDS_REVIEW (the original
+    is unverifiable in this batch)."""
+    adj = _inv(
+        "adj.xml", number="70009", total="-200", tax="-20",
+        kind="adjustment", ref_number="70001",
+    )
+    books = [_book("r1", number="70009", total="-200", tax="-20")]
+    result = reconcile([adj], books)
+    row = next(r for r in result.rows if r.source == "adj.xml")
+    assert row.status is ReconStatus.NEEDS_REVIEW
+    assert row.book_refs == ("r1",)
+
+
+def test_adjusted_original_without_successor_flags():
+    """An invoice marked 'bị điều chỉnh' whose correcting doc is absent
+    must not match as clean revenue — the mark itself is the flag."""
+    orig = _inv("orig.xml", number="70001", total="1000", tax="80",
+                kind="adjusted")
+    books = [_book("r1", number="70001", total="1000", tax="80")]
+    result = reconcile([orig], books)
+    row = result.rows[0]
+    assert row.status is ReconStatus.NEEDS_REVIEW
+    assert "điều chỉnh" in row.detail or "adjusted" in row.detail
+
+
+def test_replacement_without_ref_flags_review():
+    """Điều chỉnh/thay thế không khai TTHDLQuan — unverifiable lineage."""
+    repl = _inv("repl.xml", number="70020", total="1100", tax="90",
+                kind="replacement")
+    books = [_book("r1", number="70020", total="1100", tax="90")]
+    result = reconcile([repl], books)
+    row = result.rows[0]
+    assert row.status is ReconStatus.NEEDS_REVIEW
+
+
+def test_group_validator_recomputes_net():
+    """Validator mutation target: a group row labeled MATCHED is only
+    honest when book == base + Σadjustments — relabeling a wrong-total
+    group as MATCHED must fail totals_match."""
+    orig = _inv("orig.xml", number="70001", total="1000", tax="80")
+    adj = _inv(
+        "adj.xml", number="70009", total="-200", tax="-20",
+        kind="adjustment", ref_number="70001",
+    )
+    # sổ holds the GROSS amount — a wrong MATCHED group row
+    books = [_book("r1", number="70001", total="1000", tax="80")]
+    result = reconcile([orig, adj], books)
+    assert result.rows[0].status is ReconStatus.AMOUNT_MISMATCH
+    row = result.rows[0]
+    result.rows[0] = ReconRow(
+        ReconStatus.MATCHED, row.source, row.sources, row.confidence,
+        row.detail, row.invoice_refs, row.book_refs,
+    )
+    checks = build_checks({"invoices": [orig, adj], "books": books},
+                          result)
+    assert any(
+        c.name == "totals_match" and c.result.value == "fail"
+        for c in checks
+    )
+
+
+def test_group_member_without_mccqt_is_unverified():
+    """The group matches on amounts, but one member lacks the tax
+    authority code — provenance incomplete → UNVERIFIED_SOURCE."""
+    orig = _inv("orig.xml", number="70001", total="1000", tax="80")
+    adj = _inv(
+        "adj.xml", number="70009", total="-200", tax="-20",
+        kind="adjustment", ref_number="70001", mccqt="",
+    )
+    books = [_book("r1", number="70001", total="800", tax="60")]
+    result = reconcile([orig, adj], books)
+    row = result.rows[0]
+    assert row.status is ReconStatus.UNVERIFIED_SOURCE

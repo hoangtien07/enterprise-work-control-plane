@@ -607,11 +607,13 @@ def create_app(
                 view["skipped"] = summary.get("skipped", [])
                 # counters are pack-owned (spec.summarize) — emit only
                 # what the pack actually counted instead of zero-filling
-                # counters it does not have.
+                # counters it does not have; n_* keys are stripped of
+                # the summarize() prefix for the wire.
                 counts: dict[str, int] = {}
                 for k, v in summary.items():
                     if isinstance(v, int) and not isinstance(v, bool):
-                        counts[_COUNT_KEY_RENAME.get(k, k)] = v
+                        k = _COUNT_KEY_RENAME.get(k, k)
+                        counts[k[2:] if k.startswith("n_") else k] = v
                 view["counts"] = counts
             except (OSError, json.JSONDecodeError):
                 pass

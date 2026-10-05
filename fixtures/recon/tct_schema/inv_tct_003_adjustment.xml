@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SYNTHETIC fixture: hóa đơn ĐIỀU CHỈNH TĂNG per QĐ1510 —
+     TTChung/TTHDLDon=3 (điều chỉnh), TTHDLQuan = related-invoice
+     reference with the vendor-typical inner tags (KHMSHDCLQuan /
+     KHHDCLQuan / SHDCLQuan / NLapCLQuan). References inv_tct_001's
+     serial 1C25TAA number 0000201 dated 2025-09-10. -->
+<TDiep>
+  <TTChung>
+    <PBan>2.0.1</PBan>
+    <MNGui>V0100000002</MNGui>
+    <MNNhan>TCT</MNNhan>
+    <MLTDiep>200</MLTDiep>
+    <MTDiep>TEST0000000002</MTDiep>
+    <MST>0100000002</MST>
+    <SLuong>1</SLuong>
+  </TTChung>
+  <DLieu>
+    <HDon>
+      <DLHDon>
+        <TTChung>
+          <PBan>2.0.1</PBan>
+          <THDon>Hóa đơn giá trị gia tăng</THDon>
+          <KHMSHDon>1</KHMSHDon>
+          <KHHDon>C25TAA</KHHDon>
+          <SHDon>0000305</SHDon>
+          <NLap>2025-09-15</NLap>
+          <DVTTe>VND</DVTTe>
+          <TGia>1</TGia>
+          <HTTToan>TM/CK</HTTToan>
+          <MSTTCGP>0101554000</MSTTCGP>
+          <TTHDLDon>3</TTHDLDon>
+          <TTHDLQuan>
+            <MCCQTCLQuan>00AAA0000000000000000000000000000000000001</MCCQTCLQuan>
+            <KHMSHDCLQuan>1</KHMSHDCLQuan>
+            <KHHDCLQuan>C25TAA</KHHDCLQuan>
+            <SHDCLQuan>0000201</SHDCLQuan>
+            <NLapCLQuan>2025-09-10</NLapCLQuan>
+          </TTHDLQuan>
+        </TTChung>
+        <NDHDon>
+          <NBan>
+            <Ten>Cong ty TNHH Mau Beta</Ten>
+            <MST>0100000002</MST>
+            <DChi>123 Pho Hue, Ha Noi</DChi>
+          </NBan>
+          <NMua>
+            <Ten>Cong ty TNHH Mau Buyer</Ten>
+            <MST>0300000001</MST>
+            <DChi>456 Nguyen Trai, Ha Noi</DChi>
+          </NMua>
+          <DSHHDVu>
+            <HHDVu>
+              <TChat>4</TChat>
+              <STT>1</STT>
+              <THHDVu>Dieu chinh tang hang hoa mau B</THHDVu>
+              <DVTinh>Cai</DVTinh>
+              <SLuong>1</SLuong>
+              <DGia>400000</DGia>
+              <ThTien>400000</ThTien>
+              <TSuat>10%</TSuat>
+              <TThue>40000</TThue>
+            </HHDVu>
+          </DSHHDVu>
+          <TToan>
+            <THTTLTSuat>
+              <LTSuat>
+                <TSuat>10%</TSuat>
+                <ThTien>400000</ThTien>
+                <TThue>40000</TThue>
+              </LTSuat>
+            </THTTLTSuat>
+            <TgTCThue>400000</TgTCThue>
+            <TgTThue>40000</TgTThue>
+            <TgTTTBSo>440000</TgTTTBSo>
+            <TgTTTBChu>Bon tram bon muoi nghin dong</TgTTTBChu>
+          </TToan>
+        </NDHDon>
+      </DLHDon>
+      <MCCQT>00AAA0000000000000000000000000000000000002</MCCQT>
+    </HDon>
+  </DLieu>
+</TDiep>

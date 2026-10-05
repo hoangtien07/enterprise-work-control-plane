@@ -125,6 +125,56 @@ def test_xml_tct_missing_seller_mst(tmp_path):
     assert "tct_nomst.xml" in str(exc.value)
 
 
+# ---- hóa đơn điều chỉnh / thay thế (TTChung/TTHDLDon + TTHDLQuan) ----------
+
+
+def test_xml_tct_no_kind_defaults_original():
+    """No TTHDLDon element = a normal (original-issue) invoice."""
+    inv = parse_invoice_xml(TCT / "inv_tct_001.xml")
+    assert inv.kind == "original"
+    assert inv.ref_number == "" and inv.ref_serial == ""
+    assert inv.ref_date == ""
+
+
+def test_xml_tct_adjustment_kind_and_ref():
+    """TTHDLDon=3 → điều chỉnh; TTHDLQuan carries the related original
+    (serial 1C25TAA, number 0000201, date 2025-09-10)."""
+    inv = parse_invoice_xml(TCT / "inv_tct_003_adjustment.xml")
+    assert inv.kind == "adjustment"
+    assert inv.number == "0000305" and inv.serial == "1C25TAA"
+    assert inv.ref_number == "0000201"
+    assert inv.ref_serial == "1C25TAA"
+    assert inv.ref_date == "2025-09-10"
+    assert inv.total == Decimal("440000")
+    assert inv.seller.mst == "0100000002"
+
+
+def test_xml_tct_replacement_kind_and_ref():
+    """TTHDLDon=2 → thay thế; new SHDon, ref back to the superseded."""
+    inv = parse_invoice_xml(TCT / "inv_tct_004_replacement.xml")
+    assert inv.kind == "replacement"
+    assert inv.number == "0000307"
+    assert inv.ref_number == "0000201"
+    assert inv.ref_serial == "1C25TAA"
+    assert inv.ref_date == "2025-09-10"
+
+
+def test_xml_tct_superseded_kind(tmp_path):
+    """TTHDLDon=4/5 mark the document itself as replaced/adjusted."""
+    for code, kind in (("4", "replaced"), ("5", "adjusted")):
+        f = tmp_path / f"tct_{code}.xml"
+        f.write_text(
+            "<HDon><DLHDon>"
+            f"<TTChung><SHDon>9</SHDon><NLap>2025-09-01</NLap>"
+            f"<TTHDLDon>{code}</TTHDLDon></TTChung>"
+            "<NDHDon><NBan><MST>1</MST></NBan>"
+            "<TToan><TgTCThue>1</TgTCThue><TgTThue>0</TgTThue>"
+            "<TgTTTBSo>1</TgTTTBSo></TToan></NDHDon>"
+            "</DLHDon></HDon>"
+        )
+        assert parse_invoice_xml(f).kind == kind
+
+
 # ---- doc-type classifier ---------------------------------------------------
 
 @pytest.mark.parametrize(
