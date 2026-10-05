@@ -17,7 +17,7 @@ from typing import Callable
 from ewcp.kernel.models import Deliverable, TaskRequest
 
 from .export.xlsx import export_exceptions, export_json, export_xlsx
-from .ingest.books import parse_books_csv
+from .ingest.books import parse_books
 from .ingest.pdf_parser import parse_pdf_text
 from .ingest.xml_parser import parse_invoice_xml
 from .model import Invoice, LedgerEntry
@@ -162,7 +162,7 @@ class InvoiceReconPipeline:
 
     def ingest_books(self) -> None:
         try:
-            entries = parse_books_csv(
+            entries = parse_books(
                 self.books_file, source_file=self.books_file.name
             )
         except OSError:

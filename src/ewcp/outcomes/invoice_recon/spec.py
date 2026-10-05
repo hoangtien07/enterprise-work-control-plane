@@ -28,7 +28,7 @@ SPEC = OutcomeSpec(
     ),
     requires_inputs=(
         InputReq("invoices_zip", ".zip", "Zip chứa file hóa đơn (xml/pdf)"),
-        InputReq("books", ".csv", "Sổ kế toán kỳ này (csv export)"),
+        InputReq("books", ".csv,.xlsx", "Sổ kế toán kỳ này (csv/xlsx export)"),
     ),
 )
 
