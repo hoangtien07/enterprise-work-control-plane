@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 
 from ewcp.api.app import create_app
 from ewcp.runtime.llm_gateway import LLMGateway, BudgetGuard
-from ewcp.kernel.models import HumanDecision, TaskStatus
+from ewcp.kernel.models import Deliverable, HumanDecision, TaskStatus
 from ewcp.kernel.outcome import OutcomeRegistry
 from ewcp.kernel.persistence import SqliteStore
 from ewcp.outcomes.invoice_recon.spec import SPEC
@@ -479,6 +479,55 @@ def test_outcome_requires_declared_deliverable(client, store_dir):
     store.save_run(run)
     resp = client.get(f"/workruns/{wid}/outcome")
     assert resp.status_code == 404
+
+
+def test_outcome_uri_outside_own_task_rejected(client, store_dir):
+    # containment is per-task: a declared URI resolving into a sibling
+    # task's dir must 403 — shared work_dir ancestry is not enough
+    wid = _sealed_run(client)
+    store = SqliteStore(store_dir / "runs.db")
+    run = store.load_run(wid)
+    d = next(
+        x for x in run.deliverables if Path(x.uri).name == "reconciliation.json"
+    )
+    planted_dir = Path(d.uri).parents[3] / "other_task" / "out"
+    planted_dir.mkdir(parents=True)
+    planted = planted_dir / "reconciliation.json"
+    planted.write_text('{"rows": []}')
+    run.deliverables = (
+        Deliverable(d.deliverable_id, d.sha256, d.kind, str(planted)),
+    )
+    store.save_run(run)
+    resp = client.get(f"/workruns/{wid}/outcome")
+    assert resp.status_code == 403
+
+
+def test_ingest_books_unreadable_is_loud(tmp_path):
+    # OSError on the ledger is not "zero rows" — must propagate so the run
+    # fails instead of sealing a report where every book row is missing
+    from ewcp.outcomes.invoice_recon.pipeline import InvoiceReconPipeline
+
+    p = InvoiceReconPipeline(
+        invoices_dir=tmp_path,
+        books_file=tmp_path / "absent.csv",
+        work_dir=tmp_path,
+    )
+    with pytest.raises(OSError):
+        p.ingest_books()
+
+
+def test_books_missing_columns_keeps_headers_out_of_error():
+    # customer-controlled header names never reach ingest_errors or the
+    # decision prompt built on them — structure only, not data
+    from ewcp.outcomes.invoice_recon.ingest.books import (
+        BooksParseError,
+        parse_books_csv,
+    )
+
+    with pytest.raises(BooksParseError) as ei:
+        parse_books_csv(io.StringIO("secret_col_a,secret_col_b\n1,2\n"))
+    assert "secret_col" not in str(ei.value)
+    assert "cols" in str(ei.value)
 
 
 def test_ingest_error_nonnumeric_amount_quarantined(client):
