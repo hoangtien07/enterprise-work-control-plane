@@ -706,6 +706,42 @@ class SqliteStore:
     #                   age-derived state, also read-computed).
     # Rows carry hashes/ids only — intent text never lands here (PII).
 
+    def _insert_metric_event(
+        self,
+        tenant_id: str,
+        kind: str,
+        *,
+        intent_hash: str | None = None,
+        route_via: str | None = None,
+        outcome: str | None = None,
+        workrun_id: str | None = None,
+        resolution: str | None = None,
+        detail: dict | None = None,
+        ts: float | None = None,
+    ) -> None:
+        """Insert a metric_events row — no lock/tx wrapper, for callers
+        already inside `with self._lock, self._conn` composing one
+        transaction (see `save_clarify_intake`)."""
+        self._conn.execute(
+            "INSERT INTO metric_events"
+            " (tenant_id, kind, ts, intent_hash, route_via, outcome,"
+            "  workrun_id, resolution, detail_json)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                tenant_id,
+                kind,
+                time.time() if ts is None else ts,
+                intent_hash,
+                route_via,
+                outcome,
+                workrun_id,
+                resolution,
+                json.dumps(detail, sort_keys=True)
+                if detail is not None
+                else None,
+            ),
+        )
+
     def save_metric_event(
         self,
         tenant_id: str,
@@ -722,24 +758,16 @@ class SqliteStore:
         """Append one telemetry row. `detail` must be small structured
         data (ids/flags) — never free text."""
         with self._lock, self._conn:
-            self._conn.execute(
-                "INSERT INTO metric_events"
-                " (tenant_id, kind, ts, intent_hash, route_via, outcome,"
-                "  workrun_id, resolution, detail_json)"
-                " VALUES (?,?,?,?,?,?,?,?,?)",
-                (
-                    tenant_id,
-                    kind,
-                    time.time() if ts is None else ts,
-                    intent_hash,
-                    route_via,
-                    outcome,
-                    workrun_id,
-                    resolution,
-                    json.dumps(detail, sort_keys=True)
-                    if detail is not None
-                    else None,
-                ),
+            self._insert_metric_event(
+                tenant_id,
+                kind,
+                intent_hash=intent_hash,
+                route_via=route_via,
+                outcome=outcome,
+                workrun_id=workrun_id,
+                resolution=resolution,
+                detail=detail,
+                ts=ts,
             )
 
     def list_metric_events(
@@ -818,7 +846,7 @@ class SqliteStore:
     # "Log không in PII". intent_hash joins back to the intake event;
     # prefix_hash clusters demands that share an opening phrase.
 
-    def save_demand_intent(
+    def _insert_demand_intent(
         self,
         tenant_id: str,
         intent_hash: str,
@@ -828,22 +856,52 @@ class SqliteStore:
         route_via: str | None = None,
         ts: float | None = None,
     ) -> None:
-        """Append one unmapped-intent row. Callers pass hashes + length
-        only — the raw intent must never reach this layer."""
+        """Insert a demand_intents row — no lock/tx wrapper, for
+        callers composing one transaction (`save_clarify_intake`).
+        Callers pass hashes + length only — raw intent never lands
+        here (PII)."""
+        self._conn.execute(
+            "INSERT INTO demand_intents"
+            " (tenant_id, ts, intent_hash, prefix_hash, intent_len,"
+            "  route_via)"
+            " VALUES (?,?,?,?,?,?)",
+            (
+                tenant_id,
+                time.time() if ts is None else ts,
+                intent_hash,
+                prefix_hash,
+                intent_len,
+                route_via,
+            ),
+        )
+
+    def save_clarify_intake(
+        self,
+        tenant_id: str,
+        intent_hash: str,
+        prefix_hash: str,
+        intent_len: int,
+        *,
+        route_via: str | None = None,
+    ) -> None:
+        """One transaction for the clarify-path pair: the unmapped
+        intake metric event + its demand row. Separate commits would
+        let a crash between them leave a clarify intake the demand
+        ledger never counted (or vice versa)."""
         with self._lock, self._conn:
-            self._conn.execute(
-                "INSERT INTO demand_intents"
-                " (tenant_id, ts, intent_hash, prefix_hash, intent_len,"
-                "  route_via)"
-                " VALUES (?,?,?,?,?,?)",
-                (
-                    tenant_id,
-                    time.time() if ts is None else ts,
-                    intent_hash,
-                    prefix_hash,
-                    intent_len,
-                    route_via,
-                ),
+            self._insert_metric_event(
+                tenant_id,
+                "intake",
+                intent_hash=intent_hash,
+                route_via=route_via,
+                outcome=None,
+            )
+            self._insert_demand_intent(
+                tenant_id,
+                intent_hash,
+                prefix_hash,
+                intent_len,
+                route_via=route_via,
             )
 
     def list_demand_intents(

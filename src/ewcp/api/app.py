@@ -483,14 +483,9 @@ def create_app(
         prev = store.open_clarify_intake(
             tenant, time.time() - clarify_ttl_s
         )
-        store.save_metric_event(
-            tenant,
-            "intake",
-            intent_hash=intent_hash,
-            route_via=via,
-            outcome=None,
-        )
-        store.save_demand_intent(
+        # one transaction: the intake event and its demand row must
+        # commit together or the summary undercounts demand forever
+        store.save_clarify_intake(
             tenant,
             intent_hash=intent_hash,
             prefix_hash=_prefix_hash(intent),
