@@ -29,6 +29,8 @@ from ewcp.kernel.models import (
     TaskRequest,
 )
 from ewcp.kernel.outcome import (
+    CheckContext,
+    ContextField,
     InputReq,
     OutcomeRegistry,
     OutcomeSpec,
@@ -59,28 +61,69 @@ class _EchoStep:
 
 class _EchoPipeline:
     """Trivial deterministic pack: list .txt docs; a doc named
-    `bad-*` counts as an anomaly that a human must disposition."""
+    `bad-*` counts as an anomaly that a human must disposition. The
+    second input slot is optional + multi-file so the contract test
+    covers flag-on-missing and multi-file landing (G5); `min_docs`/
+    `strict` exercise context_schema coercion (G6)."""
 
-    def __init__(self, docs_dir: Path, work_dir: Path, run_id=None):
+    def __init__(
+        self,
+        docs_dir: Path,
+        supplements_dir: Path,
+        work_dir: Path,
+        run_id=None,
+        min_docs: int = 1,
+        strict: bool = False,
+        input_flags=(),
+    ):
         self.docs_dir = Path(docs_dir)
+        self.supplements_dir = Path(supplements_dir)
         self.work_dir = Path(work_dir)
         self.run_id = run_id or "echo"
         self.out_dir = self.work_dir / self.run_id
+        self.min_docs = min_docs
+        self.strict = strict
+        self.input_flags = tuple(input_flags)
         self.docs: list[str] = []
+        self.supplements: list[str] = []
         self.ingest_errors: list[str] = []
         self.skipped: list[str] = []
         self.result: dict | None = None
         self.deliverables: tuple[Deliverable, ...] = ()
 
-    def ingest(self) -> None:
-        self.docs = sorted(
-            p.name for p in self.docs_dir.iterdir() if p.is_file()
+    def ingest_docs(self) -> None:
+        self.docs = (
+            sorted(p.name for p in self.docs_dir.iterdir() if p.is_file())
+            if self.docs_dir.is_dir()
+            else []
         )
+
+    def ingest_supplements(self) -> None:
+        self.supplements = (
+            sorted(
+                p.name for p in self.supplements_dir.iterdir() if p.is_file()
+            )
+            if self.supplements_dir.is_dir()
+            else []
+        )
+
+    def ingest(self) -> None:
+        self.ingest_docs()
+        self.ingest_supplements()
+
+    def canonicals(self) -> dict:
+        """Canonical input entities keyed by pack vocabulary — the
+        build_checks contract reads these, never pipeline attrs."""
+        return {"docs": self.docs, "supplements": self.supplements}
 
     def analyze(self) -> None:
         self.result = {
             "doc_count": len(self.docs),
+            "supplement_count": len(self.supplements),
             "bad_docs": [d for d in self.docs if "bad-" in d],
+            "min_docs": self.min_docs,
+            "strict": self.strict,
+            "input_flags": list(self.input_flags),
         }
 
     def export(self) -> None:
@@ -110,9 +153,14 @@ class _EchoPipeline:
         export_step.fn = run_and_declare
         return [
             _EchoStep(
-                "ingest",
-                self.ingest,
+                "ingest-docs",
+                self.ingest_docs,
                 requires=("read", _res(self.docs_dir)),
+            ),
+            _EchoStep(
+                "ingest-supplements",
+                self.ingest_supplements,
+                requires=("read", _res(self.supplements_dir)),
             ),
             _EchoStep("analyze", self.analyze),
             export_step,
@@ -120,7 +168,15 @@ class _EchoPipeline:
 
 
 def _echo_factory(task, run_input: Path, out_parent: Path, run_id=None):
-    return _EchoPipeline(run_input / "docs", out_parent, run_id=run_id)
+    return _EchoPipeline(
+        run_input / "docs",
+        run_input / "supplements",
+        out_parent,
+        run_id=run_id,
+        min_docs=int(task.context.get("min_docs") or 1),
+        strict=bool(task.context.get("strict", False)),
+        input_flags=task.context.get("input_flags") or (),
+    )
 
 
 def _echo_ask_back(run, pipeline) -> list[HumanDecision]:
@@ -147,19 +203,55 @@ def _echo_ask_back(run, pipeline) -> list[HumanDecision]:
     ]
 
 
-def _echo_build_checks(pipeline, run) -> list[StateCheck]:
-    res = pipeline.result or {}
+def echo_build_checks(
+    canonicals: dict,
+    result: dict | None,
+    deliverables: tuple[Deliverable, ...] = (),
+    context: CheckContext | None = None,
+) -> list[StateCheck]:
+    """G2 signature: canonical data per input slot + the bound task
+    context — never the pipeline/run objects."""
+    res = result or {}
+    task_ctx = (context or CheckContext()).task_context
+    docs = list(canonicals.get("docs") or ())
+    supplements = list(canonicals.get("supplements") or ())
+    part_ok = (
+        res.get("doc_count") == len(docs)
+        and res.get("supplement_count") == len(supplements)
+    )
+    params_ok = (
+        res.get("min_docs") == task_ctx.get("min_docs", 1)
+        and bool(res.get("strict")) == bool(task_ctx.get("strict", False))
+        and list(res.get("input_flags") or [])
+        == list(task_ctx.get("input_flags") or [])
+    )
     return [
         StateCheck(
             name="echo_partition",
-            result=(
-                CheckResult.PASS
-                if res.get("doc_count") == len(pipeline.docs)
-                else CheckResult.FAIL
-            ),
+            result=CheckResult.PASS if part_ok else CheckResult.FAIL,
             detail=json.dumps(res),
             validator_ref="echo:v1",
-        )
+        ),
+        StateCheck(
+            name="echo_params",
+            result=CheckResult.PASS if params_ok else CheckResult.FAIL,
+            detail=json.dumps(
+                {
+                    "result": {
+                        "min_docs": res.get("min_docs"),
+                        "strict": res.get("strict"),
+                        "input_flags": res.get("input_flags"),
+                    },
+                    "context": {
+                        "min_docs": task_ctx.get("min_docs"),
+                        "strict": task_ctx.get("strict"),
+                        "input_flags": task_ctx.get("input_flags"),
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            validator_ref="echo:v1",
+        ),
     ]
 
 
@@ -169,10 +261,26 @@ def _echo_summarize(pipeline) -> dict:
 
 ECHO_SPEC = OutcomeSpec(
     outcome_type="echo_check",
-    required_checks=("echo_partition",),
+    required_checks=("echo_partition", "echo_params"),
     description="Kiểm tra echo docs (contract test pack)",
     requires_inputs=(
         InputReq("docs_zip", ".zip", "Zip chứa file txt"),
+        InputReq(
+            "supplements",
+            ".txt,.csv",
+            "Tài liệu bổ sung (nhiều file, tuỳ chọn)",
+            required=False,
+            multiple=True,
+            on_missing="flag",
+            missing_flag="NO_SUPPLEMENT",
+        ),
+    ),
+    context_schema=(
+        ContextField("batch_no", "str", required=True, label_vn="Số batch"),
+        ContextField(
+            "min_docs", "int", default=1, label_vn="Số file tối thiểu"
+        ),
+        ContextField("strict", "bool", default=False),
     ),
     route=RouteInfo(
         patterns=(r"\becho\b",),
@@ -184,7 +292,7 @@ ECHO_SPEC = OutcomeSpec(
     correction_prompt="Upload zip tài liệu đã sửa (docs_zip)",
     pipeline_factory=_echo_factory,
     ask_back=_echo_ask_back,
-    build_checks=_echo_build_checks,
+    build_checks=echo_build_checks,
     summarize=_echo_summarize,
     result_basename="echo_result.json",
 )
@@ -217,7 +325,11 @@ def test_third_pack_e2e_zero_app_edits(client):
     without app.py/router.py knowing the pack exists."""
     resp = client.post(
         "/tasks",
-        data={"intent": "kiểm tra echo docs", "tenant_id": "demo"},
+        data={
+            "intent": "kiểm tra echo docs",
+            "tenant_id": "demo",
+            "batch_no": "b-1",
+        },
         files={
             "docs_zip": ("d.zip", _docs_zip("a.txt", "bad-1.txt"),
                          "application/zip"),
@@ -283,7 +395,11 @@ def test_third_pack_record_option_records(client):
     path must not need a pack name either."""
     resp = client.post(
         "/tasks",
-        data={"intent": "kiểm tra echo docs", "tenant_id": "demo"},
+        data={
+            "intent": "kiểm tra echo docs",
+            "tenant_id": "demo",
+            "batch_no": "b-1",
+        },
         files={"docs_zip": ("d.zip", _docs_zip("bad-1.txt"),
                             "application/zip")},
     )
@@ -311,7 +427,7 @@ def test_third_pack_direct_run_endpoint(client):
     pack gets a direct-run endpoint it never asked for."""
     resp = client.post(
         "/outcomes/echo_check/run",
-        data={"tenant_id": "demo"},
+        data={"tenant_id": "demo", "batch_no": "b-1"},
         files={"docs_zip": ("d.zip", _docs_zip("a.txt"),
                             "application/zip")},
     )
@@ -334,14 +450,51 @@ def test_outcomes_endpoint_lists_registry(client):
     assert set(by_type) >= {"invoice_recon", "dossier_check", "echo_check"}
     echo = by_type["echo_check"]
     assert echo["description"] == ECHO_SPEC.description
-    assert echo["required_checks"] == ["echo_partition"]
+    assert echo["required_checks"] == ["echo_partition", "echo_params"]
+    # G5/G6 wire: optional/multi semantics + declared context fields are
+    # additive keys on the same objects the pane already reads
     assert echo["requires_inputs"] == [
         {
             "name": "docs_zip",
             "accept": ".zip",
             "label_vn": "Zip chứa file txt",
             "required": True,
-        }
+            "multiple": False,
+            "on_missing": "ask",
+            "missing_flag": None,
+        },
+        {
+            "name": "supplements",
+            "accept": ".txt,.csv",
+            "label_vn": "Tài liệu bổ sung (nhiều file, tuỳ chọn)",
+            "required": False,
+            "multiple": True,
+            "on_missing": "flag",
+            "missing_flag": "NO_SUPPLEMENT",
+        },
+    ]
+    assert echo["context_schema"] == [
+        {
+            "name": "batch_no",
+            "type": "str",
+            "required": True,
+            "default": None,
+            "label_vn": "Số batch",
+        },
+        {
+            "name": "min_docs",
+            "type": "int",
+            "required": False,
+            "default": 1,
+            "label_vn": "Số file tối thiểu",
+        },
+        {
+            "name": "strict",
+            "type": "bool",
+            "required": False,
+            "default": False,
+            "label_vn": "",
+        },
     ]
 
 
@@ -354,6 +507,292 @@ def test_outcomes_endpoint_respects_auth(tmp_path):
     c = TestClient(app)
     assert c.get("/outcomes").status_code == 401
     assert c.get("/outcomes", headers={"X-Api-Key": "k-a"}).status_code == 200
+
+
+# -- G5: optional inputs flag instead of blocking; multi-file slots -------------
+
+
+def test_optional_input_flags_run_without_blocking(client):
+    """`required=False, on_missing="flag"` — a missing slot never opens
+    missing_input; the run binds the declared flag into its context and
+    the seal carries it (echo_params checks context vs result)."""
+    resp = client.post(
+        "/tasks",
+        data={
+            "intent": "kiểm tra echo docs",
+            "tenant_id": "demo",
+            "batch_no": "b-1",
+        },
+        files={"docs_zip": ("d.zip", _docs_zip("a.txt"),
+                            "application/zip")},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "candidate_complete"
+    assert body["input_flags"] == ["NO_SUPPLEMENT"]
+    assert not any(
+        q["kind"] == "missing_input" for q in body["pending_questions"]
+    )
+    # the flag is bound on the task context the seal checks against
+    resp = client.post(
+        f"/workruns/{body['workrun_id']}/decisions",
+        json={"decided_by": "k@x.vn", "answer": "approve"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "verified"
+
+
+def test_multi_file_slot_lands_all_files_and_clears_flag(client):
+    """`multiple=True`: one field carries several files — all land under
+    the slot dir; a present slot means no flag."""
+    resp = client.post(
+        "/tasks",
+        data={
+            "intent": "kiểm tra echo docs",
+            "tenant_id": "demo",
+            "batch_no": "b-2",
+        },
+        files=[
+            ("docs_zip", ("d.zip", _docs_zip("a.txt"),
+                          "application/zip")),
+            ("supplements", ("s1.txt", b"one", "text/plain")),
+            ("supplements", ("s2.txt", b"two", "text/plain")),
+            ("supplements", ("s3.csv", b"x,y", "text/csv")),
+        ],
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "candidate_complete"
+    assert body["input_flags"] == []
+    wid = body["workrun_id"]
+    out = client.get(f"/workruns/{wid}/outcome")
+    assert out.status_code == 200
+    assert out.json()["result"]["supplement_count"] == 3
+    resp = client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "k@x.vn", "answer": "approve"},
+    )
+    assert resp.json()["status"] == "verified"
+
+
+def test_required_slot_still_gates_but_optional_never_does(client):
+    """Required inputs keep missing_input semantics; an absent optional
+    slot is never part of the ask-back prompt."""
+    resp = client.post(
+        "/tasks",
+        data={
+            "intent": "kiểm tra echo docs",
+            "tenant_id": "demo",
+            "batch_no": "b-3",
+        },
+        files=[("supplements", ("s1.txt", b"one", "text/plain"))],
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "awaiting_input"
+    [q] = body["pending_questions"]
+    assert q["kind"] == "missing_input"
+    assert "Zip chứa file txt" in q["prompt"]  # the required slot
+    assert "Tài liệu bổ sung" not in q["prompt"]
+
+    # resume on the required slot — the supplements already delivered
+    # in the first post stay on disk, so the flag stays absent (flags
+    # reflect slot state on the run, not this request's files)
+    resp = client.post(
+        f"/tasks/{body['workrun_id']}/inputs",
+        files={"docs_zip": ("d.zip", _docs_zip("a.txt"),
+                            "application/zip")},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "candidate_complete"
+    assert body["input_flags"] == []
+
+
+def test_flag_stamps_on_resume_when_slot_never_supplied(client):
+    """Flags are computed at dispatch time from the persisted slots — a
+    resumed run gets the same flag a fresh run would."""
+    resp = client.post(
+        "/tasks",
+        data={
+            "intent": "kiểm tra echo docs",
+            "tenant_id": "demo",
+            "batch_no": "b-4",
+        },
+    )
+    body = resp.json()
+    assert body["status"] == "awaiting_input"
+    wid = body["workrun_id"]
+    resp = client.post(
+        f"/tasks/{wid}/inputs",
+        files={"docs_zip": ("d.zip", _docs_zip("a.txt"),
+                            "application/zip")},
+    )
+    body = resp.json()
+    assert body["status"] == "candidate_complete"
+    assert body["input_flags"] == ["NO_SUPPLEMENT"]
+
+
+def test_single_file_slot_rejects_multiple_files(client):
+    """A slot without `multiple` takes exactly one file — silently
+    dropping the rest would corrupt the input set."""
+    resp = client.post(
+        "/tasks",
+        data={"intent": "đối soát hóa đơn", "tenant_id": "demo"},
+        files=[
+            ("books", ("a.csv", b"a", "text/csv")),
+            ("books", ("b.csv", b"b", "text/csv")),
+        ],
+    )
+    assert resp.status_code == 422
+
+
+# -- G6: per-spec context_schema ------------------------------------------------
+
+
+def test_context_schema_required_and_coercion(client):
+    """Schema-required fields 422 on both intake paths; declared types
+    coerce form strings before the pipeline/see/seal see them."""
+    zip_files = {
+        "docs_zip": ("d.zip", _docs_zip("a.txt"), "application/zip")
+    }
+    # required field missing -> 422 (direct run AND routed intake)
+    resp = client.post(
+        "/outcomes/echo_check/run",
+        data={"tenant_id": "demo"},
+        files=zip_files,
+    )
+    assert resp.status_code == 422 and "batch_no" in resp.text
+    resp = client.post(
+        "/tasks",
+        data={"intent": "kiểm tra echo docs", "tenant_id": "demo"},
+        files=zip_files,
+    )
+    assert resp.status_code == 422 and "batch_no" in resp.text
+    # bad scalar -> 422
+    resp = client.post(
+        "/tasks",
+        data={
+            "intent": "kiểm tra echo docs",
+            "tenant_id": "demo",
+            "batch_no": "b-1",
+            "min_docs": "abc",
+        },
+        files=zip_files,
+    )
+    assert resp.status_code == 422
+    # coercion: "3" -> int, "true" -> bool — the sealed context carries
+    # typed values, not the raw form strings
+    resp = client.post(
+        "/tasks",
+        data={
+            "intent": "kiểm tra echo docs",
+            "tenant_id": "demo",
+            "batch_no": "b-1",
+            "min_docs": "3",
+            "strict": "true",
+        },
+        files=zip_files,
+    )
+    assert resp.status_code == 200, resp.text
+    wid = resp.json()["workrun_id"]
+    res = client.get(f"/workruns/{wid}/outcome").json()["result"]
+    assert res["min_docs"] == 3 and res["strict"] is True
+    resp = client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "k@x.vn", "answer": "approve"},
+    )
+    assert resp.json()["status"] == "verified"
+    # declared default applies when the field is absent
+    resp = client.post(
+        "/tasks",
+        data={
+            "intent": "kiểm tra echo docs",
+            "tenant_id": "demo",
+            "batch_no": "b-2",
+        },
+        files=zip_files,
+    )
+    assert resp.status_code == 200, resp.text
+    wid = resp.json()["workrun_id"]
+    res = client.get(f"/workruns/{wid}/outcome").json()["result"]
+    assert res["min_docs"] == 1 and res["strict"] is False
+
+
+# -- contract types -------------------------------------------------------------
+
+
+def test_input_req_missing_semantics_and_multi():
+    req = InputReq("docs_zip", ".zip", "zip")
+    assert req.required and req.missing_semantics == "ask"
+    assert req.is_multi  # zip slots land as dirs — same mechanics
+    opt = InputReq("sup", ".txt", "l", required=False)
+    assert opt.missing_semantics == "proceed" and not opt.is_multi
+    flag = InputReq(
+        "receipts", ".pdf", "l", required=False, on_missing="flag"
+    )
+    assert flag.missing_semantics == "flag"
+    assert flag.flag_value == "MISSING_RECEIPTS"  # derived from name
+    named = InputReq(
+        "receipts", ".pdf", "l",
+        required=False, on_missing="flag", missing_flag="NO_RECEIPT",
+    )
+    assert named.flag_value == "NO_RECEIPT"
+    multi = InputReq(
+        "po_files", ".pdf,.xml", "l", required=False, multiple=True
+    )
+    assert multi.is_multi and multi.slot_name == "po_files"
+    assert InputReq("b", ".csv", "l").slot_name == "b.csv"
+    with pytest.raises(ValueError):
+        InputReq("x", ".txt", "l", on_missing="bogus")
+    with pytest.raises(ValueError):
+        InputReq("x", ".txt", "l", required=True, on_missing="flag")
+    with pytest.raises(ValueError):
+        InputReq("x", ".txt", "l", missing_flag="NOPE")  # flag w/o flag
+
+
+def test_context_field_declares_valid_type():
+    with pytest.raises(ValueError):
+        ContextField("x", "date")
+
+
+def test_build_checks_canonical_signature():
+    """spec.build_checks is callable as (canonicals, result,
+    deliverables, context) — G2's slot-keyed signature, no pipeline."""
+    checks = ECHO_SPEC.build_checks(
+        {"docs": ["a.txt"], "supplements": ["s1.txt"]},
+        {
+            "doc_count": 1,
+            "supplement_count": 1,
+            "min_docs": 2,
+            "strict": True,
+            "input_flags": [],
+            "bad_docs": [],
+        },
+        (),
+        CheckContext(
+            task_context={"min_docs": 2, "strict": True,
+                          "input_flags": []}
+        ),
+    )
+    assert {c.name for c in checks} == {"echo_partition", "echo_params"}
+    assert all(c.result is CheckResult.PASS for c in checks)
+    # bound context diverging from what the pipeline ran on -> FAIL
+    checks = ECHO_SPEC.build_checks(
+        {"docs": ["a.txt"], "supplements": ["s1.txt"]},
+        {
+            "doc_count": 1,
+            "supplement_count": 1,
+            "min_docs": 2,
+            "strict": True,
+            "input_flags": ["NO_SUPPLEMENT"],
+            "bad_docs": [],
+        },
+        (),
+        CheckContext(task_context={"min_docs": 1}),
+    )
+    params = next(c for c in checks if c.name == "echo_params")
+    assert params.result is CheckResult.FAIL
 
 
 # -- decision slugs: stable ids over display text -------------------------------

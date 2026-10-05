@@ -210,6 +210,11 @@ class InvoiceReconPipeline:
         rebuild path calls analyze() without knowing the method name."""
         self.recon()
 
+    def canonicals(self) -> dict:
+        """Pack-contract canonical inputs for build_checks — keyed by
+        the pack's own vocabulary, not pipeline attrs (G2)."""
+        return {"invoices": self.invoices, "books": self.books}
+
     def recon(self) -> None:
         self.result = reconcile(
             self.invoices,

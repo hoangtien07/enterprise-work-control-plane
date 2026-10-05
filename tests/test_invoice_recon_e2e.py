@@ -92,8 +92,8 @@ def test_end_to_end_verified(tmp_path):
     assert decision.decided_by == "ketoan.mau@example.com"
 
     checks = build_checks(
-        pipeline.invoices, pipeline.books, pipeline.result,
-        deliverables=run.deliverables,
+        pipeline.canonicals(), pipeline.result,
+        deliverables=tuple(run.deliverables),
     )
     manifest = engine.close(run, checks)
     assert run.status is TaskStatus.VERIFIED
@@ -191,7 +191,7 @@ def test_deliverable_integrity_catches_corruption(tmp_path):
     js.write_text('[{"status": "MATCHED", "source": "tampered",'
                   ' "sources": [], "confidence": "exact", "detail": ""}]')
     checks = build_checks(
-        pipeline.invoices, pipeline.books, pipeline.result,
+        pipeline.canonicals(), pipeline.result,
         deliverables=pipeline.deliverables,
     )
     integ = next(c for c in checks if c.name == "deliverable_integrity")

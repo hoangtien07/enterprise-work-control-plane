@@ -113,6 +113,11 @@ class DossierCheckPipeline:
     def check(self) -> None:
         self.result = check_dossier(self.docs)
 
+    def canonicals(self) -> dict:
+        """Pack-contract canonical inputs for build_checks — keyed by
+        the pack's own vocabulary, not pipeline attrs (G2)."""
+        return {"dossier": self.docs}
+
     def export(self) -> None:
         assert self.result is not None, "export before check"
         self.out_dir.mkdir(parents=True, exist_ok=True)

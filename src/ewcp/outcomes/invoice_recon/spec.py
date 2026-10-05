@@ -23,9 +23,16 @@ from ewcp.kernel.models import (
     Deliverable,
     HumanDecision,
 )
-from ewcp.kernel.outcome import InputReq, OutcomeSpec, RouteInfo
+from typing import Mapping
 
-from .model import Invoice, LedgerEntry, norm_currency
+from ewcp.kernel.outcome import (
+    CheckContext,
+    InputReq,
+    OutcomeSpec,
+    RouteInfo,
+)
+
+from .model import norm_currency
 from .recon.match import ReconResult, ReconStatus
 
 _KY_RE = re.compile(
@@ -148,61 +155,12 @@ def _exclusion_context(pipeline) -> dict:
     return {"exclude_sources": sorted(excl)}
 
 
-def _build_checks(pipeline, run) -> list[StateCheck]:
-    return build_checks(
-        pipeline.invoices,
-        pipeline.books,
-        pipeline.result,
-        deliverables=tuple(run.deliverables),
-    )
-
-
 def _summarize(pipeline) -> dict:
     return {
         "n_invoices": len(pipeline.invoices),
         "n_book_rows": len(pipeline.books),
     }
 
-
-SPEC = OutcomeSpec(
-    outcome_type="invoice_recon",
-    required_checks=("input_partition", "totals_match", "traceability"),
-    description=(
-        "Đối soát hóa đơn đầu vào 1 kỳ: canonical input -> trạng thái "
-        "từng dòng -> exceptions + reconciliation + manifest."
-    ),
-    requires_inputs=(
-        InputReq(
-            "invoices_zip",
-            ".zip",
-            "Zip chứa file hóa đơn (xml/pdf)",
-            entry_accept=".xml,.pdf,.txt",
-        ),
-        InputReq("books", ".csv,.xlsx", "Sổ kế toán kỳ này (csv/xlsx export)"),
-    ),
-    route=RouteInfo(
-        patterns=(r"đối soát|hoá đơn|hóa đơn|invoice",),
-        priority=0,
-        label="đối soát hóa đơn với sổ sách",
-        example="đối soát hóa đơn tháng 9",
-        description="đối soát hóa đơn đầu vào một kỳ với sổ kế toán",
-        context_hint=(
-            'Trích thêm "ky": "YYYY-MM" và "mst_doanh_nghiep" '
-            "(10-13 chữ số) khi yêu cầu nêu."
-        ),
-        context_keys=("ky", "mst_doanh_nghiep"),
-    ),
-    extract_context=_extract_context,
-    required_context=("mst_doanh_nghiep", "ky"),
-    intent_template="Đối soát hóa đơn kỳ {ky}",
-    pipeline_factory=_pipeline_factory,
-    ask_back=_ask_back,
-    exclusion_context=_exclusion_context,
-    build_checks=_build_checks,
-    summarize=_summarize,
-    correction_prompt="Upload file đã sửa (zip hóa đơn và/hoặc sổ csv)",
-    result_basename="reconciliation.json",
-)
 
 VALIDATOR_VERSION = "recon:v1"
 
@@ -218,11 +176,18 @@ def _check(name: str, ok: bool, detail: str, evidence_hash: str | None = None) -
 
 
 def build_checks(
-    invoices: list[Invoice],
-    books: list[LedgerEntry],
+    canonicals: Mapping[str, object],
     result: ReconResult,
     deliverables: tuple[Deliverable, ...] = (),
+    context: CheckContext | None = None,
 ) -> list[StateCheck]:
+    """G2 canonical signature: `canonicals` is the pipeline's slot-keyed
+    input map ({"invoices": [...], "books": [...]}) — the same callable
+    serves the kernel close path and unit tests. `context` carries
+    bound-context evidence for packs that need it; recon's checks are
+    input-vs-report only, so it goes unread."""
+    invoices = list(canonicals.get("invoices") or ())
+    books = list(canonicals.get("books") or ())
     inv_by_src = {i.source_file: i for i in invoices}
     book_by_id = {e.row_id: e for e in books}
 
@@ -396,3 +361,45 @@ def _deliverable_integrity(
         "deliverable_integrity", ok,
         json.dumps({"notes": notes}, ensure_ascii=False),
     )
+
+
+SPEC = OutcomeSpec(
+    outcome_type="invoice_recon",
+    required_checks=("input_partition", "totals_match", "traceability"),
+    description=(
+        "Đối soát hóa đơn đầu vào 1 kỳ: canonical input -> trạng thái "
+        "từng dòng -> exceptions + reconciliation + manifest."
+    ),
+    requires_inputs=(
+        InputReq(
+            "invoices_zip",
+            ".zip",
+            "Zip chứa file hóa đơn (xml/pdf)",
+            entry_accept=".xml,.pdf,.txt",
+        ),
+        InputReq("books", ".csv,.xlsx", "Sổ kế toán kỳ này (csv/xlsx export)"),
+    ),
+    route=RouteInfo(
+        patterns=(r"đối soát|hoá đơn|hóa đơn|invoice",),
+        priority=0,
+        label="đối soát hóa đơn với sổ sách",
+        example="đối soát hóa đơn tháng 9",
+        description="đối soát hóa đơn đầu vào một kỳ với sổ kế toán",
+        context_hint=(
+            'Trích thêm "ky": "YYYY-MM" và "mst_doanh_nghiep" '
+            "(10-13 chữ số) khi yêu cầu nêu."
+        ),
+        context_keys=("ky", "mst_doanh_nghiep"),
+    ),
+    extract_context=_extract_context,
+    required_context=("mst_doanh_nghiep", "ky"),
+    intent_template="Đối soát hóa đơn kỳ {ky}",
+    pipeline_factory=_pipeline_factory,
+    ask_back=_ask_back,
+    exclusion_context=_exclusion_context,
+    build_checks=build_checks,
+    summarize=_summarize,
+    correction_prompt="Upload file đã sửa (zip hóa đơn và/hoặc sổ csv)",
+    result_basename="reconciliation.json",
+)
+

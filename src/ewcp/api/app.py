@@ -72,7 +72,12 @@ from ewcp.kernel.models import (
     TaskStatus,
     WorkRun,
 )
-from ewcp.kernel.outcome import InputReq, OutcomeRegistry, OutcomeSpec
+from ewcp.kernel.outcome import (
+    CheckContext,
+    InputReq,
+    OutcomeRegistry,
+    OutcomeSpec,
+)
 from ewcp.kernel.persistence import SqliteStore
 from ewcp.kernel.run import WorkRunEngine
 from ewcp.kernel.strategy import ExecutionStrategy, ExecutorRegistry
@@ -339,6 +344,8 @@ def create_app(
             ),
             "intent": run.task.intent,
             "thread_id": run.task.context.get("thread_id"),
+            # G5: which optional inputs this attempt ran without
+            "input_flags": list(run.task.context.get("input_flags") or ()),
             "pending_questions": [
                 {
                     "decision_id": d.decision_id,
@@ -458,43 +465,109 @@ def create_app(
         keys: set[str] = set()
         for s in outcomes.specs():
             keys.update(s.required_context)
+            keys.update(f.name for f in s.context_schema)
             if s.route is not None:
                 keys.update(s.route.context_keys)
         return keys
 
+    _CTX_BOOL_TRUE = {"1", "true", "yes", "y", "on"}
+    _CTX_BOOL_FALSE = {"0", "false", "no", "n", "off"}
+
+    def _validate_context(spec: OutcomeSpec, ctx: dict) -> dict:
+        """G6: apply the spec's context_schema — coerce declared fields
+        to their type, fill declared defaults, 422 on a missing
+        required field or an uncoercible value. Undeclared context keys
+        pass through (pack-private free-form context stays legal)."""
+        if not spec.context_schema:
+            return ctx
+        out = dict(ctx)
+        for f in spec.context_schema:
+            raw = out.get(f.name)
+            if raw is None or raw == "":
+                if f.required:
+                    raise HTTPException(
+                        422, f"missing context field: {f.name}"
+                    )
+                if f.default is not None:
+                    out[f.name] = f.default
+                continue
+            try:
+                if f.type == "int":
+                    out[f.name] = int(raw)
+                elif f.type == "float":
+                    out[f.name] = float(raw)
+                elif f.type == "bool":
+                    s = str(raw).strip().lower()
+                    if s in _CTX_BOOL_TRUE:
+                        out[f.name] = True
+                    elif s in _CTX_BOOL_FALSE:
+                        out[f.name] = False
+                    else:
+                        raise ValueError(raw)
+                else:
+                    out[f.name] = str(raw)
+            except (TypeError, ValueError):
+                raise HTTPException(
+                    422,
+                    f"context field {f.name} must be {f.type} "
+                    f"(got {raw!r})",
+                )
+        return out
+
     async def _collect_uploads(request: Request) -> dict:
-        """Parse the multipart body once -> {input_name: [(member, bytes)]}
-        for zip slots and {name: [("", bytes)]} for file slots. Caps are
-        enforced per declared input kind; at most one zip slot per
-        request (they share the upload/disk allowance)."""
+        """Parse the multipart body once -> {input_name: [(member, bytes)]}.
+        Zip slots yield their member list; file/multi slots yield one
+        (filename, bytes) per uploaded file. Caps are enforced per
+        declared input kind; at most one zip slot per request (they
+        share the upload/disk allowance). A slot without `multiple`
+        rejects >1 file — silently dropping the extras would corrupt
+        the input set."""
         form = await request.form()
         uploads: dict[str, list[tuple[str, bytes]]] = {}
         zip_fields: list[str] = []
         for name, req in _input_reqs().items():
-            f = form.get(name)
-            if f is None or not getattr(f, "filename", None):
+            files = [
+                f for f in form.getlist(name)
+                if getattr(f, "filename", None)
+            ]
+            if not files:
                 continue
-            cap = max_zip_bytes if req.is_zip else max_books_bytes
-            data = await f.read(cap + 1)
-            if req.is_zip:
-                zip_fields.append(name)
-                if len(zip_fields) > 1:
-                    # one zip slot per request — accepting two archives
-                    # doubles the upload/disk allowance for zero benefit
-                    raise HTTPException(
-                        400,
-                        "chỉ nhận một zip mỗi yêu cầu "
-                        f"({' hoặc '.join(sorted(zip_fields))})",
-                    )
-                uploads[name] = _read_zip_payloads(
-                    data, name, req.entry_suffixes or _DOC_SUFFIXES
+            if len(files) > 1 and not req.multiple:
+                raise HTTPException(
+                    422,
+                    f"{name} chỉ nhận một file "
+                    f"({len(files)} file được gửi)",
                 )
-            else:
+            cap = max_zip_bytes if req.is_zip else max_books_bytes
+            members: list[tuple[str, bytes]] = []
+            total = 0
+            for f in files:
+                data = await f.read(cap + 1)
                 if len(data) > cap:
-                    raise HTTPException(
-                        413, f"{name} exceeds {cap} bytes"
+                    raise HTTPException(413, f"{name} exceeds {cap} bytes")
+                total += len(data)
+                if req.is_zip:
+                    zip_fields.append(name)
+                    if len(zip_fields) > 1:
+                        # one zip archive per request — accepting two
+                        # doubles the upload/disk allowance
+                        raise HTTPException(
+                            400,
+                            "chỉ nhận một zip mỗi yêu cầu "
+                            f"({' hoặc '.join(sorted(set(zip_fields)))})",
+                        )
+                    members.extend(
+                        _read_zip_payloads(
+                            data, name, req.entry_suffixes or _DOC_SUFFIXES
+                        )
                     )
-                uploads[name] = [("", data)]
+                else:
+                    members.append((f.filename or "", data))
+            if len(files) > 1 and total > max_unpacked_bytes:
+                raise HTTPException(
+                    413, f"{name} combined upload exceeds cap"
+                )
+            uploads[name] = members
         return uploads
 
     def _write_slot(
@@ -507,15 +580,16 @@ def create_app(
         if not members:
             return
         run_input = work_dir / task_id / "input"
-        if req.is_zip:
+        if req.is_multi:
+            # dir slot — zip members or N uploaded files; index-prefixed
+            # basenames so same-named files can't overwrite each other
             slot_dir = run_input / req.slot_name
             if slot_dir.is_dir():
                 shutil.rmtree(slot_dir)
             slot_dir.mkdir(parents=True, exist_ok=True)
-            # index-prefixed basenames — two archive entries sharing a
-            # basename must not overwrite each other
             for i, (name, data) in enumerate(members):
-                (slot_dir / f"{i:04d}-{Path(name).name}").write_bytes(data)
+                base = Path(name).name or f"file-{i}"
+                (slot_dir / f"{i:04d}-{base}").write_bytes(data)
         else:
             run_input.mkdir(parents=True, exist_ok=True)
             (run_input / req.slot_name).write_bytes(members[0][1])
@@ -529,7 +603,7 @@ def create_app(
         """On-disk presence for an input slot — supply_inputs decides
         resumability from the persisted bytes, never from memory."""
         p = run_input / req.slot_name
-        if req.is_zip:
+        if req.is_multi:
             return p.is_dir() and any(p.iterdir())
         return p.is_file() and p.stat().st_size > 0
 
@@ -564,9 +638,32 @@ def create_app(
             run_id=run_id,
         )
 
+    def _input_flags(task: TaskRequest) -> list[str]:
+        """G5: missing optional inputs with on_missing="flag" stamp
+        their flag_value — recomputed from the on-disk slots at every
+        dispatch so a resupplied slot clears it. The flag binds the
+        attempt (task.context) — the seal then attests it."""
+        spec = outcomes.get(task.outcome_type)
+        run_input = work_dir / task.task_id / "input"
+        return sorted(
+            r.flag_value
+            for r in spec.requires_inputs
+            if r.missing_semantics == "flag"
+            and not _slot_present(run_input, r)
+        )
+
+    def _stamp_input_flags(task: TaskRequest) -> TaskRequest:
+        flags = _input_flags(task)
+        if task.context.get("input_flags") == flags:
+            return task
+        return replace(
+            task, context={**task.context, "input_flags": flags}
+        )
+
     def _sync_execute(
         task: TaskRequest, workrun_id: str | None = None
     ) -> tuple[WorkRun, object]:
+        task = _stamp_input_flags(task)
         pipeline = _pipeline_for(task)
         req_engine = _engine_for(task, pipeline)
         run = req_engine.run(
@@ -575,6 +672,8 @@ def create_app(
         return run, pipeline
 
     def _sync_resume(run: WorkRun) -> tuple[WorkRun, object]:
+        run.task = _stamp_input_flags(run.task)
+        store.save_run(run)
         pipeline = _pipeline_for(run.task)
         req_engine = _engine_for(run.task, pipeline)
         req_engine.resume(run, ExecutionStrategy.DETERMINISTIC)
@@ -721,8 +820,25 @@ def create_app(
                         "accept": i.accept,
                         "label_vn": i.label_vn,
                         "required": i.required,
+                        "multiple": i.multiple,
+                        "on_missing": i.missing_semantics,
+                        "missing_flag": (
+                            i.flag_value
+                            if i.missing_semantics == "flag"
+                            else None
+                        ),
                     }
                     for i in s.requires_inputs
+                ],
+                "context_schema": [
+                    {
+                        "name": f.name,
+                        "type": f.type,
+                        "required": f.required,
+                        "default": f.default,
+                        "label_vn": f.label_vn,
+                    }
+                    for f in s.context_schema
                 ],
             }
             for s in outcomes.specs()
@@ -745,7 +861,9 @@ def create_app(
         try:
             if cl is not None and int(cl) > (
                 sum(
-                    max_zip_bytes if r.is_zip else max_books_bytes
+                    max_unpacked_bytes
+                    if r.multiple
+                    else (max_zip_bytes if r.is_zip else max_books_bytes)
                     for r in spec.requires_inputs
                 )
                 + _MULTIPART_OVERHEAD
@@ -767,12 +885,14 @@ def create_app(
         # pack-owned context fields arrive as plain form fields
         ctx: dict = {}
         ctx_keys = set(spec.required_context)
+        ctx_keys.update(f.name for f in spec.context_schema)
         if spec.route is not None:
             ctx_keys.update(spec.route.context_keys)
         for k in sorted(ctx_keys):
             v = form.get(k)
             if v:
                 ctx[k] = str(v)
+        ctx = _validate_context(spec, ctx)
         missing_ctx = [k for k in spec.required_context if k not in ctx]
         if missing_ctx:
             raise HTTPException(
@@ -1022,9 +1142,24 @@ def create_app(
             raise HTTPException(
                 409, "pipeline inputs not persisted — cannot rebuild"
             )
-        # the pack owns its close() checks — the app never names them
+        # the pack owns its close() checks — the app hands it the
+        # pipeline's canonicals + the context bound to this attempt,
+        # never pipeline internals or the run object (G2)
+        run_input = work_dir / run.task.task_id / "input"
         checks = (
-            spec.build_checks(pipeline, run)
+            spec.build_checks(
+                pipeline.canonicals(),
+                pipeline.result,
+                tuple(run.deliverables),
+                CheckContext(
+                    task_context=run.task.context,
+                    input_paths={
+                        r.slot_name: run_input / r.slot_name
+                        for r in spec.requires_inputs
+                    },
+                    out_dir=pipeline.out_dir,
+                ),
+            )
             if spec.build_checks is not None
             else []
         )
@@ -1147,6 +1282,7 @@ def create_app(
             v = form.get(k)
             if v:
                 ctx[k] = str(v)
+        ctx = _validate_context(spec, ctx)
         task = TaskRequest(
             intent=intent,
             mode=TaskMode.GOVERNED_OUTCOME,

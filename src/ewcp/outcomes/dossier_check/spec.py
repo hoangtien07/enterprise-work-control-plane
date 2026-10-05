@@ -18,7 +18,14 @@ from ewcp.kernel.models import (
     Deliverable,
     HumanDecision,
 )
-from ewcp.kernel.outcome import InputReq, OutcomeSpec, RouteInfo
+from typing import Mapping
+
+from ewcp.kernel.outcome import (
+    CheckContext,
+    InputReq,
+    OutcomeSpec,
+    RouteInfo,
+)
 
 from .checks import CheckRowStatus, check_dossier
 from .model import DossierResult, ShipmentDoc
@@ -93,14 +100,14 @@ def _ask_back(run, pipeline) -> list[HumanDecision]:
     return out
 
 
-def _recorded_hashes(pipeline) -> dict[str, str] | None:
+def _recorded_hashes(out_dir) -> dict[str, str] | None:
     """file→sha256 recorded in the exported dossier_result.json — the
     sealed deliverable. A rebuilt pipeline re-ingests CURRENT bytes,
     so d.source_sha256 alone can't catch post-run input edits; the
     report's recorded hashes can. None => fall back to doc hashes."""
     try:
         js = json.loads(
-            (Path(pipeline.out_dir) / "dossier_result.json").read_text()
+            (Path(out_dir) / "dossier_result.json").read_text()
         )
         docs = js["documents"]
         return {d["file"]: d["sha256"] for d in docs}
@@ -108,62 +115,9 @@ def _recorded_hashes(pipeline) -> dict[str, str] | None:
         return None
 
 
-def _build_checks(pipeline, run) -> list[StateCheck]:
-    return build_checks(
-        pipeline.docs,
-        pipeline.result,
-        deliverables=tuple(run.deliverables),
-        source_dir=pipeline.dossier_dir,
-        recorded=_recorded_hashes(pipeline),
-        disposed=bool(run.task.context.get("dossier_disposed")),
-    )
-
-
 def _summarize(pipeline) -> dict:
     return {"n_docs": len(pipeline.docs)}
 
-
-SPEC = OutcomeSpec(
-    outcome_type="dossier_check",
-    required_checks=("doc_partition", "verdict_recompute", "traceability"),
-    description=(
-        "Kiểm tra hồ sơ chứng từ lô hàng: canonical docs -> check "
-        "nhất quán chéo (HAWB/CI/số lượng/trọng lượng/bên mua) -> "
-        "exceptions + verdict + manifest."
-    ),
-    requires_inputs=(
-        InputReq(
-            "dossier_zip",
-            ".zip",
-            "Zip chứa chứng từ lô hàng (txt/pdf/xml)",
-            entry_accept=".xml,.pdf,.txt",
-        ),
-    ),
-    # dossier must outrank recon on a mixed intent — "hồ sơ hóa đơn lô
-    # hàng" is a dossier task (the invoice docs live inside it)
-    route=RouteInfo(
-        patterns=(
-            r"hồ sơ|chứng từ|dossier|lô hàng|tờ khai|packing|manifest|hawb",
-        ),
-        priority=10,
-        label="kiểm tra hồ sơ chứng từ lô hàng",
-        example="kiểm tra hồ sơ chứng từ lô hàng",
-        description=(
-            "kiểm tra hồ sơ chứng từ của một lô hàng (CI, PKL, HAWB "
-            "manifest, tờ khai hải quan, debit note)"
-        ),
-    ),
-    intent_template="Kiểm tra hồ sơ chứng từ lô hàng",
-    pipeline_factory=_pipeline_factory,
-    ask_back=_ask_back,
-    build_checks=_build_checks,
-    summarize=_summarize,
-    correction_prompt="Upload zip chứng từ đã sửa (dossier_zip)",
-    result_basename="dossier_result.json",
-    # a disposition binds the attempt it answered — a fresh run must
-    # re-earn it, not inherit an approval of different failures
-    reset_context_keys=("dossier_disposed",),
-)
 
 VALIDATOR_VERSION = "dossier:v1"
 
@@ -181,24 +135,31 @@ def _check(
 
 
 def build_checks(
-    docs: list[ShipmentDoc],
+    canonicals: Mapping[str, object],
     result: DossierResult,
     deliverables: tuple[Deliverable, ...] = (),
-    source_dir=None,
-    recorded: dict[str, str] | None = None,
-    disposed: bool = False,
+    context: CheckContext | None = None,
 ) -> list[StateCheck]:
+    """G2 canonical signature: `canonicals` is the pipeline's slot-keyed
+    input map ({"dossier": [...]}); `context` supplies the bound task
+    context (the dossier_disposed disposition lives there), the input
+    slot paths (traceability re-hashes current bytes) and the run's
+    out_dir (recorded hashes come from the sealed export)."""
+    docs = list(canonicals.get("dossier") or ())
+    context = context or CheckContext()
+    source_dir = context.input_paths.get("dossier")
     # recorded: file->sha256 as written into the exported dossier_result.json
-    #   (the sealed deliverable). Pass it whenever the pipeline may have
-    #   been rebuilt — re-ingest recomputes d.source_sha256 from the
-    #   *current* bytes, so a doc edited between the original run and a
-    #   restart would otherwise re-bless itself. Fall back to the docs'
-    #   recorded hashes when no export exists (unit callers).
+    #   (the sealed deliverable). A rebuilt pipeline re-ingests CURRENT
+    #   bytes, so d.source_sha256 alone can't catch post-run input edits;
+    #   the report's recorded hashes can. Fall back to the docs' hashes
+    #   when no export exists (unit callers).
+    recorded = _recorded_hashes(context.out_dir)
     if recorded is None:
         recorded = {d.source_file: d.source_sha256 for d in docs}
     # disposed: a human explicitly chose "vẫn trình duyệt kèm cảnh báo" —
     #   their disposition upgrades verdict fail->warn for sealing. A fail
     #   verdict that was never dispositioned must NOT seal.
+    disposed = bool(context.task_context.get("dossier_disposed"))
 
     # --- doc_partition: every input doc is covered by at least one check
     #     row (or named in a detail) — nothing silently dropped. ---
@@ -339,3 +300,47 @@ def _deliverable_integrity(
         ok,
         json.dumps({"notes": notes}, ensure_ascii=False),
     )
+
+
+SPEC = OutcomeSpec(
+    outcome_type="dossier_check",
+    required_checks=("doc_partition", "verdict_recompute", "traceability"),
+    description=(
+        "Kiểm tra hồ sơ chứng từ lô hàng: canonical docs -> check "
+        "nhất quán chéo (HAWB/CI/số lượng/trọng lượng/bên mua) -> "
+        "exceptions + verdict + manifest."
+    ),
+    requires_inputs=(
+        InputReq(
+            "dossier_zip",
+            ".zip",
+            "Zip chứa chứng từ lô hàng (txt/pdf/xml)",
+            entry_accept=".xml,.pdf,.txt",
+        ),
+    ),
+    # dossier must outrank recon on a mixed intent — "hồ sơ hóa đơn lô
+    # hàng" is a dossier task (the invoice docs live inside it)
+    route=RouteInfo(
+        patterns=(
+            r"hồ sơ|chứng từ|dossier|lô hàng|tờ khai|packing|manifest|hawb",
+        ),
+        priority=10,
+        label="kiểm tra hồ sơ chứng từ lô hàng",
+        example="kiểm tra hồ sơ chứng từ lô hàng",
+        description=(
+            "kiểm tra hồ sơ chứng từ của một lô hàng (CI, PKL, HAWB "
+            "manifest, tờ khai hải quan, debit note)"
+        ),
+    ),
+    intent_template="Kiểm tra hồ sơ chứng từ lô hàng",
+    pipeline_factory=_pipeline_factory,
+    ask_back=_ask_back,
+    build_checks=build_checks,
+    summarize=_summarize,
+    correction_prompt="Upload zip chứng từ đã sửa (dossier_zip)",
+    result_basename="dossier_result.json",
+    # a disposition binds the attempt it answered — a fresh run must
+    # re-earn it, not inherit an approval of different failures
+    reset_context_keys=("dossier_disposed",),
+)
+

@@ -190,7 +190,7 @@ def test_validators_catch_tampered_result():
 
     docs = _docs()
     result = check_dossier(docs)
-    checks = {c.name: c for c in build_checks(docs, result)}
+    checks = {c.name: c for c in build_checks({"dossier": docs}, result)}
     assert checks["doc_partition"].result.value == "pass"
     assert checks["verdict_recompute"].result.value == "pass"
     assert checks["traceability"].result.value == "pass"
@@ -208,7 +208,7 @@ def test_validators_catch_tampered_result():
         for r in result.rows
     ]
     result.verdict = "fail"
-    checks = {c.name: c for c in build_checks(docs, result)}
+    checks = {c.name: c for c in build_checks({"dossier": docs}, result)}
     assert checks["verdict_recompute"].result.value == "fail"
 
 
@@ -368,6 +368,7 @@ def test_unmeasured_quantities_warn_not_pass():
 def test_traceability_recatches_changed_input(tmp_path):
     """A doc edited after ingest must break traceability, not pass on
     the stale hash."""
+    from ewcp.kernel.outcome import CheckContext
     from ewcp.outcomes.dossier_check.checks import check_dossier
     from ewcp.outcomes.dossier_check.spec import build_checks
 
@@ -380,7 +381,7 @@ def test_traceability_recatches_changed_input(tmp_path):
     (tmp_path / docs[0].source_file).write_bytes(b"tampered input bytes")
     checks = {
         c.name: c
-        for c in build_checks(docs, result, source_dir=tmp_path)
+        for c in build_checks({"dossier": docs}, result, context=CheckContext(input_paths={"dossier": tmp_path}))
     }
     assert checks["traceability"].result.value == "fail"
 
@@ -507,11 +508,26 @@ def test_traceability_binds_recorded_not_reingested(tmp_path):
     """After a restart the pipeline re-ingests CURRENT bytes — a tampered
     doc re-blesses itself unless traceability compares against the
     report's recorded hashes."""
+    from ewcp.kernel.outcome import CheckContext
     from ewcp.outcomes.dossier_check.checks import check_dossier
     from ewcp.outcomes.dossier_check.spec import build_checks
 
     docs = _docs()
     recorded = {d.source_file: d.source_sha256 for d in docs}
+    # the sealed export is what traceability binds — write it where the
+    # check context's out_dir points
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "dossier_result.json").write_text(
+        json.dumps(
+            {
+                "documents": [
+                    {"file": f, "sha256": s}
+                    for f, s in recorded.items()
+                ]
+            }
+        )
+    )
     for d in docs:
         (tmp_path / d.source_file).write_bytes(
             (FIX / d.source_file).read_bytes()
@@ -531,7 +547,11 @@ def test_traceability_binds_recorded_not_reingested(tmp_path):
     checks = {
         c.name: c
         for c in build_checks(
-            docs, result, source_dir=tmp_path, recorded=recorded
+            {"dossier": docs}, result,
+            context=CheckContext(
+                input_paths={"dossier": tmp_path},
+                out_dir=out_dir,
+            ),
         )
     }
     assert checks["traceability"].result.value == "fail"
@@ -540,17 +560,18 @@ def test_traceability_binds_recorded_not_reingested(tmp_path):
 def test_fail_verdict_needs_disposition_to_seal():
     """dossier_outcome fails on a raw fail verdict; an explicit human
     disposition is the only override."""
+    from ewcp.kernel.outcome import CheckContext
     from ewcp.outcomes.dossier_check.checks import check_dossier
     from ewcp.outcomes.dossier_check.spec import build_checks
 
     docs = [d for d in _docs() if d.doc_type is not DocType.PACKING_LIST]
     result = check_dossier(docs)
     assert result.verdict == "fail"
-    checks = {c.name: c for c in build_checks(docs, result)}
+    checks = {c.name: c for c in build_checks({"dossier": docs}, result)}
     assert checks["dossier_outcome"].result.value == "fail"
     checks = {
         c.name: c
-        for c in build_checks(docs, result, disposed=True)
+        for c in build_checks({"dossier": docs}, result, context=CheckContext(task_context={"dossier_disposed": True}))
     }
     assert checks["dossier_outcome"].result.value == "pass"
     detail = json.loads(checks["dossier_outcome"].detail)
