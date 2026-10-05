@@ -114,6 +114,39 @@ def _customs_decl(text: str) -> dict[str, str]:
     return f
 
 
+_BL_LABELED_RE = re.compile(
+    r"[HM]?B/?L\s*NO\.?:\s*([A-Z0-9-]+)", re.IGNORECASE
+)
+
+
+def _bill_of_lading(text: str) -> dict[str, str]:
+    f: dict[str, str] = {}
+    # the transport-doc number feeds the same cross-doc binding field
+    # as an airwaybill's HAWB — one shipment carries exactly one
+    if v := _m(_BL_LABELED_RE, text):
+        f["hawb_no"] = v
+    elif v := _m(_HAWB_RE, text):
+        f["hawb_no"] = v
+    if m := re.search(
+        r"(?:No\.?\s*of\s*)?Packages?\s*:?\s*(\d+)", text, re.IGNORECASE
+    ):
+        f["pieces"] = m.group(1)
+    if m := re.search(
+        r"Gross\s*Weight\s*:?\s*([\d.,]+)\s*KGS?", text, re.IGNORECASE
+    ):
+        f["gross_kg"] = m.group(1)
+    # first company-looking line after the Consignee label
+    if m := re.search(r"Consignee\b", text):
+        for line in text[m.end() :].splitlines()[:8]:
+            cand = line.strip().lstrip(":").strip()
+            if _CONSIGNEE_RE.match(cand) and _COMPANY_TAIL_RE.search(
+                cand
+            ):
+                f["consignee"] = cand
+                break
+    return f
+
+
 def _debit_note(text: str) -> dict[str, str]:
     f: dict[str, str] = {}
     if m := re.search(r"(\d+)\s*PACKAGE", text, re.IGNORECASE):
@@ -127,6 +160,7 @@ def _debit_note(text: str) -> dict[str, str]:
 
 _EXTRACTORS = {
     DocType.MANIFEST: _manifest,
+    DocType.BILL_OF_LADING: _bill_of_lading,
     DocType.ARRIVAL_NOTICE: _arrival,
     DocType.COMMERCIAL_INVOICE: _commercial_invoice,
     DocType.PACKING_LIST: _packing_list,
