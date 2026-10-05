@@ -116,6 +116,16 @@ _DOC_SUFFIXES = {".xml", ".pdf", ".txt"}
 # headroom for multipart boundaries/headers when pre-checking Content-Length
 _MULTIPART_OVERHEAD = 1024 * 1024
 
+# Run-view `counts` wire keys for the seeded pack counters — the pane's
+# legacy display names. Any other int key a pack's spec.summarize emits
+# (n_pos, n_receipts, ...) passes through verbatim so the pane and the
+# static demo UI render pack-specific counters generically.
+_COUNT_KEY_RENAME = {
+    "n_invoices": "invoices",
+    "n_book_rows": "book_rows",
+    "n_docs": "docs",
+}
+
 logger = logging.getLogger(__name__)
 
 
@@ -595,11 +605,14 @@ def create_app(
                 summary = json.loads(p.read_text())
                 view["ingest_errors"] = summary.get("ingest_errors", [])
                 view["skipped"] = summary.get("skipped", [])
-                view["counts"] = {
-                    "invoices": summary.get("n_invoices", 0),
-                    "book_rows": summary.get("n_book_rows", 0),
-                    "docs": summary.get("n_docs", 0),
-                }
+                # counters are pack-owned (spec.summarize) — emit only
+                # what the pack actually counted instead of zero-filling
+                # counters it does not have.
+                counts: dict[str, int] = {}
+                for k, v in summary.items():
+                    if isinstance(v, int) and not isinstance(v, bool):
+                        counts[_COUNT_KEY_RENAME.get(k, k)] = v
+                view["counts"] = counts
             except (OSError, json.JSONDecodeError):
                 pass
         if run.status is TaskStatus.FAILED and run.receipt is not None:
@@ -2628,6 +2641,7 @@ def create_app(
     def _fixture_entry(name: str) -> tuple[bytes, str, str] | None:
         """(content, media_type, filename) for allowlisted names."""
         recon = _fixtures_root / "recon"
+        three_way = _fixtures_root / "three_way"
         table: dict[
             str, tuple[str, Path, tuple[str, ...]]
         ] = {
@@ -2643,6 +2657,32 @@ def create_app(
                 "zip", recon / "real_anonymized", ("Hồ_Sơ_TT",)
             ),
             "dossier_sea": ("zip", _fixtures_root / "dossier_sea", ()),
+            # three_way_match — exception-rich batch (every match status
+            # lands: matched, variances, NO_PO, DUPLICATE, DORMANT_PO),
+            # an all-MATCHED clean set, and a corrupt PO for the
+            # quarantine path. File slots get the raw csv; the zip slot
+            # gets the invoice bundle.
+            "three_way_po": (
+                "file", three_way / "po" / "po_batch.csv", ()
+            ),
+            "three_way_receipts": (
+                "file", three_way / "receipts" / "receipts_main.csv", ()
+            ),
+            "three_way_invoices": ("zip", three_way / "invoices", ()),
+            "three_way_po_clean": (
+                "file", three_way / "clean" / "po" / "po_clean.csv", ()
+            ),
+            "three_way_receipts_clean": (
+                "file",
+                three_way / "clean" / "receipts" / "rcpt_clean.csv",
+                (),
+            ),
+            "three_way_invoices_clean": (
+                "zip", three_way / "clean" / "invoices", ()
+            ),
+            "three_way_po_corrupt": (
+                "file", three_way / "corrupt_po" / "po_bad.csv", ()
+            ),
         }
         entry = table.get(name)
         if entry is None:
