@@ -1170,7 +1170,7 @@ def create_app(
             # already supplied: a partial upload must still be on disk
             # when the remaining inputs arrive or the run can never
             # resume (supply_inputs checks the slot dirs, not memory)
-            _write_inputs(task.task_id, payloads, bbytes)
+            _write_inputs(task.task_id, payloads, bbytes or None)
             _write_inputs(
                 task.task_id, dossier_payloads, None, zip_slot="dossier"
             )
@@ -1188,7 +1188,7 @@ def create_app(
             )
             return _run_view(run)
 
-        _write_inputs(task.task_id, payloads, bbytes)
+        _write_inputs(task.task_id, payloads, bbytes or None)
         _write_inputs(
             task.task_id, dossier_payloads, None, zip_slot="dossier"
         )
@@ -1268,7 +1268,8 @@ def create_app(
         inv_dir = run_input / "invoices"
         if inv_dir.is_dir() and any(inv_dir.iterdir()):
             have.add("invoices_zip")
-        if (run_input / "books.csv").is_file():
+        books_path = run_input / "books.csv"
+        if books_path.is_file() and books_path.stat().st_size > 0:
             have.add("books")
         dossier_dir = run_input / "dossier"
         if dossier_dir.is_dir() and any(dossier_dir.iterdir()):
