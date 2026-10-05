@@ -44,6 +44,7 @@ from .models import (
     TaskStatus,
     WorkRun,
 )
+from .schedule import Schedule
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS workruns (
@@ -115,6 +116,28 @@ CREATE TABLE IF NOT EXISTS metric_events (
 );
 CREATE INDEX IF NOT EXISTS idx_metric_events_tenant_kind_ts
     ON metric_events(tenant_id, kind, ts);
+CREATE TABLE IF NOT EXISTS schedules (
+    schedule_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    outcome_type TEXT NOT NULL,
+    cron TEXT NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    context_json TEXT NOT NULL DEFAULT '{}',
+    input_bindings_json TEXT NOT NULL DEFAULT '{}',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    next_run_at REAL,
+    last_run_at REAL,
+    last_workrun_id TEXT,
+    idem_key TEXT,
+    created_at REAL NOT NULL
+);
+-- Idempotency-Key names the schedule durably: same (tenant, key) is the
+-- same resource — a replay returns the first schedule, not a new row
+-- (no TTL: the key IS the resource identity, not a dedupe window).
+CREATE UNIQUE INDEX IF NOT EXISTS idx_schedules_tenant_idem
+    ON schedules(tenant_id, idem_key) WHERE idem_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_schedules_due
+    ON schedules(enabled, next_run_at);
 """
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -795,6 +818,153 @@ class SqliteStore:
                 " FROM workruns WHERE updated_at < ?",
                 (cutoff_epoch,),
             ).fetchall()
+
+    # --- Schedules (P2a: nhịp kế toán định kỳ) ---
+    #
+    # A Schedule fires one governed TaskRequest when its cron is due —
+    # the row records the bound context + last fire so a restart never
+    # loses the cadence. `next_run_at` is the due cursor the scheduler
+    # CAS-claims on.
+
+    @staticmethod
+    def _schedule_from_row(row: tuple[Any, ...]) -> Schedule:
+        return Schedule(
+            schedule_id=row[0],
+            tenant_id=row[1],
+            outcome_type=row[2],
+            cron=row[3],
+            timezone=row[4],
+            context=json.loads(row[5] or "{}"),
+            input_bindings=json.loads(row[6] or "{}"),
+            enabled=bool(row[7]),
+            next_run_at=row[8],
+            last_run_at=row[9],
+            last_workrun_id=row[10],
+            created_at=row[11],
+        )
+
+    _SCHEDULE_COLS = (
+        "schedule_id, tenant_id, outcome_type, cron, timezone,"
+        " context_json, input_bindings_json, enabled, next_run_at,"
+        " last_run_at, last_workrun_id, created_at"
+    )
+
+    def insert_schedule(self, s: Schedule) -> None:
+        """Strict INSERT — an (tenant, idem_key) collision raises
+        IntegrityError so the API layer can replay the stored winner
+        instead of overwriting it."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO schedules"
+                " (schedule_id, tenant_id, outcome_type, cron, timezone,"
+                "  context_json, input_bindings_json, enabled,"
+                "  next_run_at, last_run_at, last_workrun_id, idem_key,"
+                "  created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    s.schedule_id,
+                    s.tenant_id,
+                    s.outcome_type,
+                    s.cron,
+                    s.timezone,
+                    json.dumps(s.context, ensure_ascii=False),
+                    json.dumps(s.input_bindings, ensure_ascii=False),
+                    int(s.enabled),
+                    s.next_run_at,
+                    s.last_run_at,
+                    s.last_workrun_id,
+                    s.idem_key,
+                    s.created_at,
+                ),
+            )
+
+    def load_schedule(self, schedule_id: str) -> Schedule:
+        row = self._conn.execute(
+            f"SELECT {self._SCHEDULE_COLS} FROM schedules"
+            " WHERE schedule_id=?",
+            (schedule_id,),
+        ).fetchone()
+        if row is None:
+            raise KernelError(f"unknown schedule {schedule_id!r}")
+        return self._schedule_from_row(row)
+
+    def list_schedules(self, tenant_id: str) -> list[Schedule]:
+        """Tenant-partitioned, oldest first."""
+        with self._lock:
+            return [
+                self._schedule_from_row(r)
+                for r in self._conn.execute(
+                    f"SELECT {self._SCHEDULE_COLS} FROM schedules"
+                    " WHERE tenant_id=? ORDER BY created_at",
+                    (tenant_id,),
+                )
+            ]
+
+    def schedule_by_idem(
+        self, tenant_id: str, key: str
+    ) -> Schedule | None:
+        """The schedule a client's Idempotency-Key maps to, or None."""
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT {self._SCHEDULE_COLS} FROM schedules"
+                " WHERE tenant_id=? AND idem_key=?",
+                (tenant_id, key),
+            ).fetchone()
+        return self._schedule_from_row(row) if row else None
+
+    def delete_schedule(self, schedule_id: str) -> None:
+        """Tenant scoping is the caller's job — this deletes by id."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM schedules WHERE schedule_id=?",
+                (schedule_id,),
+            )
+
+    def due_schedules(self, now: float) -> list[Schedule]:
+        """Enabled schedules whose fire time has arrived, oldest due
+        first — a fair order when several tenants fell behind together."""
+        with self._lock:
+            return [
+                self._schedule_from_row(r)
+                for r in self._conn.execute(
+                    f"SELECT {self._SCHEDULE_COLS} FROM schedules"
+                    " WHERE enabled=1 AND next_run_at IS NOT NULL"
+                    " AND next_run_at<=? ORDER BY next_run_at",
+                    (now,),
+                )
+            ]
+
+    def claim_schedule_fire(
+        self,
+        schedule_id: str,
+        expected_next: float | None,
+        new_next: float | None,
+        fired_at: float,
+    ) -> bool:
+        """Compare-and-swap claim on a due schedule: only the tick that
+        moves `next_run_at` away from `expected_next` owns the fire —
+        racing ticks on the same row can never double-fire. Advances
+        next_run_at to the first fire after `fired_at` (catch-up once).
+        `IS ?` compares NULL correctly.
+        """
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE schedules SET next_run_at=?, last_run_at=?"
+                " WHERE schedule_id=? AND enabled=1"
+                " AND next_run_at IS ?",
+                (new_next, fired_at, schedule_id, expected_next),
+            )
+            return cur.rowcount == 1
+
+    def set_schedule_last_workrun(
+        self, schedule_id: str, workrun_id: str
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE schedules SET last_workrun_id=?"
+                " WHERE schedule_id=?",
+                (workrun_id, schedule_id),
+            )
 
     def interrupted_runs(self) -> list[str]:
         """Ids of runs persisted as `running` — the process died before
