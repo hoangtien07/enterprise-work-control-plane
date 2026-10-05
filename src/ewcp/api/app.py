@@ -17,6 +17,8 @@ Endpoints:
   POST   /schedules                  create a recurring governed intake
   GET    /schedules[/{id}]           tenant's schedules
   DELETE /schedules/{id}             remove a schedule
+  POST   /intake/email               inbound email -> governed intake
+                                     (raw RFC822 from the tenant's relay)
 
 P0 demo hardening (demo-council-2026-10):
 - Tenant auth: when `tenant_keys` (api_key -> tenant_id) is configured,
@@ -87,6 +89,15 @@ from ewcp.kernel.outcome import (
     InputReq,
     OutcomeRegistry,
     OutcomeSpec,
+)
+from ewcp.kernel.email_ingest import (
+    map_attachments,
+    message_id_key,
+    parse_allowlist,
+    parse_email_tokens,
+    parse_mime,
+    sender_allowed,
+    sender_hash,
 )
 from ewcp.kernel.persistence import SqliteStore
 from ewcp.kernel.run import WorkRunEngine
@@ -214,6 +225,11 @@ def create_app(
     abandoned_ttl_s: float | None = None,
     scheduler_poll_s: float | None = None,
     require_auth: bool | None = None,
+    email_tokens: dict[str, str] | None = None,
+    email_senders: dict[str, tuple[str, ...] | list[str]] | None = None,
+    email_max_bytes: int | None = None,
+    email_max_attachments: int | None = None,
+    email_max_text: int | None = None,
     llm_api_key: str | None = None,
     llm_model: str = "gemini-3.5-flash",
     llm_budget_usd: float = 0.50,
@@ -253,6 +269,36 @@ def create_app(
         # (single-shot deploys, tests driving tick() manually)
         scheduler_poll_s = float(
             os.environ.get("EWCP_SCHEDULER_POLL_S", "30")
+        )
+
+    # Email intake (P2a): fail-closed — no EWCP_EMAIL_TOKENS means the
+    # endpoint does not exist (404); a tenant with no EWCP_EMAIL_SENDERS
+    # entry denies every sender (403).
+    if email_tokens is None:
+        email_tokens = parse_email_tokens(
+            os.environ.get("EWCP_EMAIL_TOKENS", "")
+        )
+    if email_senders is None:
+        email_senders = parse_allowlist(
+            os.environ.get("EWCP_EMAIL_SENDERS", "")
+        )
+    email_senders = {
+        t: tuple(str(s).strip().lower() for s in pats)
+        for t, pats in email_senders.items()
+    }
+    if email_max_bytes is None:
+        email_max_bytes = int(
+            os.environ.get("EWCP_EMAIL_MAX_BYTES", str(25 * 1024 * 1024))
+        )
+    if email_max_attachments is None:
+        email_max_attachments = int(
+            os.environ.get("EWCP_EMAIL_MAX_ATTACHMENTS", "20")
+        )
+    if email_max_text is None:
+        # subject+body chars offered to the intent router — the LLM only
+        # ever sees this intent string, never raw MIME or headers
+        email_max_text = int(
+            os.environ.get("EWCP_EMAIL_MAX_TEXT", "4000")
         )
 
     # HMAC key sealing manifests: without it /verify can only prove file
@@ -1970,6 +2016,286 @@ def create_app(
             "thread_id": thread_id,
             "runs": [_run_view(r) for r in runs],
         }
+
+    @app.post("/intake/email")
+    @limiter.limit(run_rate_limit)
+    async def intake_email(request: Request):
+        """Email -> governed intake (P2a spike). One RFC822 message per
+        call, POSTed by the tenant's mail relay (Postfix pipe, Stalwart
+        webhook, Mailgun `body-mime`, SES) as `message/rfc822`, or as a
+        `mime`/`body-mime` form field when the relay can't set the
+        content type.
+
+        Auth: the X-Ewcp-Email-Token / Bearer credential maps to a
+        tenant (EWCP_EMAIL_TOKENS — same dual format as TENANT_KEYS);
+        EWCP_EMAIL_SENDERS is the per-tenant sender allowlist (exact
+        address or `*@domain`). Both fail closed.
+
+        Attachments land on the routed spec's declared input slots via
+        kernel.email_ingest.map_attachments — deterministic name or
+        unique-extension matches only; ambiguous/foreign files come
+        back in `unmapped_attachments`, never silently dropped or
+        guessed into a slot. Missing required inputs pause the run
+        AWAITING_INPUT + missing_input — the email path never bypasses
+        governance. Message-ID dedupes relay redelivery through the
+        same idempotency store as /tasks (digest only — no PII)."""
+        if not email_tokens:
+            raise HTTPException(404, "email intake is not configured")
+        token = (
+            request.headers.get("x-ewcp-email-token") or ""
+        ).strip()
+        if not token:
+            auth = request.headers.get("authorization", "")
+            if auth.lower().startswith("bearer "):
+                token = auth[7:].strip()
+        tenant = next(
+            (
+                t
+                for k, t in email_tokens.items()
+                if hmac.compare_digest(k, token)
+            ),
+            None,
+        )
+        if tenant is None:
+            raise HTTPException(401, "invalid email intake token")
+        _sweep_retention()
+
+        ctype = (
+            (request.headers.get("content-type") or "")
+            .split(";")[0]
+            .strip()
+            .lower()
+        )
+        if ctype == "message/rfc822":
+            raw = await request.body()
+        elif ctype in (
+            "multipart/form-data",
+            "application/x-www-form-urlencoded",
+        ):
+            form = await request.form()
+            v = form.get("mime") or form.get("body-mime")
+            if v is None:
+                raise HTTPException(
+                    400,
+                    "no mime payload (message/rfc822 body or "
+                    "'mime'/'body-mime' form field)",
+                )
+            raw = (
+                await v.read()
+                if hasattr(v, "read")
+                else str(v).encode()
+            )
+        else:
+            raise HTTPException(
+                415,
+                "expected message/rfc822 body or mime/body-mime form "
+                "field",
+            )
+        if len(raw) > email_max_bytes:
+            raise HTTPException(
+                413, f"email exceeds {email_max_bytes} bytes"
+            )
+
+        parsed = parse_mime(raw)
+        if not parsed.sender:
+            raise HTTPException(400, "unparseable email (missing From)")
+        if not sender_allowed(
+            parsed.sender, email_senders.get(tenant, ())
+        ):
+            raise HTTPException(403, "sender not allowed for tenant")
+        if len(parsed.attachments) > email_max_attachments:
+            raise HTTPException(
+                413,
+                f"{len(parsed.attachments)} attachments > "
+                f"cap {email_max_attachments}",
+            )
+        if sum(len(d) for _, d in parsed.attachments) > (
+            max_unpacked_bytes
+        ):
+            raise HTTPException(413, "attachments exceed total cap")
+
+        idem_key = (
+            message_id_key(parsed.message_id)
+            if parsed.message_id
+            else ""
+        )
+        intent = (parsed.subject + "\n" + parsed.text).strip()[
+            :email_max_text
+        ]
+        intent_h = _intent_hash(intent) if intent else ""
+        if idem_key:
+            wid = store.lookup_idempotency_key(
+                tenant, idem_key, idempotency_ttl_s
+            )
+            if wid is not None:
+                try:
+                    run = store.load_run(wid)
+                except Exception:
+                    run = None  # stale key — run deleted under it
+                if run is not None:
+                    store.save_metric_event(
+                        tenant,
+                        "intake",
+                        intent_hash=intent_h,
+                        route_via="idempotent_replay",
+                        outcome=run.task.outcome_type,
+                        workrun_id=wid,
+                    )
+                    return JSONResponse(
+                        _run_view(run),
+                        headers={"Idempotent-Replay": "true"},
+                    )
+        if not intent:
+            raise HTTPException(
+                422, "email carries no intent (empty subject and body)"
+            )
+
+        guard = BudgetGuard(
+            workrun_id=f"intent:{tenant}:{time.time_ns()}",
+            cap_usd=llm_budget,
+        )
+        try:
+            routed = route_intent(
+                intent,
+                outcomes,
+                llm=llm_gateway,
+                guard=guard,
+                model=llm_model,
+            )
+        except Exception:
+            # budget exhausted / provider down — degrade to keyword
+            routed = route_intent(intent, outcomes)
+        if routed.outcome_type is None:
+            _record_clarify(tenant, intent_h, "email")
+            return {
+                "status": "clarify",
+                "clarify_question": routed.clarify_question
+                or "Anh mô tả lại việc cần làm?",
+                "router_via": routed.via,
+            }
+
+        spec = outcomes.get(routed.outcome_type)
+        reqs = {r.name: r for r in spec.requires_inputs}
+        uploads, unmapped = map_attachments(
+            spec, parsed.attachments
+        )
+        # materialize mapped attachments under slot rules — the same
+        # caps the multipart lane enforces, per input kind
+        for name, members in list(uploads.items()):
+            req = reqs[name]
+            if len(members) > 1 and not (req.is_multi):
+                raise HTTPException(
+                    422,
+                    f"{name} chỉ nhận một file "
+                    f"({len(members)} file được gửi)",
+                )
+            out: list[tuple[str, bytes]] = []
+            for fname, data in members:
+                if req.is_zip:
+                    out.extend(
+                        _read_zip_payloads(
+                            data,
+                            fname,
+                            req.entry_suffixes or _DOC_SUFFIXES,
+                        )
+                    )
+                else:
+                    if len(data) > max_books_bytes:
+                        raise HTTPException(
+                            413,
+                            f"{fname} exceeds {max_books_bytes} bytes",
+                        )
+                    out.append((fname, data))
+            uploads[name] = out
+
+        ctx = {
+            "thread_id": "",  # filled with task_id below
+            "intent": intent,
+            "router_via": routed.via,
+            "intake_via": "email",
+            "email_sender_hash": sender_hash(parsed.sender),
+            **routed.context,
+        }
+        ctx = _validate_context(spec, ctx)
+        task = TaskRequest(
+            intent=intent,
+            mode=TaskMode.GOVERNED_OUTCOME,
+            outcome_type=routed.outcome_type,
+            tenant_id=tenant,
+            context=ctx,
+        )
+        task = replace(
+            task, context={**task.context, "thread_id": task.task_id}
+        )
+        # pre-allocate the run so the Message-ID claim names it before
+        # dispatch — replay-safe against relay redelivery
+        run = WorkRun(task=task)
+        if idem_key:
+            claimed_wid = store.claim_idempotency_key(
+                tenant, idem_key, run, idempotency_ttl_s
+            )
+            if claimed_wid != run.workrun_id:
+                store.save_metric_event(
+                    tenant,
+                    "intake",
+                    intent_hash=intent_h,
+                    route_via="idempotent_replay",
+                    outcome=routed.outcome_type,
+                    workrun_id=claimed_wid,
+                )
+                return JSONResponse(
+                    _run_view(store.load_run(claimed_wid)),
+                    headers={"Idempotent-Replay": "true"},
+                )
+        # email is human-originated demand: a routed intake resolves an
+        # open clarify as 'converted' (unlike a machine cron fire)
+        _record_routed(
+            tenant,
+            intent_h,
+            "email",
+            routed.outcome_type,
+            run.workrun_id,
+        )
+        _write_uploads(task.task_id, uploads)
+        missing = [
+            i
+            for i in spec.requires_inputs
+            if i.required and i.name not in uploads
+        ]
+        if missing:
+            run.mark_awaiting_input()
+            store.save_run(run)
+            store.save_decision(
+                HumanDecision(
+                    workrun_id=run.workrun_id,
+                    prompt="Thiếu đầu vào: "
+                    + ", ".join(i.label_vn for i in missing),
+                    options=("provided",),
+                    kind="missing_input",
+                )
+            )
+            view = _run_view(run)
+            if unmapped:
+                view["unmapped_attachments"] = unmapped
+            return view
+
+        pipeline = _pipeline_for(task)
+        try:
+            run, pipeline = await run_in_threadpool(
+                _sync_execute, task, run.workrun_id
+            )
+        except Exception as exc:
+            raise HTTPException(
+                422, f"pipeline failed: {type(exc).__name__}"
+            )
+        finally:
+            _write_summary(task.task_id, routed.outcome_type, pipeline)
+        app.state.pipelines[run.workrun_id] = pipeline
+        _post_run_decisions(run, pipeline)
+        view = _run_view(run)
+        if unmapped:
+            view["unmapped_attachments"] = unmapped
+        return view
 
     @app.get("/workruns/{workrun_id}/outcome")
     def outcome_detail(workrun_id: str, request: Request):
