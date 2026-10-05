@@ -988,3 +988,39 @@ def test_retention_sweep_frees_pipeline(tmp_path, store_dir):
     assert app.state.pipelines.get(wid) is not None
     _post_task(c, intent="đối soát hóa đơn", files=_uploads())
     assert app.state.pipelines.get(wid) is None
+
+
+def test_intake_with_zip_only_keeps_waiting_for_books(client, tmp_path):
+    """Regression (BenchC): a zip-only intake must NOT write a 0-byte
+    books.csv — the empty file used to satisfy the supply_inputs `have`
+    check, bypass the books gate and run with an empty ledger."""
+    resp = _post_task(
+        client,
+        intent="đối soát hóa đơn",
+        files={
+            "invoices_zip": (
+                "z.zip", _zip_of(FIX / "invoices"), "application/zip"
+            )
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "awaiting_input"
+    wid = body["workrun_id"]
+    task_id = body["thread_id"]
+    # no phantom 0-byte books.csv on disk
+    assert not (tmp_path / "work" / task_id / "input" / "books.csv").exists()
+
+    # supply only the books slot — invoices already on disk -> resumes
+    resp = client.post(
+        f"/tasks/{wid}/inputs",
+        files={
+            "books": (
+                "misa_export.csv",
+                (FIX / "books" / "misa_export.csv").read_bytes(),
+                "text/csv",
+            )
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "candidate_complete"
