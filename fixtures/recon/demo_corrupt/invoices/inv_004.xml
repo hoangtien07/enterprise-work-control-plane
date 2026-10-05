@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SYNTHETIC — DUPLICATE case pair: two book entries share this invoice key -->
+<HDon>
+  <DLHDon>
+    <TTChung>
+      <KHMSHDon>1C25TAA</KHMSHDon>
+      <SHDon>0000104</SHDon>
+      <NgayLap>2025-09-15</NgayLap>
+    </TTChung>
+    <NBan>
+      <Ten>Cong ty TNHH Mau Delta</Ten>
+      <MST>0100000004</MST>
+    </NBan>
+    <NMua>
+      <Ten>Cong ty TNHH Mau Buyer</Ten>
+      <MST>0300000001</MST>
+    </NMua>
+    <LHHDon>
+      <InvoiceLine>
+        <Ten>Dich vu mau D</Ten>
+        <SoLuong>3</SoLuong>
+        <DonGia>300000</DonGia>
+        <ThanhTien>900000</ThanhTien>
+        <ThueSuat>0.1</ThueSuat>
+        <TienThue>90000</TienThue>
+      </InvoiceLine>
+    </LHHDon>
+    <TToan>
+      <TgTCThue>900000</TgTCThue>
+      <TgTThue>90000</TgTThue>
+      <TgTTTBSo>990000</TgTTTBSo>
+    </TToan>
+  </DLHDon>
+</HDon>
