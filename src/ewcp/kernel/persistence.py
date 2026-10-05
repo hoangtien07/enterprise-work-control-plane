@@ -71,6 +71,8 @@ CREATE TABLE IF NOT EXISTS manifests (
     checks_json TEXT NOT NULL,
     manifest_hash TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_manifests_hash
+    ON manifests(manifest_hash);
 CREATE TABLE IF NOT EXISTS ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     workrun_id TEXT NOT NULL,
@@ -463,6 +465,27 @@ class SqliteStore:
             manifest_hash=row[1],
             seal=row[2],
             deliverables=tuple(json.loads(row[3] or "[]")),
+        )
+
+    def load_manifest_by_hash(
+        self, manifest_hash: str
+    ) -> VerificationManifest:
+        """Public permalink lookup — the hash is the capability, so this
+        read is intentionally NOT tenant-partitioned (anyone holding the
+        hash can already verify the sealed bytes it commits to)."""
+        row = self._conn.execute(
+            "SELECT workrun_id, checks_json, manifest_hash, seal,"
+            " deliverables_json FROM manifests WHERE manifest_hash=?",
+            (manifest_hash,),
+        ).fetchone()
+        if row is None:
+            raise KernelError(f"unknown manifest hash {manifest_hash!r}")
+        return VerificationManifest(
+            workrun_id=row[0],
+            checks=_checks_from_json(row[1]),
+            manifest_hash=row[2],
+            seal=row[3],
+            deliverables=tuple(json.loads(row[4] or "[]")),
         )
 
     # --- Spend ledger ---

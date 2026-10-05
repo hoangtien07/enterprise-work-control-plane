@@ -1248,3 +1248,144 @@ def test_tasks_idempotency_deleted_run_key_recovers(client):
     r2 = _post_task(client, intent="đối soát hóa đơn", files=_uploads(), headers=h)
     assert r2.status_code == 200
     assert r2.json()["workrun_id"] != wid
+
+
+# -- evidence.zip + verify permalink ---------------------------------------------
+
+def test_evidence_zip_bundle(sealed_client):
+    wid = _sealed_run(sealed_client)
+    resp = sealed_client.get(f"/workruns/{wid}/evidence.zip")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "application/zip"
+    assert "evidence-" in resp.headers["content-disposition"]
+
+    z = zipfile.ZipFile(io.BytesIO(resp.content))
+    # evidence.json carries the same payload as GET /evidence
+    ev_zip = json.loads(z.read("evidence.json"))
+    ev_api = sealed_client.get(f"/workruns/{wid}/evidence").json()
+    assert ev_zip == ev_api
+    assert ev_zip["manifest"]["manifest_hash"]
+
+    # every declared deliverable ships under deliverables/ with bytes
+    # matching its sealed sha256
+    names = [n for n in z.namelist() if n.startswith("deliverables/")]
+    assert len(names) == len(ev_zip["deliverables"])
+    by_sha = {
+        hashlib.sha256(z.read(n)).hexdigest(): n for n in names
+    }
+    for d in ev_zip["deliverables"]:
+        assert d["sha256"] in by_sha
+        assert d["name"] in by_sha[d["sha256"]]
+
+
+def test_evidence_zip_requires_manifest(client):
+    resp = _post_task(client, intent="đối soát hóa đơn", files=_uploads())
+    wid = resp.json()["workrun_id"]
+    assert client.get(f"/workruns/{wid}/evidence.zip").status_code == 404
+    assert client.get(
+        "/workruns/nonexistent/evidence.zip"
+    ).status_code == 404
+
+
+def test_evidence_zip_tenant_scoped(tmp_path):
+    """The zip is a workrun read: another tenant's key must 404 it."""
+    app = create_app(
+        store_dir=tmp_path / "s",
+        work_dir=tmp_path / "w",
+        tenant_keys={"k-a": "tenant-a", "k-b": "tenant-b"},
+    )
+    c = TestClient(app)
+    wid = _sealed_run_keyed(c, "k-a")
+    assert c.get(
+        f"/workruns/{wid}/evidence.zip", headers={"X-Api-Key": "k-b"}
+    ).status_code == 404
+    assert c.get(
+        f"/workruns/{wid}/evidence.zip", headers={"X-Api-Key": "k-a"}
+    ).status_code == 200
+
+
+def _sealed_run_keyed(client, api_key):
+    resp = client.post(
+        "/tasks",
+        headers={"X-Api-Key": api_key},
+        data={"intent": "đối soát hóa đơn"},
+        files=_uploads(),
+    )
+    assert resp.status_code == 200, resp.text
+    wid = resp.json()["workrun_id"]
+    h = {"X-Api-Key": api_key}
+    for q in resp.json()["pending_questions"]:
+        answer = (
+            "xác nhận đúng"
+            if q["kind"] == "anomaly_confirm"
+            else "giữ nguyên và trình duyệt"
+        )
+        client.post(
+            f"/workruns/{wid}/decisions",
+            headers=h,
+            json={
+                "decided_by": "kt@x.vn",
+                "answer": answer,
+                "decision_id": q["decision_id"],
+            },
+        )
+    resp = client.post(
+        f"/workruns/{wid}/decisions",
+        headers=h,
+        json={"decided_by": "kt@x.vn", "answer": "approve"},
+    )
+    assert resp.json()["status"] == "verified"
+    return wid
+
+
+def test_verify_permalink(sealed_client):
+    """GET /verify/{hash} — public permalink proving a seal exists."""
+    wid = _sealed_run(sealed_client)
+    mh = sealed_client.get(f"/workruns/{wid}/manifest").json()[
+        "manifest_hash"
+    ]
+    # no auth header needed — public by design
+    resp = sealed_client.get(f"/verify/{mh}")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["workrun_id"] == wid
+    assert body["seal_ok"] is True
+    assert body["manifest"]["manifest_hash"] == mh
+    assert body["manifest"]["seal"]
+
+
+def test_verify_permalink_no_seal_key(client):
+    """Without a seal key the permalink still resolves; seal_ok is null
+    (authenticity unprovable — same convention as POST /verify)."""
+    wid = _sealed_run(client)
+    mh = client.get(f"/workruns/{wid}/manifest").json()["manifest_hash"]
+    body = client.get(f"/verify/{mh}").json()
+    assert body["workrun_id"] == wid
+    assert body["seal_ok"] is None
+
+
+def test_verify_permalink_unknown_hash(client):
+    assert client.get(f"/verify/{'0' * 64}").status_code == 404
+    assert client.get("/verify/not-a-hash").status_code == 404
+
+
+def test_evidence_zip_feeds_post_verify(sealed_client):
+    """The zipped bundle is a complete verify input: unzip -> upload ->
+    PASS, no other endpoint needed."""
+    wid = _sealed_run(sealed_client)
+    z = zipfile.ZipFile(
+        io.BytesIO(sealed_client.get(f"/workruns/{wid}/evidence.zip").content)
+    )
+    files = [
+        ("files", (Path(n).name, z.read(n)))
+        for n in z.namelist()
+        if n.startswith("deliverables/")
+    ]
+    resp = sealed_client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", z.read("evidence.json")))
+        ]
+        + files,
+    )
+    assert resp.json()["verdict"] == "PASS"

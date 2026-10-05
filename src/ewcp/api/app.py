@@ -7,6 +7,10 @@ Endpoints:
   GET    /workruns/{id}/deliverables/{did}  download a produced artifact
   POST   /workruns/{id}/decisions    human approval -> close -> manifest
   GET    /workruns/{id}/manifest     sealed manifest once VERIFIED
+  GET    /workruns/{id}/evidence     evidence export (manifest + digests)
+  GET    /workruns/{id}/evidence.zip evidence + deliverables as one zip
+  GET    /verify/{manifest_hash}     public seal permalink (no auth)
+  POST   /verify                     verify-by-them: evidence + files
   DELETE /workruns/{id}              retention delete (run + artifacts)
 
 P0 demo hardening (demo-council-2026-10):
@@ -1399,18 +1403,11 @@ def create_app(
             raise HTTPException(500, "outcome unreadable")
         return {"outcome_type": run.task.outcome_type, "result": result}
 
-    @app.get("/workruns/{workrun_id}/evidence")
-    def evidence(workrun_id: str, request: Request):
+    def _evidence_view(run: WorkRun) -> dict:
         """Evidence export — what a verifier needs to check the result
         independently: sealed manifest + declared digests of every
         deliverable (spec 002 AC4)."""
-        run = _load_scoped(workrun_id, request)
-        try:
-            m = store.load_manifest(run.workrun_id)
-        except Exception:
-            raise HTTPException(
-                404, f"no manifest for workrun {workrun_id}"
-            )
+        m = store.load_manifest(run.workrun_id)  # raises -> caller 404s
         return {
             "workrun_id": run.workrun_id,
             "intent": run.task.intent,
@@ -1425,6 +1422,99 @@ def create_app(
                 }
                 for d in run.deliverables
             ],
+        }
+
+    @app.get("/workruns/{workrun_id}/evidence")
+    def evidence(workrun_id: str, request: Request):
+        run = _load_scoped(workrun_id, request)
+        try:
+            return _evidence_view(run)
+        except Exception:
+            raise HTTPException(
+                404, f"no manifest for workrun {workrun_id}"
+            )
+
+    @app.get("/workruns/{workrun_id}/evidence.zip")
+    def evidence_zip(workrun_id: str, request: Request):
+        """Evidence bundle as a downloadable zip: `evidence.json`
+        (identical to GET /evidence) plus every declared deliverable
+        under `deliverables/` — the one-shot export an auditor feeds to
+        POST /verify. Tenant-scoped like the other workrun reads; a
+        declared uri resolving outside this task's work dir -> 403
+        (same containment rule as the outcome/deliverable endpoints)."""
+        run = _load_scoped(workrun_id, request)
+        try:
+            ev = _evidence_view(run)
+        except Exception:
+            raise HTTPException(
+                404, f"no manifest for workrun {workrun_id}"
+            )
+        task_dir = (work_dir / run.task.task_id).resolve()
+        buf = io.BytesIO()
+        used: set[str] = set()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr(
+                "evidence.json",
+                json.dumps(ev, ensure_ascii=False, indent=2),
+            )
+            for d in run.deliverables:
+                if not d.uri:
+                    continue
+                p = Path(d.uri).resolve()
+                try:
+                    p.relative_to(task_dir)
+                except ValueError:
+                    raise HTTPException(
+                        403, "deliverable outside work boundary"
+                    )
+                if not p.is_file():
+                    # declared but missing on disk — the bundle must not
+                    # pretend it exists; verify-by-them reports it absent
+                    continue
+                name = p.name
+                if name in used:
+                    name = f"{d.deliverable_id}-{p.name}"
+                used.add(name)
+                z.write(p, f"deliverables/{name}")
+        return Response(
+            content=buf.getvalue(),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="evidence-{workrun_id}.zip"'
+                )
+            },
+        )
+
+    @app.get("/verify/{manifest_hash}")
+    @limiter.limit(rate_limit)
+    def verify_permalink(manifest_hash: str, request: Request):
+        """Verify permalink — proves a sealed manifest EXISTS for this
+        hash without any upload: returns the stored manifest plus
+        `seal_ok` (the HMAC seal recomputed server-side; null when no
+        seal key is configured). Public and cross-tenant by design —
+        the hash is the capability: anyone holding it can already
+        recompute it from the sealed bytes.
+
+        Scope: this attests a seal exists for the manifest — it does
+        NOT verify the deliverables' bytes. Byte-integrity still
+        requires the POST /verify upload path (evidence.json + files)."""
+        try:
+            m = store.load_manifest_by_hash(manifest_hash)
+        except Exception:
+            raise HTTPException(
+                404, f"unknown manifest hash {manifest_hash}"
+            )
+        seal_ok: bool | None = None
+        if seal_key is not None:
+            seal_ok = hmac.compare_digest(
+                compute_seal(m.manifest_hash or "", seal_key) or "",
+                m.seal or "",
+            )
+        return {
+            "manifest": _manifest_view(m),
+            "seal_ok": seal_ok,
+            "workrun_id": m.workrun_id,
         }
 
     @app.post("/verify")
