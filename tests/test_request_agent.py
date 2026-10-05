@@ -44,10 +44,12 @@ def _zip_of(dirpath: Path) -> bytes:
     return buf.getvalue()
 
 
-def _post_task(client, *, intent, files=None, data=None):
+def _post_task(client, *, intent, files=None, data=None, headers=None):
     d = {"intent": intent, "tenant_id": "demo"}
     d.update(data or {})
-    return client.post("/tasks", data=d, files=files or {})
+    return client.post(
+        "/tasks", data=d, files=files or {}, headers=headers or {}
+    )
 
 
 def _uploads():
@@ -1096,3 +1098,153 @@ def test_run_view_decision_tracks_decided_at_not_created_at(client):
     assert resp.status_code == 200, resp.text
     view = client.get(f"/workruns/{wid}").json()
     assert view["decision"]["decided_by"] == "後から回答"
+
+
+# -- POST /tasks idempotency ----------------------------------------------------
+
+def test_tasks_idempotent_replay_same_key(client):
+    h = {"Idempotency-Key": "req-1"}
+    r1 = _post_task(
+        client, intent="đối soát hóa đơn", files=_uploads(), headers=h
+    )
+    assert r1.status_code == 200, r1.text
+    assert "idempotent-replay" not in r1.headers
+    r2 = _post_task(
+        client, intent="đối soát hóa đơn", files=_uploads(), headers=h
+    )
+    assert r2.status_code == 200, r2.text
+    assert r2.headers.get("idempotent-replay") == "true"
+    assert r2.json()["workrun_id"] == r1.json()["workrun_id"]
+    # exactly one run exists for the double-submitted request
+    runs = client.get("/workruns", params={"tenant_id": "demo"}).json()
+    assert len(runs) == 1
+
+
+def test_tasks_different_keys_new_runs(client):
+    r1 = _post_task(
+        client, intent="đối soát hóa đơn", files=_uploads(),
+        headers={"Idempotency-Key": "k-1"},
+    )
+    r2 = _post_task(
+        client, intent="đối soát hóa đơn", files=_uploads(),
+        headers={"Idempotency-Key": "k-2"},
+    )
+    assert r2.json()["workrun_id"] != r1.json()["workrun_id"]
+    assert "idempotent-replay" not in r2.headers
+
+
+def test_tasks_no_key_never_deduped(client):
+    """Without a key, identical intents stay separate runs — repeated
+    work minutes apart can be legitimate (no heuristic dedupe)."""
+    r1 = _post_task(client, intent="đối soát hóa đơn", files=_uploads())
+    r2 = _post_task(client, intent="đối soát hóa đơn", files=_uploads())
+    assert r2.json()["workrun_id"] != r1.json()["workrun_id"]
+    assert "idempotent-replay" not in r2.headers
+
+
+def test_tasks_idempotency_key_scoped_per_tenant(tmp_path):
+    """Same key under another tenant must NOT hit — keys partition by
+    tenant like every other read."""
+    app = create_app(
+        store_dir=tmp_path / "s",
+        work_dir=tmp_path / "w",
+        tenant_keys={"k-a": "tenant-a", "k-b": "tenant-b"},
+    )
+    c = TestClient(app)
+    r1 = c.post(
+        "/tasks",
+        headers={"X-Api-Key": "k-a", "Idempotency-Key": "shared"},
+        data={"intent": "đối soát hóa đơn"},
+        files=_uploads(),
+    )
+    r2 = c.post(
+        "/tasks",
+        headers={"X-Api-Key": "k-b", "Idempotency-Key": "shared"},
+        data={"intent": "đối soát hóa đơn"},
+        files=_uploads(),
+    )
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert "idempotent-replay" not in r2.headers
+    assert r2.json()["workrun_id"] != r1.json()["workrun_id"]
+    # each tenant sees only its own run
+    for key, wid in (("k-a", r1.json()["workrun_id"]),
+                     ("k-b", r2.json()["workrun_id"])):
+        runs = c.get("/workruns", headers={"X-Api-Key": key}).json()
+        assert [r["workrun_id"] for r in runs] == [wid]
+
+
+def test_tasks_idempotency_awaiting_input_replays(client):
+    """A keyed request that pauses for missing input must also replay:
+    the paused run is the record, not a new run per retry."""
+    h = {"Idempotency-Key": "k-miss"}
+    r1 = _post_task(client, intent="đối soát hóa đơn", headers=h)
+    assert r1.json()["status"] == "awaiting_input"
+    r2 = _post_task(client, intent="đối soát hóa đơn", headers=h)
+    assert r2.headers.get("idempotent-replay") == "true"
+    assert r2.json()["workrun_id"] == r1.json()["workrun_id"]
+    assert r2.json()["status"] == "awaiting_input"
+
+
+def test_tasks_idempotency_expired_key_reruns(tmp_path):
+    app = create_app(
+        store_dir=tmp_path / "s",
+        work_dir=tmp_path / "w",
+        idempotency_ttl_s=0,
+    )
+    c = TestClient(app)
+    h = {"Idempotency-Key": "k-ttl"}
+    r1 = _post_task(c, intent="đối soát hóa đơn", files=_uploads(), headers=h)
+    r2 = _post_task(c, intent="đối soát hóa đơn", files=_uploads(), headers=h)
+    assert "idempotent-replay" not in r2.headers
+    assert r2.json()["workrun_id"] != r1.json()["workrun_id"]
+
+
+def test_tasks_idempotency_concurrent_one_run(tmp_path):
+    """Race: N simultaneous same-key requests -> exactly one run; losers
+    replay the winner's id (insert-first-wins via UNIQUE)."""
+    import asyncio
+
+    import httpx
+
+    app = create_app(
+        store_dir=tmp_path / "s",
+        work_dir=tmp_path / "w",
+        tenant_keys={"k-a": "tenant-a"},
+    )
+    ups = _uploads()
+
+    async def go():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://t"
+        ) as c:
+            h = {"X-Api-Key": "k-a", "Idempotency-Key": "race"}
+            d = {"intent": "đối soát hóa đơn"}
+            return await asyncio.gather(
+                *[
+                    c.post("/tasks", headers=h, data=d, files=ups)
+                    for _ in range(4)
+                ]
+            )
+
+    rs = asyncio.run(go())
+    assert all(r.status_code == 200 for r in rs)
+    wids = {r.json()["workrun_id"] for r in rs}
+    assert len(wids) == 1
+    assert sum(
+        1 for r in rs if r.headers.get("idempotent-replay") == "true"
+    ) == 3
+    store = SqliteStore(tmp_path / "s" / "runs.db")
+    assert len(store.list_runs("tenant-a")) == 1
+
+
+def test_tasks_idempotency_deleted_run_key_recovers(client):
+    """Deleting the run behind a key frees it: the next same-key request
+    mints a fresh run instead of replaying into a 404."""
+    h = {"Idempotency-Key": "k-del"}
+    r1 = _post_task(client, intent="đối soát hóa đơn", files=_uploads(), headers=h)
+    wid = r1.json()["workrun_id"]
+    assert client.delete(f"/workruns/{wid}").status_code == 204
+    r2 = _post_task(client, intent="đối soát hóa đơn", files=_uploads(), headers=h)
+    assert r2.status_code == 200
+    assert r2.json()["workrun_id"] != wid

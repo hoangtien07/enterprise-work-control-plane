@@ -91,6 +91,13 @@ CREATE TABLE IF NOT EXISTS decisions (
     decided_at REAL,
     kind TEXT NOT NULL DEFAULT 'approval'
 );
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    tenant_id TEXT NOT NULL,
+    idem_key TEXT NOT NULL,
+    workrun_id TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (tenant_id, idem_key)
+);
 """
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -238,32 +245,37 @@ class SqliteStore:
 
     def save_run(self, run: WorkRun) -> None:
         with self._lock, self._conn:
-            self._conn.execute(
-                "INSERT OR REPLACE INTO workruns"
-                " (workrun_id, tenant_id, task_json, status, receipt_json,"
-                "  deliverables_json, updated_at)"
-                " VALUES (?,?,?,?,?,?,?)",
-                (
-                    run.workrun_id,
-                    run.task.tenant_id,
-                    _task_to_json(run.task),
-                    run.status.value,
-                    _receipt_to_json(run.receipt),
-                    _deliverables_to_json(run.deliverables),
-                    time.time(),
-                ),
-            )
-            self._conn.execute(
-                "DELETE FROM attempts WHERE workrun_id=?", (run.workrun_id,)
-            )
-            self._conn.executemany(
-                "INSERT INTO attempts (workrun_id, seq, attempt_id, status)"
-                " VALUES (?,?,?,?)",
-                [
-                    (run.workrun_id, a.seq, a.attempt_id, a.status.value)
-                    for a in run.attempts
-                ],
-            )
+            self._save_run_rows(run)
+
+    def _save_run_rows(self, run: WorkRun) -> None:
+        """save_run without the lock/tx wrapper — for callers already
+        inside `with self._lock, self._conn` composing one transaction."""
+        self._conn.execute(
+            "INSERT OR REPLACE INTO workruns"
+            " (workrun_id, tenant_id, task_json, status, receipt_json,"
+            "  deliverables_json, updated_at)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (
+                run.workrun_id,
+                run.task.tenant_id,
+                _task_to_json(run.task),
+                run.status.value,
+                _receipt_to_json(run.receipt),
+                _deliverables_to_json(run.deliverables),
+                time.time(),
+            ),
+        )
+        self._conn.execute(
+            "DELETE FROM attempts WHERE workrun_id=?", (run.workrun_id,)
+        )
+        self._conn.executemany(
+            "INSERT INTO attempts (workrun_id, seq, attempt_id, status)"
+            " VALUES (?,?,?,?)",
+            [
+                (run.workrun_id, a.seq, a.attempt_id, a.status.value)
+                for a in run.attempts
+            ],
+        )
 
     def load_run(self, workrun_id: str) -> WorkRun:
         row = self._conn.execute(
@@ -315,6 +327,90 @@ class SqliteStore:
                 (tenant_id, thread_id),
             )
         ]
+
+    # --- Idempotency keys (POST /tasks dedupe) ---
+
+    def lookup_idempotency_key(
+        self, tenant_id: str, key: str, ttl_s: float
+    ) -> str | None:
+        """Fresh (tenant, key) mapping -> workrun_id; None when absent or
+        expired (expired rows are deleted lazily here)."""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT workrun_id, created_at FROM idempotency_keys"
+                " WHERE tenant_id=? AND idem_key=?",
+                (tenant_id, key),
+            ).fetchone()
+            if row is None:
+                return None
+            if row[1] < time.time() - ttl_s:
+                self._conn.execute(
+                    "DELETE FROM idempotency_keys"
+                    " WHERE tenant_id=? AND idem_key=?",
+                    (tenant_id, key),
+                )
+                return None
+            return row[0]
+
+    def claim_idempotency_key(
+        self, tenant_id: str, key: str, run: WorkRun, ttl_s: float
+    ) -> str:
+        """Insert-first-wins claim on (tenant, key). On success the fresh
+        run row (status RECEIVED) is persisted in the SAME transaction,
+        so a racing loser always finds a loadable run behind the key.
+        Returns the workrun_id the key resolves to: `run.workrun_id`
+        when we won, otherwise the winner's id."""
+        now = time.time()
+        with self._lock, self._conn:
+            # an expired row must not block the claim
+            self._conn.execute(
+                "DELETE FROM idempotency_keys"
+                " WHERE tenant_id=? AND idem_key=? AND created_at<?",
+                (tenant_id, key, now - ttl_s),
+            )
+            try:
+                self._conn.execute(
+                    "INSERT INTO idempotency_keys"
+                    " (tenant_id, idem_key, workrun_id, created_at)"
+                    " VALUES (?,?,?,?)",
+                    (tenant_id, key, run.workrun_id, now),
+                )
+            except sqlite3.IntegrityError:
+                # UNIQUE conflict = another request won between our
+                # lookup and this insert. Its claim committed a run row
+                # atomically, so the mapped run normally loads; a row
+                # pointing at a deleted run is stale — take it over.
+                row = self._conn.execute(
+                    "SELECT workrun_id FROM idempotency_keys"
+                    " WHERE tenant_id=? AND idem_key=?",
+                    (tenant_id, key),
+                ).fetchone()
+                if row is not None and self._conn.execute(
+                    "SELECT 1 FROM workruns WHERE workrun_id=?",
+                    (row[0],),
+                ).fetchone():
+                    return row[0]
+                self._conn.execute(
+                    "DELETE FROM idempotency_keys"
+                    " WHERE tenant_id=? AND idem_key=?",
+                    (tenant_id, key),
+                )
+                self._conn.execute(
+                    "INSERT INTO idempotency_keys"
+                    " (tenant_id, idem_key, workrun_id, created_at)"
+                    " VALUES (?,?,?,?)",
+                    (tenant_id, key, run.workrun_id, now),
+                )
+            self._save_run_rows(run)
+            return run.workrun_id
+
+    def sweep_idempotency_keys(self, cutoff_epoch: float) -> None:
+        """Drop expired key rows alongside the run retention sweep."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM idempotency_keys WHERE created_at<?",
+                (cutoff_epoch,),
+            )
 
     # --- EvidenceBundle ---
 
@@ -472,7 +568,7 @@ class SqliteStore:
         with self._lock, self._conn:
             for table in (
                 "workruns", "attempts", "bundles", "manifests",
-                "decisions", "ledger",
+                "decisions", "ledger", "idempotency_keys",
             ):
                 self._conn.execute(
                     f"DELETE FROM {table} WHERE workrun_id=?",

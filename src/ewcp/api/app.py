@@ -42,7 +42,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -166,6 +166,7 @@ def create_app(
     max_zip_entries: int = 1000,
     max_unpacked_bytes: int = 200 * 1024 * 1024,
     retention_days: int | None = None,
+    idempotency_ttl_s: float = 24 * 3600,
     require_auth: bool | None = None,
     llm_api_key: str | None = None,
     llm_model: str = "gemini-3.5-flash",
@@ -476,10 +477,14 @@ def create_app(
             ky=task.context.get("ky", ""),
         )
 
-    def _sync_execute(task: TaskRequest) -> tuple[WorkRun, InvoiceReconPipeline]:
+    def _sync_execute(
+        task: TaskRequest, workrun_id: str | None = None
+    ) -> tuple[WorkRun, InvoiceReconPipeline]:
         pipeline = _pipeline_for(task)
         req_engine = _engine_for(task, pipeline)
-        run = req_engine.run(task, ExecutionStrategy.DETERMINISTIC)
+        run = req_engine.run(
+            task, ExecutionStrategy.DETERMINISTIC, workrun_id=workrun_id
+        )
         return run, pipeline
 
     def _sync_resume(run: WorkRun) -> tuple[WorkRun, InvoiceReconPipeline]:
@@ -723,6 +728,7 @@ def create_app(
                 continue
             store.delete_run(wid)
             app.state.pipelines.pop(wid, None)
+        store.sweep_idempotency_keys(time.time() - idempotency_ttl_s)
 
     @app.post("/outcomes/invoice_recon/run")
     @limiter.limit(run_rate_limit)
@@ -1077,7 +1083,14 @@ def create_app(
     ):
         """User request intake: free-text VN intent -> router -> governed
         run, or AWAITING_INPUT + a missing_input question when required
-        inputs are absent."""
+        inputs are absent.
+
+        `Idempotency-Key` (optional header): a repeat request carrying
+        the same key under the same tenant returns the run minted by the
+        first request (200 + `Idempotent-Replay: true`) instead of
+        spawning a duplicate — keys expire after `idempotency_ttl_s`.
+        Requests without a key are never deduped: identical intents
+        minutes apart may be legitimate repeat work."""
         tenant = _auth_tenant(request) or tenant_id
         if not tenant:
             raise HTTPException(
@@ -1086,6 +1099,25 @@ def create_app(
         intent = intent.strip()
         if not intent:
             raise HTTPException(422, "intent is empty")
+        idem_key = (request.headers.get("idempotency-key") or "").strip()
+        if len(idem_key) > 255:
+            raise HTTPException(
+                422, "Idempotency-Key too long (max 255 chars)"
+            )
+        if idem_key:
+            wid = store.lookup_idempotency_key(
+                tenant, idem_key, idempotency_ttl_s
+            )
+            if wid is not None:
+                try:
+                    run = store.load_run(wid)
+                except Exception:
+                    run = None  # stale key — run deleted under it
+                if run is not None:
+                    return JSONResponse(
+                        _run_view(run),
+                        headers={"Idempotent-Replay": "true"},
+                    )
         _sweep_retention()
 
         guard = BudgetGuard(
@@ -1169,6 +1201,21 @@ def create_app(
         )
         task = replace(task, context={**task.context, "thread_id": task.task_id})
 
+        # pre-allocate the run so an idempotency claim can name it
+        # before dispatch: claim+stub persist is one transaction, so a
+        # concurrent same-key request always finds a loadable run row
+        # behind the key (insert-first-wins on the UNIQUE constraint).
+        run = WorkRun(task=task)
+        if idem_key:
+            claimed_wid = store.claim_idempotency_key(
+                tenant, idem_key, run, idempotency_ttl_s
+            )
+            if claimed_wid != run.workrun_id:
+                return JSONResponse(
+                    _run_view(store.load_run(claimed_wid)),
+                    headers={"Idempotent-Replay": "true"},
+                )
+
         if missing:
             # intake pauses — the run exists so the thread survives
             # restarts, but no attempt has started. Persist what was
@@ -1179,7 +1226,6 @@ def create_app(
             _write_inputs(
                 task.task_id, dossier_payloads, None, zip_slot="dossier"
             )
-            run = WorkRun(task=task)
             run.mark_awaiting_input()
             store.save_run(run)
             store.save_decision(
@@ -1199,7 +1245,9 @@ def create_app(
         )
         pipeline = _pipeline_for(task)
         try:
-            run, pipeline = await run_in_threadpool(_sync_execute, task)
+            run, pipeline = await run_in_threadpool(
+                _sync_execute, task, run.workrun_id
+            )
         except Exception as exc:
             raise HTTPException(
                 422, f"pipeline failed: {type(exc).__name__}"

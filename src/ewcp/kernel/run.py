@@ -48,16 +48,29 @@ class WorkRunEngine:
         """Runs this engine has executed — auditable, terminal failures kept."""
         return list(self._runs)
 
-    def run(self, task: TaskRequest, strategy: ExecutionStrategy) -> WorkRun:
+    def run(
+        self,
+        task: TaskRequest,
+        strategy: ExecutionStrategy,
+        workrun_id: str | None = None,
+    ) -> WorkRun:
         """Execute one attempt via the strategy's executor.
 
         The engine authors the attempt's ExecutionReceipt — kernel-observed
         events (dispatch, signal, terminal, throw), never executor
         self-report. Executors may declare Deliverables via the completion
-        signal; close() assembles the EvidenceBundle."""
+        signal; close() assembles the EvidenceBundle.
+
+        `workrun_id` lets the caller pre-allocate the id (e.g. an
+        idempotency claim must name the run before dispatch); when absent
+        the run mints its own as before."""
         if task.mode is TaskMode.GOVERNED_OUTCOME:
             self._require_outcome(task.outcome_type)  # boundary check (M-A)
-        run = WorkRun(task=task)
+        run = (
+            WorkRun(task=task)
+            if workrun_id is None
+            else WorkRun(task=task, workrun_id=workrun_id)
+        )
         attempt = run.start_attempt()
         executor = self._registry.dispatch(strategy)  # UnregisteredStrategy if absent
         receipt = ExecutionReceipt(attempt_id=attempt.attempt_id)
