@@ -14,6 +14,9 @@ Endpoints:
   GET    /verify/{manifest_hash}     public seal permalink (no auth)
   POST   /verify                     verify-by-them: evidence + files
   DELETE /workruns/{id}              retention delete (run + artifacts)
+  POST   /schedules                  create a recurring governed intake
+  GET    /schedules[/{id}]           tenant's schedules
+  DELETE /schedules/{id}             remove a schedule
 
 P0 demo hardening (demo-council-2026-10):
 - Tenant auth: when `tenant_keys` (api_key -> tenant_id) is configured,
@@ -34,6 +37,7 @@ P0 demo hardening (demo-council-2026-10):
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import io
@@ -41,14 +45,17 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import time
 import unicodedata
+import uuid
 import zipfile
 from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -83,6 +90,7 @@ from ewcp.kernel.outcome import (
 )
 from ewcp.kernel.persistence import SqliteStore
 from ewcp.kernel.run import WorkRunEngine
+from ewcp.kernel.schedule import Schedule, Scheduler, next_fire, parse_cron
 from ewcp.kernel.strategy import ExecutionStrategy, ExecutorRegistry
 from ewcp.outcomes.dossier_check.spec import SPEC as DOSSIER_SPEC
 from ewcp.outcomes.invoice_recon.spec import SPEC
@@ -103,6 +111,21 @@ class DecisionIn(BaseModel):
     decided_by: str
     answer: str  # approve | reject | request_changes, or an ask-back option
     decision_id: str | None = None  # answering a specific pending decision
+
+
+class ScheduleIn(BaseModel):
+    """POST /schedules body — the recurring-intake contract. `context`
+    is validated against the outcome's context_schema/required_context
+    at create time; `input_bindings` is a pane hint the kernel stores
+    verbatim (v1 assigns it no semantics)."""
+
+    outcome_type: str
+    cron: str
+    timezone: str = "UTC"
+    context: dict = {}
+    input_bindings: dict = {}
+    enabled: bool = True
+    tenant_id: str | None = None  # dev mode only (no tenant keys)
 
 
 def _manifest_view(m: VerificationManifest) -> dict:
@@ -188,6 +211,7 @@ def create_app(
     idempotency_ttl_s: float = 24 * 3600,
     clarify_ttl_s: float | None = None,
     abandoned_ttl_s: float | None = None,
+    scheduler_poll_s: float | None = None,
     require_auth: bool | None = None,
     llm_api_key: str | None = None,
     llm_model: str = "gemini-3.5-flash",
@@ -222,6 +246,12 @@ def create_app(
         # a governed run untouched past this window counts as abandoned
         abandoned_ttl_s = float(
             os.environ.get("EWCP_ABANDONED_TTL_S", str(24 * 3600))
+        )
+    if scheduler_poll_s is None:
+        # due-schedule poll interval; <=0 disables the background loop
+        # (single-shot deploys, tests driving tick() manually)
+        scheduler_poll_s = float(
+            os.environ.get("EWCP_SCHEDULER_POLL_S", "30")
         )
 
     # HMAC key sealing manifests: without it /verify can only prove file
@@ -272,7 +302,35 @@ def create_app(
         # Paused statuses resume via decisions/inputs — left untouched.
         for r in engine.reconcile_interrupted():
             _record_run_resolution(r, "failed")
-        yield
+        # scheduler loop: one immediate tick catches up runs missed
+        # while the process was down (catch-up-once policy), then polls
+        sched_task: asyncio.Task | None = None
+        if scheduler_poll_s > 0:
+            stop = asyncio.Event()
+
+            async def _sched_loop() -> None:
+                while not stop.is_set():
+                    try:
+                        # sync sqlite + pipeline work stays off the
+                        # event loop, same as request-dispatched runs
+                        await run_in_threadpool(scheduler.tick)
+                    except Exception:
+                        logger.exception("scheduler tick failed")
+                    try:
+                        await asyncio.wait_for(
+                            stop.wait(), timeout=scheduler_poll_s
+                        )
+                    except TimeoutError:
+                        pass
+
+            sched_task = asyncio.create_task(_sched_loop())
+        try:
+            yield
+        finally:
+            if sched_task is not None:
+                stop.set()
+                sched_task.cancel()
+                await asyncio.gather(sched_task, return_exceptions=True)
 
     app = FastAPI(title="EWCP intake", version="0.2", lifespan=_lifespan)
     # pipelines hold ingest/recon context needed to build close() checks;
@@ -865,6 +923,81 @@ def create_app(
             for d in spec.ask_back(run, pipeline):
                 store.save_decision(d)
 
+    def _fire_schedule(sched: Schedule) -> str:
+        """Scheduler fire — build the governed TaskRequest a tenant's
+        cron asks for and route it through the same intake lane as
+        POST /tasks, minus routing: the outcome is already chosen and
+        the context is the schedule's validated binding.
+
+        Scheduled runs carry no uploads: a pack with required inputs
+        lands AWAITING_INPUT + missing_input (the nhắc-nhịp use case —
+        the run exists so the tenant only supplies files, not intent).
+        A pack with no required inputs executes end-to-end and posts
+        its ask-back chain like any fresh run."""
+        spec = outcomes.get(sched.outcome_type)
+        ctx = _validate_context(spec, dict(sched.context))
+        try:
+            intent = spec.intent_template.format(**ctx)
+        except Exception:
+            intent = spec.intent_template or spec.description
+        ctx = {
+            **ctx,
+            "router_via": "schedule",
+            "scheduled_by": sched.schedule_id,
+            "thread_id": "",  # filled with task_id below — intake parity
+        }
+        task = TaskRequest(
+            intent=intent,
+            mode=TaskMode.GOVERNED_OUTCOME,
+            outcome_type=sched.outcome_type,
+            tenant_id=sched.tenant_id,
+            context=ctx,
+        )
+        task = replace(
+            task, context={**task.context, "thread_id": task.task_id}
+        )
+        run = WorkRun(task=task)
+        # intake telemetry: scheduled demand counts like manual demand —
+        # but a machine fire must not resolve a human's open clarify,
+        # so this emits a plain intake row, not _record_routed
+        store.save_metric_event(
+            sched.tenant_id,
+            "intake",
+            intent_hash=_intent_hash(intent),
+            route_via="schedule",
+            outcome=sched.outcome_type,
+            workrun_id=run.workrun_id,
+        )
+        run_input = work_dir / task.task_id / "input"
+        missing = [
+            i
+            for i in spec.requires_inputs
+            if i.required and not _slot_present(run_input, i)
+        ]
+        if missing:
+            run.mark_awaiting_input()
+            store.save_run(run)
+            store.save_decision(
+                HumanDecision(
+                    workrun_id=run.workrun_id,
+                    prompt=(
+                        "Lịch chạy đến hạn: thiếu đầu vào — "
+                        + ", ".join(i.label_vn for i in missing)
+                    ),
+                    options=("provided",),
+                    kind="missing_input",
+                )
+            )
+            return run.workrun_id
+        run, pipeline = _sync_execute(task, run.workrun_id)
+        _write_summary(task.task_id, sched.outcome_type, pipeline)
+        app.state.pipelines[run.workrun_id] = pipeline
+        _post_run_decisions(run, pipeline)
+        return run.workrun_id
+
+    scheduler = Scheduler(store, fire=_fire_schedule)
+    app.state.scheduler = scheduler
+
     def _rebuild_pipeline(run):
         """Reconstruct the ingest/analysis context of a candidate run
         from its persisted input dir (restart-safe recovery)."""
@@ -1454,6 +1587,146 @@ def create_app(
         shutil.rmtree(work_dir / run.task.task_id)
         store.delete_run(workrun_id)
         app.state.pipelines.pop(workrun_id, None)
+        return Response(status_code=204)
+
+    # -- scheduler endpoints (P2a: nhịp kế toán định kỳ) ---------------------
+    #
+    # A schedule is a recurring governed intake: when its cron is due the
+    # lifespan loop fires one TaskRequest through the normal lane. The API
+    # owns CRUD + validation; `kernel.schedule` owns timing and claims.
+
+    def _schedule_view(s: Schedule) -> dict:
+        return {
+            "schedule_id": s.schedule_id,
+            "tenant_id": s.tenant_id,
+            "outcome_type": s.outcome_type,
+            "cron": s.cron,
+            "timezone": s.timezone,
+            "context": s.context,
+            "input_bindings": s.input_bindings,
+            "enabled": s.enabled,
+            "next_run_at": s.next_run_at,
+            "last_run_at": s.last_run_at,
+            "last_workrun_id": s.last_workrun_id,
+            "created_at": s.created_at,
+        }
+
+    def _load_schedule_scoped(schedule_id: str, request: Request):
+        try:
+            s = store.load_schedule(schedule_id)
+        except Exception:
+            raise HTTPException(404, f"unknown schedule {schedule_id}")
+        tenant = _auth_tenant(request)
+        if tenant is not None and s.tenant_id != tenant:
+            # cross-tenant existence hides behind 404 — same rule as
+            # workruns (IDOR)
+            raise HTTPException(404, f"unknown schedule {schedule_id}")
+        return s
+
+    @app.post("/schedules")
+    @limiter.limit(rate_limit)
+    def create_schedule(body: ScheduleIn, request: Request):
+        """Register a recurring intake. `Idempotency-Key` names the
+        schedule durably within the tenant: replaying the key returns
+        the existing schedule (200 + Idempotent-Replay) rather than a
+        duplicate — there is no TTL; the key IS the resource identity."""
+        tenant = _auth_tenant(request) or body.tenant_id
+        if not tenant:
+            raise HTTPException(
+                422, "tenant_id required when no api keys are configured"
+            )
+        try:
+            spec = outcomes.get(body.outcome_type)
+        except Exception:
+            raise HTTPException(
+                422,
+                f"unknown outcome_type {body.outcome_type!r} — "
+                f"registered: {sorted(s.outcome_type for s in outcomes)}",
+            )
+        try:
+            fields = parse_cron(body.cron)
+        except ValueError as exc:
+            raise HTTPException(422, f"invalid cron: {exc}")
+        try:
+            ZoneInfo(body.timezone)
+        except Exception:
+            raise HTTPException(
+                422, f"unknown timezone {body.timezone!r} (IANA name)"
+            )
+        ctx = _validate_context(spec, dict(body.context))
+        missing_ctx = [k for k in spec.required_context if k not in ctx]
+        if missing_ctx:
+            raise HTTPException(
+                422,
+                "missing context fields: " + ", ".join(missing_ctx),
+            )
+        now = time.time()
+        try:
+            # resolves the first fire — also proves the cron isn't a
+            # never-firing shape (e.g. Feb 31)
+            nxt = next_fire(fields, now, body.timezone)
+        except ValueError as exc:
+            raise HTTPException(422, f"invalid cron: {exc}")
+
+        idem_key = (
+            request.headers.get("idempotency-key") or ""
+        ).strip() or None
+        if idem_key is not None:
+            existing = store.schedule_by_idem(tenant, idem_key)
+            if existing is not None:
+                return JSONResponse(
+                    _schedule_view(existing),
+                    headers={"Idempotent-Replay": "true"},
+                )
+        sched = Schedule(
+            schedule_id=f"sch-{uuid.uuid4().hex[:12]}",
+            tenant_id=tenant,
+            outcome_type=body.outcome_type,
+            cron=body.cron.strip(),
+            context=ctx,
+            input_bindings=dict(body.input_bindings),
+            enabled=body.enabled,
+            timezone=body.timezone,
+            next_run_at=nxt,
+            idem_key=idem_key,
+            created_at=now,
+        )
+        try:
+            store.insert_schedule(sched)
+        except sqlite3.IntegrityError:
+            # lost the race to an identical (tenant, idem_key) — the
+            # winner's row is the resource; replay it
+            if idem_key is not None:
+                existing = store.schedule_by_idem(tenant, idem_key)
+                if existing is not None:
+                    return JSONResponse(
+                        _schedule_view(existing),
+                        headers={"Idempotent-Replay": "true"},
+                    )
+            raise HTTPException(409, "schedule_id conflict")
+        return _schedule_view(sched)
+
+    @app.get("/schedules")
+    def list_schedules(request: Request, tenant_id: str | None = None):
+        tenant = _auth_tenant(request) or tenant_id
+        if not tenant:
+            raise HTTPException(
+                422, "tenant_id required when no api keys are configured"
+            )
+        return [_schedule_view(s) for s in store.list_schedules(tenant)]
+
+    @app.get("/schedules/{schedule_id}")
+    def get_schedule(schedule_id: str, request: Request):
+        return _schedule_view(
+            _load_schedule_scoped(schedule_id, request)
+        )
+
+    @app.delete("/schedules/{schedule_id}", status_code=204)
+    def delete_schedule(schedule_id: str, request: Request):
+        """Hard delete (the spec's 'or disable' — pausing = delete +
+        recreate; `enabled` remains for a future PATCH if needed)."""
+        s = _load_schedule_scoped(schedule_id, request)
+        store.delete_schedule(s.schedule_id)
         return Response(status_code=204)
 
     # -- request-agent endpoints (spec 002) ---------------------------------
