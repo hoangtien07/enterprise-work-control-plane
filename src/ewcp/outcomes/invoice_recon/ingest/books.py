@@ -17,7 +17,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import IO
 
-from ..model import LedgerEntry
+from ..model import LedgerEntry, norm_currency
 from .pdf_parser import parse_vn_number
 
 
@@ -62,6 +62,13 @@ _FIELD_ALIASES = {
         "tổng tiền phải trả",
     ],
     "note": ["ghi_chu", "note", "ghi chu", "ghi chú"],
+    # currency of the posted amounts — NOT "dvt"/"đvt"/"đơn vị tính"
+    # (that's the unit of measure: cái/kg/…, not a currency)
+    "currency": [
+        "currency", "tien_te", "tiền tệ", "loai_tien", "loại tiền",
+        "loại tiền tệ", "don_vi_tien_te", "đơn vị tiền tệ",
+        "currency_code", "ccy", "đồng tiền", "dong tien",
+    ],
 }
 
 # first ~10 rows are scanned for the header — ERP exports prepend title,
@@ -253,6 +260,9 @@ def parse_books(
                     note=g("note"),
                     source_file=source_file,
                     source_sha256=sha,
+                    # absent column / empty cell => VND: VN ledgers post
+                    # in VND by convention (spec 001)
+                    currency=norm_currency(g("currency") or "VND"),
                 )
             )
         except BooksParseError:
