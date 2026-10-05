@@ -205,6 +205,11 @@ class InvoiceReconPipeline:
         self.ingest_invoices()
         self.ingest_books()
 
+    def analyze(self) -> None:
+        """Pack-contract name for the analysis stage (recon) — the API
+        rebuild path calls analyze() without knowing the method name."""
+        self.recon()
+
     def recon(self) -> None:
         self.result = reconcile(
             self.invoices,

@@ -10,13 +10,118 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 
 from ewcp.kernel.evidence import CheckResult, StateCheck
-from ewcp.kernel.models import Deliverable
-from ewcp.kernel.outcome import InputReq, OutcomeSpec
+from ewcp.kernel.models import (
+    DecisionOption,
+    Deliverable,
+    HumanDecision,
+)
+from ewcp.kernel.outcome import InputReq, OutcomeSpec, RouteInfo
 
 from .checks import CheckRowStatus, check_dossier
 from .model import DossierResult, ShipmentDoc
+
+
+def _pipeline_factory(task, run_input: Path, out_parent: Path, run_id=None):
+    from .pipeline import DossierCheckPipeline
+
+    return DossierCheckPipeline(
+        run_input / "dossier", out_parent, run_id=run_id
+    )
+
+
+def _ask_back(run, pipeline) -> list[HumanDecision]:
+    """Dossier ask-backs: FAIL checks must be dispositioned (submit
+    with warnings vs. supply more docs); WARNs need confirmation."""
+    rows = pipeline.result.rows if pipeline.result else []
+    fails = [r for r in rows if r.status is CheckRowStatus.FAIL]
+    warns = [r for r in rows if r.status is CheckRowStatus.WARN]
+    out: list[HumanDecision] = []
+    if fails:
+        out.append(
+            HumanDecision(
+                workrun_id=run.workrun_id,
+                prompt=(
+                    f"{len(fails)} check thất bại "
+                    f"({', '.join(r.check for r in fails)}) "
+                    "— xử lý thế nào?"
+                ),
+                options=(
+                    DecisionOption(
+                        "submit_with_warnings",
+                        "vẫn trình duyệt kèm cảnh báo",
+                        # explicit human disposition of a failed dossier —
+                        # recorded on the task context so the seal can bind
+                        # it: the manifest outcome check reads verdict=fail
+                        # + disposed=true instead of unexplained all-green
+                        action="set_context",
+                        context_patch={"dossier_disposed": True},
+                    ),
+                    DecisionOption(
+                        "supplement_docs_rerun",
+                        "bổ sung chứng từ rồi chạy lại",
+                        # pause for a corrected/extended zip — the dossier
+                        # slot is replaced wholesale on resume
+                        action="await_input",
+                        follow_up_prompt=(
+                            "Upload zip chứng từ đã bổ sung (dossier_zip)"
+                        ),
+                    ),
+                ),
+                kind="option_choice",
+            )
+        )
+    if warns:
+        out.append(
+            HumanDecision(
+                workrun_id=run.workrun_id,
+                prompt=(
+                    f"{len(warns)} cảnh báo trong hồ sơ "
+                    "— xác nhận chấp nhận?"
+                ),
+                options=(
+                    DecisionOption("confirm_accept", "xác nhận chấp nhận"),
+                    DecisionOption(
+                        "mark_manual_review", "đánh dấu xem xét thủ công"
+                    ),
+                ),
+                kind="anomaly_confirm",
+            )
+        )
+    return out
+
+
+def _recorded_hashes(pipeline) -> dict[str, str] | None:
+    """file→sha256 recorded in the exported dossier_result.json — the
+    sealed deliverable. A rebuilt pipeline re-ingests CURRENT bytes,
+    so d.source_sha256 alone can't catch post-run input edits; the
+    report's recorded hashes can. None => fall back to doc hashes."""
+    try:
+        js = json.loads(
+            (Path(pipeline.out_dir) / "dossier_result.json").read_text()
+        )
+        docs = js["documents"]
+        return {d["file"]: d["sha256"] for d in docs}
+    except Exception:
+        return None
+
+
+def _build_checks(pipeline, run) -> list[StateCheck]:
+    return build_checks(
+        pipeline.docs,
+        pipeline.result,
+        deliverables=tuple(run.deliverables),
+        source_dir=pipeline.dossier_dir,
+        recorded=_recorded_hashes(pipeline),
+        disposed=bool(run.task.context.get("dossier_disposed")),
+    )
+
+
+def _summarize(pipeline) -> dict:
+    return {"n_docs": len(pipeline.docs)}
+
 
 SPEC = OutcomeSpec(
     outcome_type="dossier_check",
@@ -31,8 +136,33 @@ SPEC = OutcomeSpec(
             "dossier_zip",
             ".zip",
             "Zip chứa chứng từ lô hàng (txt/pdf/xml)",
+            entry_accept=".xml,.pdf,.txt",
         ),
     ),
+    # dossier must outrank recon on a mixed intent — "hồ sơ hóa đơn lô
+    # hàng" is a dossier task (the invoice docs live inside it)
+    route=RouteInfo(
+        patterns=(
+            r"hồ sơ|chứng từ|dossier|lô hàng|tờ khai|packing|manifest|hawb",
+        ),
+        priority=10,
+        label="kiểm tra hồ sơ chứng từ lô hàng",
+        example="kiểm tra hồ sơ chứng từ lô hàng",
+        description=(
+            "kiểm tra hồ sơ chứng từ của một lô hàng (CI, PKL, HAWB "
+            "manifest, tờ khai hải quan, debit note)"
+        ),
+    ),
+    intent_template="Kiểm tra hồ sơ chứng từ lô hàng",
+    pipeline_factory=_pipeline_factory,
+    ask_back=_ask_back,
+    build_checks=_build_checks,
+    summarize=_summarize,
+    correction_prompt="Upload zip chứng từ đã sửa (dossier_zip)",
+    result_basename="dossier_result.json",
+    # a disposition binds the attempt it answered — a fresh run must
+    # re-earn it, not inherit an approval of different failures
+    reset_context_keys=("dossier_disposed",),
 )
 
 VALIDATOR_VERSION = "dossier:v1"

@@ -4,6 +4,10 @@ LLM first (egress = intent text only, Q16): the model returns a JSON
 choice inside the outcome registry (invariant 6 — model output is a
 choice, never code). No LLM / parse failure -> keyword fallback ->
 clarifying question. The router never executes anything.
+
+Every pack-affine decision — keyword patterns, the clarify sentence, the
+LLM outcome list, the allowed-context keys — is read off the registry's
+RouteInfo metadata, so registering a spec is all a pack needs here.
 """
 
 from __future__ import annotations
@@ -14,18 +18,6 @@ from dataclasses import dataclass, field
 
 from ewcp.kernel.outcome import OutcomeRegistry
 from ewcp.runtime.llm_gateway import BudgetGuard, LLMGateway
-
-_KY_RE = re.compile(
-    r"(\d{4})-(\d{1,2})|(\d{1,2})[/\-](\d{4})|"
-    r"(?:tháng|kỳ|ky)\s*(\d{1,2})(?!\d)(?:\s*năm?\s*(\d{4}))?",
-    re.IGNORECASE,
-)
-_MST_RE = re.compile(r"\b\d{10,13}\b")
-_INVOICE_RE = re.compile(r"đối soát|hoá đơn|hóa đơn|invoice", re.IGNORECASE)
-_DOSSIER_RE = re.compile(
-    r"hồ sơ|chứng từ|dossier|lô hàng|tờ khai|packing|manifest|hawb",
-    re.IGNORECASE,
-)
 
 
 @dataclass(frozen=True)
@@ -39,56 +31,83 @@ class RouterResult:
     via: str = "keyword"  # llm | keyword — which path decided
 
 
-def _keyword_route(intent: str) -> RouterResult:
-    if _DOSSIER_RE.search(intent):
-        return RouterResult(outcome_type="dossier_check", via="keyword")
-    if _INVOICE_RE.search(intent):
-        ctx: dict = {}
-        m = _KY_RE.search(intent)
-        if m:
-            if m.group(1):  # YYYY-MM
-                yyyy, mm = m.group(1), m.group(2)
-            elif m.group(3):  # MM/YYYY
-                mm, yyyy = m.group(3), m.group(4)
-            else:  # "tháng/kỳ MM [năm YYYY]"
-                mm, yyyy = m.group(5), m.group(6)
-            if yyyy and mm:
-                ctx["ky"] = f"{yyyy}-{int(mm):02d}"
-        mst = _MST_RE.search(intent)
-        if mst:
-            ctx["mst_doanh_nghiep"] = mst.group(0)
-        return RouterResult(
-            outcome_type="invoice_recon", context=ctx, via="keyword"
-        )
+def _clarify(registry: OutcomeRegistry) -> str:
+    """The fallback question lists what the registry actually supports —
+    generated, so a new pack shows up in the prompt on its own."""
+    lines = [
+        f"- {s.route.label} (vd: '{s.route.example}')"
+        for s in registry.specs()
+        if s.route is not None and s.route.label
+    ]
+    if not lines:
+        return "Anh mô tả lại việc cần làm?"
+    return (
+        "Chưa xác định được loại việc từ yêu cầu. Hiện hệ thống hỗ trợ:\n"
+        + "\n".join(lines)
+        + "\nAnh mô tả lại yêu cầu?"
+    )
+
+
+def _keyword_route(
+    intent: str, registry: OutcomeRegistry
+) -> RouterResult:
+    """First matching spec wins — specs() is ordered by route priority,
+    so a more specific pack claims a multi-match intent first."""
+    for spec in registry.specs():
+        route = spec.route
+        if route is None:
+            continue
+        if any(
+            re.search(p, intent, re.IGNORECASE) for p in route.patterns
+        ):
+            ctx = (
+                spec.extract_context(intent)
+                if spec.extract_context is not None
+                else {}
+            )
+            return RouterResult(
+                outcome_type=spec.outcome_type, context=ctx, via="keyword"
+            )
     return RouterResult(
         outcome_type=None,
-        clarify_question=(
-            "Chưa xác định được loại việc từ yêu cầu. Hiện hệ thống hỗ "
-            "trợ: đối soát hóa đơn với sổ sách (vd: 'đối soát hóa đơn "
-            "tháng 9'); kiểm tra hồ sơ chứng từ lô hàng (vd: 'kiểm tra "
-            "hồ sơ chứng từ lô hàng'). Anh mô tả lại yêu cầu?"
-        ),
+        clarify_question=_clarify(registry),
         via="keyword",
     )
 
 
 def _llm_route(
-    intent: str, gateway: LLMGateway, guard: BudgetGuard, model: str
+    intent: str,
+    gateway: LLMGateway,
+    guard: BudgetGuard,
+    model: str,
+    registry: OutcomeRegistry,
 ) -> RouterResult | None:
     """LLM path — returns None when the call fails or the answer is not
     a registered outcome (caller falls back to keywords)."""
+    specs = [s for s in registry.specs() if s.route is not None]
+    if not specs:
+        return None
+    bullets = "\n".join(
+        f'- "{s.outcome_type}": '
+        f"{s.route.description or s.description}"
+        + (f"\n  {s.route.context_hint}" if s.route.context_hint else "")
+        for s in specs
+    )
+    names = "|".join(s.outcome_type for s in specs)
+    # model output is a choice + declared context keys only — the
+    # schema is generated from the registry, not hand-listed
+    ctx_keys = sorted(
+        {k for s in specs for k in s.route.context_keys}
+    )
+    ctx_schema = ", ".join(f'"{k}": <string>|null' for k in ctx_keys)
     system = (
         "Bạn là router của hệ thống tác vụ doanh nghiệp. Map yêu cầu của "
         "user sang outcome_type đã đăng ký, hoặc trả lời cần hỏi lại.\n"
-        "Outcomes khả dụng:\n"
-        '- invoice_recon: đối soát hóa đơn đầu vào một kỳ với sổ kế toán\n'
-        "- dossier_check: kiểm tra hồ sơ chứng từ của một lô hàng "
-        "(CI, PKL, HAWB manifest, tờ khai hải quan, debit note)\n"
+        f"Outcomes khả dụng:\n{bullets}\n"
         "Trả về JSON đúng schema, không thêm text:\n"
-        '{"outcome_type": "invoice_recon"|"dossier_check"|null, '
-        '"ky": "YYYY-MM"|null, '
-        '"mst_doanh_nghiep": "<10-13 digits>"|null, '
-        '"clarify_question": "<câu hỏi tiếng Việt>"|null}\n'
+        f'{{"outcome_type": "{names}"|null'
+        + (f', "context": {{{ctx_schema}}}' if ctx_schema else "")
+        + ', "clarify_question": "<câu hỏi tiếng Việt>"|null}\n'
         "Chỉ chọn outcome_type=null khi yêu cầu không thuộc outcome nào."
     )
     try:
@@ -104,15 +123,23 @@ def _llm_route(
     except Exception:
         return None
     ot = data.get("outcome_type")
-    if ot in {"invoice_recon", "dossier_check"}:
+    if ot in registry:
+        # only keys the picked spec declared make it into task context —
+        # a stray field can't smuggle pack state past the contract
+        spec = registry.get(ot)
+        allowed = set(spec.route.context_keys)
+        ctx_src = data.get("context")
         ctx = {
-            k: v
+            k: str(v)
             for k, v in (
-                ("ky", data.get("ky")),
-                ("mst_doanh_nghiep", data.get("mst_doanh_nghiep")),
+                (ctx_src.items() if isinstance(ctx_src, dict) else [])
             )
-            if v
+            if k in allowed and v
         }
+        # tolerate a flat {"ky": ...} answer from older prompts too
+        for k in allowed:
+            if k not in ctx and data.get(k):
+                ctx[k] = str(data[k])
         return RouterResult(outcome_type=ot, context=ctx, via="llm")
     if data.get("clarify_question"):
         return RouterResult(
@@ -134,12 +161,12 @@ def route_intent(
     the last word — even an LLM answer is dropped if it names an
     outcome the registry doesn't know."""
     if llm is not None and guard is not None:
-        res = _llm_route(intent, llm, guard, model)
+        res = _llm_route(intent, llm, guard, model, registry)
         if res is not None and (
             res.outcome_type is None or res.outcome_type in registry
         ):
             return res
-    res = _keyword_route(intent)
+    res = _keyword_route(intent, registry)
     if res.outcome_type is not None and res.outcome_type in registry:
         return res
     return res if res.outcome_type is None else RouterResult(

@@ -527,7 +527,19 @@ class SqliteStore:
                     d.decision_id,
                     d.workrun_id,
                     d.prompt,
-                    json.dumps(list(d.options)),
+                    json.dumps(
+                        [
+                            {
+                                "id": o.id,
+                                "label": o.label,
+                                "action": o.action,
+                                "follow_up_prompt": o.follow_up_prompt,
+                                "context_patch": o.context_patch,
+                            }
+                            for o in d.options
+                        ],
+                        ensure_ascii=False,
+                    ),
                     d.status.value,
                     d.decided_by,
                     d.answer,

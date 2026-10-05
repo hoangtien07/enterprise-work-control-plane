@@ -156,6 +156,47 @@ class SpendEntry:
 
 
 @dataclass(frozen=True)
+class DecisionOption:
+    """One choice of a HumanDecision — stable `id` is the dispatch key
+    (and what decide() stores as the answer); `label` is display text
+    the pane renders and old clients may post back verbatim.
+
+    `action` is a closed kernel vocabulary so API dispatch never keys
+    on display text:
+      "record"        — store the answer only (default)
+      "await_input"   — pause the run + open a missing_input question
+                        carrying `follow_up_prompt`
+      "set_context"   — merge `context_patch` into task.context
+      "exclude_rerun" — patch task.context via the spec's
+                        exclusion_context() and re-run
+    """
+
+    id: str
+    label: str
+    action: str = "record"
+    follow_up_prompt: str = ""
+    context_patch: dict = field(default_factory=dict)
+
+
+def _as_option(raw) -> DecisionOption:
+    """Coerce a stored/declared option: DecisionOption passes through;
+    a bare string is a legacy label used as its own id."""
+    if isinstance(raw, DecisionOption):
+        return raw
+    if isinstance(raw, str):
+        return DecisionOption(id=raw, label=raw)
+    if isinstance(raw, dict):
+        return DecisionOption(
+            id=raw["id"],
+            label=raw.get("label", raw["id"]),
+            action=raw.get("action", "record"),
+            follow_up_prompt=raw.get("follow_up_prompt", ""),
+            context_patch=dict(raw.get("context_patch") or {}),
+        )
+    raise TypeError(f"cannot coerce {type(raw).__name__} to DecisionOption")
+
+
+@dataclass(frozen=True)
 class HumanDecision:
     """A decision reserved for a human — approval, exception resolution.
 
@@ -165,7 +206,7 @@ class HumanDecision:
 
     workrun_id: str
     prompt: str
-    options: tuple[str, ...] = ()
+    options: tuple[DecisionOption, ...] = ()
     # what the decision gates: "approval" closes a run; the ask-back
     # kinds pause it — "missing_input" (file required), "anomaly_confirm"
     # (flagged value needs confirmation), "option_choice" (pick a
@@ -178,19 +219,39 @@ class HumanDecision:
     created_at: float = field(default_factory=time.time)
     decided_at: float | None = None
 
+    def __post_init__(self) -> None:
+        # options accept plain strings (legacy callers/tests) — every
+        # option is a DecisionOption once constructed
+        object.__setattr__(
+            self, "options", tuple(_as_option(o) for o in self.options)
+        )
+
+    def resolve_option(self, answer: str) -> DecisionOption | None:
+        """Answer -> declared option: an option id wins; a display label
+        is the legacy wire form panes post back verbatim."""
+        for o in self.options:
+            if answer == o.id:
+                return o
+        for o in self.options:
+            if answer == o.label:
+                return o
+        return None
+
     def decide(self, by: str, answer: str) -> "HumanDecision":
         if self.status is not DecisionStatus.PENDING:
             raise InvalidTransition(
                 f"decision is {self.status.value} — only PENDING can be decided"
             )
-        if self.options and answer not in self.options:
+        opt = self.resolve_option(answer)
+        if self.options and opt is None:
             raise ValueError(
-                f"answer {answer!r} not in declared options {self.options}"
+                f"answer {answer!r} not in declared options "
+                f"{[o.id for o in self.options]}"
             )
         return replace(
             self,
             status=DecisionStatus.DECIDED,
             decided_by=by,
-            answer=answer,
+            answer=opt.id if opt is not None else answer,
             decided_at=time.time(),
         )

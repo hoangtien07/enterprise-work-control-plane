@@ -4,19 +4,164 @@ Validators verify report-vs-input conservation — they catch dropped,
 duplicated, or mislabeled rows in the produced report, whatever produced
 the corruption (engine bug, tampered artifact, bad merge). They do NOT
 re-judge business correctness (that's the golden test's job).
+
+The spec is the whole pack contract (P0): routing, pipeline construction,
+ask-back questions, re-run semantics and manifest checks all live here —
+the API layer dispatches on these fields without knowing the pack exists.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 from decimal import Decimal
+from pathlib import Path
 
 from ewcp.kernel.evidence import CheckResult, StateCheck
-from ewcp.kernel.models import Deliverable
-from ewcp.kernel.outcome import InputReq, OutcomeSpec
+from ewcp.kernel.models import (
+    DecisionOption,
+    Deliverable,
+    HumanDecision,
+)
+from ewcp.kernel.outcome import InputReq, OutcomeSpec, RouteInfo
 
 from .model import Invoice, LedgerEntry, norm_currency
 from .recon.match import ReconResult, ReconStatus
+
+_KY_RE = re.compile(
+    r"(\d{4})-(\d{1,2})|(\d{1,2})[/\-](\d{4})|"
+    r"(?:tháng|kỳ|ky)\s*(\d{1,2})(?!\d)(?:\s*năm?\s*(\d{4}))?",
+    re.IGNORECASE,
+)
+_MST_RE = re.compile(r"\b\d{10,13}\b")
+
+
+def _extract_context(intent: str) -> dict:
+    """ky/mst pulled from free-text intent — 'đối soát hóa đơn kỳ
+    2025-09' -> {'ky': '2025-09'}; a 10-13 digit run is the buyer MST."""
+    ctx: dict = {}
+    m = _KY_RE.search(intent)
+    if m:
+        if m.group(1):  # YYYY-MM
+            yyyy, mm = m.group(1), m.group(2)
+        elif m.group(3):  # MM/YYYY
+            mm, yyyy = m.group(3), m.group(4)
+        else:  # "tháng/kỳ MM [năm YYYY]"
+            mm, yyyy = m.group(5), m.group(6)
+        if yyyy and mm:
+            ctx["ky"] = f"{yyyy}-{int(mm):02d}"
+    mst = _MST_RE.search(intent)
+    if mst:
+        ctx["mst_doanh_nghiep"] = mst.group(0)
+    return ctx
+
+
+def _pipeline_factory(task, run_input: Path, out_parent: Path, run_id=None):
+    from .pipeline import InvoiceReconPipeline
+
+    return InvoiceReconPipeline(
+        run_input / "invoices",
+        run_input / "books.csv",
+        out_parent,
+        run_id=run_id,
+        exclude_sources=frozenset(task.context.get("exclude_sources", ())),
+        expected_buyer_mst=task.context.get("mst_doanh_nghiep", ""),
+        ky=task.context.get("ky", ""),
+    )
+
+
+# rows needing a human eye before the result can be sealed
+_ANOMALY_STATUSES = {
+    ReconStatus.NEEDS_REVIEW,
+    ReconStatus.AMOUNT_MISMATCH,
+    ReconStatus.UNVERIFIED_SOURCE,
+}
+_EXC_STATUSES = {
+    ReconStatus.MISSING_BOOK,
+    ReconStatus.MISSING_INVOICE,
+    ReconStatus.DUPLICATE,
+}
+
+
+def _ask_back(run, pipeline) -> list[HumanDecision]:
+    """Exception rows need a resolution path (keep / drop-and-rerun /
+    fix-books-and-rerun); anomaly rows only need a confirmation."""
+    rows = pipeline.result.rows if pipeline.result else []
+    n_exc = sum(1 for r in rows if r.status in _EXC_STATUSES)
+    n_anom = sum(1 for r in rows if r.status in _ANOMALY_STATUSES)
+    out: list[HumanDecision] = []
+    if n_exc:
+        out.append(
+            HumanDecision(
+                workrun_id=run.workrun_id,
+                prompt=(
+                    f"{n_exc} dòng lệch không khớp với sổ kế toán "
+                    "— xử lý thế nào?"
+                ),
+                options=(
+                    DecisionOption("keep_and_submit", "giữ nguyên và trình duyệt"),
+                    DecisionOption(
+                        "exclude_rerun",
+                        "bỏ qua dòng lệch và chạy lại",
+                        action="exclude_rerun",
+                    ),
+                    DecisionOption(
+                        "fix_books_rerun",
+                        "sửa sổ rồi chạy lại",
+                        action="await_input",
+                        follow_up_prompt="Upload sổ kế toán đã sửa (csv)",
+                    ),
+                ),
+                kind="option_choice",
+            )
+        )
+    if n_anom:
+        out.append(
+            HumanDecision(
+                workrun_id=run.workrun_id,
+                prompt=(
+                    f"{n_anom} hóa đơn có giá trị bất thường hoặc "
+                    "cần xem xét — xác nhận kết quả vẫn đúng?"
+                ),
+                options=(
+                    DecisionOption("confirm_correct", "xác nhận đúng"),
+                    DecisionOption(
+                        "mark_manual_review", "đánh dấu xem xét thủ công"
+                    ),
+                ),
+                kind="anomaly_confirm",
+            )
+        )
+    return out
+
+
+def _exclusion_context(pipeline) -> dict:
+    """Sources the human chose to drop on re-run: the exception rows'
+    invoice+book refs become ingest exclusions."""
+    rows = pipeline.result.rows if pipeline.result else []
+    excl = {
+        s
+        for r in rows
+        if r.status in _EXC_STATUSES
+        for s in (*r.invoice_refs, *r.book_refs)
+    }
+    return {"exclude_sources": sorted(excl)}
+
+
+def _build_checks(pipeline, run) -> list[StateCheck]:
+    return build_checks(
+        pipeline.invoices,
+        pipeline.books,
+        pipeline.result,
+        deliverables=tuple(run.deliverables),
+    )
+
+
+def _summarize(pipeline) -> dict:
+    return {
+        "n_invoices": len(pipeline.invoices),
+        "n_book_rows": len(pipeline.books),
+    }
 
 
 SPEC = OutcomeSpec(
@@ -27,9 +172,36 @@ SPEC = OutcomeSpec(
         "từng dòng -> exceptions + reconciliation + manifest."
     ),
     requires_inputs=(
-        InputReq("invoices_zip", ".zip", "Zip chứa file hóa đơn (xml/pdf)"),
+        InputReq(
+            "invoices_zip",
+            ".zip",
+            "Zip chứa file hóa đơn (xml/pdf)",
+            entry_accept=".xml,.pdf,.txt",
+        ),
         InputReq("books", ".csv,.xlsx", "Sổ kế toán kỳ này (csv/xlsx export)"),
     ),
+    route=RouteInfo(
+        patterns=(r"đối soát|hoá đơn|hóa đơn|invoice",),
+        priority=0,
+        label="đối soát hóa đơn với sổ sách",
+        example="đối soát hóa đơn tháng 9",
+        description="đối soát hóa đơn đầu vào một kỳ với sổ kế toán",
+        context_hint=(
+            'Trích thêm "ky": "YYYY-MM" và "mst_doanh_nghiep" '
+            "(10-13 chữ số) khi yêu cầu nêu."
+        ),
+        context_keys=("ky", "mst_doanh_nghiep"),
+    ),
+    extract_context=_extract_context,
+    required_context=("mst_doanh_nghiep", "ky"),
+    intent_template="Đối soát hóa đơn kỳ {ky}",
+    pipeline_factory=_pipeline_factory,
+    ask_back=_ask_back,
+    exclusion_context=_exclusion_context,
+    build_checks=_build_checks,
+    summarize=_summarize,
+    correction_prompt="Upload file đã sửa (zip hóa đơn và/hoặc sổ csv)",
+    result_basename="reconciliation.json",
 )
 
 VALIDATOR_VERSION = "recon:v1"
