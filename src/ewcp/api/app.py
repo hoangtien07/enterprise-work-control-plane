@@ -348,13 +348,14 @@ def create_app(
             "ingest_errors": [],
             "skipped": [],
         }
-        decided = next(
+        decided = max(
             (
                 d
-                for d in reversed(store.list_decisions(run.workrun_id))
+                for d in store.list_decisions(run.workrun_id)
                 if d.status is DecisionStatus.DECIDED
             ),
-            None,
+            key=lambda d: d.decided_at or 0,
+            default=None,
         )
         if decided is not None:
             view["decision"] = {
