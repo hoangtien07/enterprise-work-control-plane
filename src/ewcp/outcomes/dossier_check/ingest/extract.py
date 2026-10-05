@@ -33,6 +33,30 @@ _COMPANY_TAIL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_VN_NUM_RE = re.compile(r"^\d{1,3}(?:\.\d{3})+(?:,\d+)?$")
+
+
+def _dec_vn(raw: str) -> str:
+    """Normalize a VN-layout number to a Decimal-parseable string.
+
+    Tờ khai/CIF Vietnamese documents use '.' as the thousands
+    separator (and ',' for decimals): '2.309' -> '2309',
+    '36.400.000' -> '36400000'. Intl-style '1,400.00' -> '1400.00'.
+    """
+    s = raw.strip()
+    if _VN_NUM_RE.match(s):
+        return s.replace(".", "").replace(",", ".")
+    return s.replace(",", "")
+
+
+# 'Tổng trị giá hóa đơn A - EXW - USD - 2.309': valuation-method letter,
+# incoterm, invoice currency, declared invoice value (VN thousands fmt)
+_DECL_VALUE_RE = re.compile(
+    r"Tổng trị giá hóa đơn\s+\S+\s*-\s*([A-Z]{3})\s*-\s*([A-Z]{3})"
+    r"\s*-\s*([\d.,]+)"
+)
+_DECL_TAX_RE = re.compile(r"Tổng trị giá hóa đơn[^\n]*\n\s*([\d.,]+)")
+
 
 def _manifest(text: str) -> dict[str, str]:
     f: dict[str, str] = {}
@@ -43,6 +67,9 @@ def _manifest(text: str) -> dict[str, str]:
     # "7 89.0 K 100.0" — pieces + gross on the RCP row
     if m := re.search(r"(?m)^\s*(\d+)\s+([\d.]+)\s*K\b", text):
         f["pieces"], f["gross_kg"] = m.group(1), m.group(2)
+    # who pays the freight — ' FREIGHT COLLECT'/'FREIGHT PREPAID' row
+    if v := _m(re.compile(r"\bFREIGHT\s+(COLLECT|PREPAID)\b"), text):
+        f["freight_term"] = v
     # consignee: first company-looking line after the
     # "Consignee's Name and Address" label (boilerplate sits between
     # the label and the value on the AWB form).
@@ -64,6 +91,12 @@ def _arrival(text: str) -> dict[str, str]:
         f["hawb_no"] = v
     elif v := _m(_HAWB_RE, text):
         f["hawb_no"] = v
+    # '15/03/2026\n :\n Ngày đến (ETA)' — ETA above its own label
+    if v := _m(
+        re.compile(r"(\d{2}/\d{2}/\d{4})\s*:?\s*Ngày đến\s*\(ETA\)"),
+        text,
+    ):
+        f["arrival_date"] = v
     return f
 
 
@@ -74,9 +107,31 @@ def _commercial_invoice(text: str) -> dict[str, str]:
     elif v := _m(_CI_NO_RE, text):
         f["ci_no"] = v
     if m := re.search(r"Total:\s*(\d+)\s*\$?([\d,]+(?:\.\d+)?)", text):
-        f["total_qty"], f["total_amount"] = m.group(1), m.group(2)
+        f["total_qty"], f["total_amount"] = (
+            m.group(1),
+            m.group(2).replace(",", ""),
+        )
     if v := _m(re.compile(r"To:\s*\n\s*([^\n]+)"), text):
         f["buyer"] = v
+    # 'PRICE Term:  EXW.' / 'INCOTERM: FOB'
+    if v := _m(
+        re.compile(
+            r"(?:PRICE\s*Term|INCOTERM)\s*:?\.?\s*([A-Z]{3})\b",
+            re.IGNORECASE,
+        ),
+        text,
+    ):
+        f["incoterm"] = v.upper()
+    # currency marker on the Total line: '$1,400.00' | 'USD 1,400.00'
+    if m := re.search(
+        r"Total:\s*\d[\d.,]*\s*(\$|€|£|USD\b|EUR\b|VND\b|JPY\b|CNY\b)",
+        text,
+    ):
+        f["total_currency"] = {
+            "$": "USD",
+            "€": "EUR",
+            "£": "GBP",
+        }.get(m.group(1), m.group(1).upper())
     return f
 
 
@@ -111,6 +166,48 @@ def _customs_decl(text: str) -> dict[str, str]:
     # pieces sits on the line right above the gross token
     if m := re.search(r"(?m)^\s*(\d{1,4})\s*\n\s*##\d+##\d+", text):
         f["pieces"] = m.group(1)
+    # số tờ khai — the '*NNNN*' barcode token is the most reliable
+    # anchor on the flattened VN declaration layout
+    if v := _m(re.compile(r"\*(\d{6,15})\*"), text):
+        f["decl_no"] = v
+    elif v := _m(
+        re.compile(r"Số tờ khai[^\n]{0,20}?(\d{6,15})\b", re.IGNORECASE),
+        text,
+    ):
+        f["decl_no"] = v
+    # ngày thông quan: timestamp under the 'Trưởng Hải quan' signature
+    if v := _m(
+        re.compile(
+            r"Trưởng Hải quan[^\n]*\n\s*"
+            r"(\d{2}/\d{2}/\d{4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?)"
+        ),
+        text,
+    ):
+        f["cleared_at"] = " ".join(v.split())
+    # ngày hàng đến: the dd/mm/yyyy two lines above the
+    # '##pk##gross' token
+    if v := _m(
+        re.compile(
+            r"(?m)^\s*(\d{2}/\d{2}/\d{4})\s*\n\s*\d{1,5}\s*\n\s*##\d+##"
+        ),
+        text,
+    ):
+        f["arrival_date"] = v
+    # phương tiện vận chuyển: flight/vessel token like 'CK0287/24APR'
+    if v := _m(
+        re.compile(r"(?m)^\s*([A-Z]{1,4}\d{2,4}/\d{2}[A-Z]{3})\s*$"),
+        text,
+    ):
+        f["transport_means"] = v
+    if m := _DECL_VALUE_RE.search(text):
+        f["incoterm"], f["decl_currency"], f["decl_value"] = (
+            m.group(1),
+            m.group(2),
+            _dec_vn(m.group(3)),
+        )
+    # VND trị giá tính thuế on the next line
+    if v := _m(_DECL_TAX_RE, text):
+        f["tax_value"] = _dec_vn(v)
     return f
 
 
@@ -145,6 +242,15 @@ def _bill_of_lading(text: str) -> dict[str, str]:
         r"Gross\s*Weight\s*:?\s*([\d.,]+)\s*KGS?", text, re.IGNORECASE
     ):
         f["gross_kg"] = m.group(1)
+    # 'Freight: PREPAID' / 'Freight Collect' row
+    if v := _m(
+        re.compile(
+            r"\bFreight\s*(?:Terms?|Payment)?\s*:?\s*(PREPAID|COLLECT)\b",
+            re.IGNORECASE,
+        ),
+        text,
+    ):
+        f["freight_term"] = v.upper()
     # first company-looking line after the Consignee label
     if m := re.search(r"Consignee\b", text):
         for line in text[m.end() :].splitlines()[:8]:

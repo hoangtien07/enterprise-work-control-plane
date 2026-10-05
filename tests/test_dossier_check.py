@@ -70,6 +70,50 @@ def test_extract_customs_decl():
     assert Decimal(f["gross_kgm"]) == Decimal("89")
 
 
+def test_extract_customs_decl_full_fields():
+    """Tờ khai đủ field — the anchors a flattened VN customs decl
+    actually carries (barcode line, Trưởng Hải quan timestamp, the
+    ngày đến/pieces/gross sequence, phương tiện, Tổng trị giá hóa đơn
+    and the VND tax base on the next line)."""
+    from ewcp.outcomes.dossier_check.ingest.extract import extract_fields
+
+    f = extract_fields(_text("ToKhaiHQ7N_QDTQ_108190571640.txt"),
+                       DocType.CUSTOMS_DECL)
+    assert f["decl_no"] == "0912345604"
+    assert f["cleared_at"] == "15/03/2026 14:20:10"
+    assert f["arrival_date"] == "15/03/2026"
+    assert f["transport_means"] == "CK0287/24APR"
+    assert f["incoterm"] == "EXW"
+    assert f["decl_currency"] == "USD"
+    # '2.309' is VN thousands-sep → 2309 USD, matching the tờ khai's
+    # own line items (900+426+180+803)
+    assert Decimal(f["decl_value"]) == Decimal("2309")
+    assert Decimal(f["tax_value"]) == Decimal("71943270")
+
+
+def test_extract_arrival_eta():
+    from ewcp.outcomes.dossier_check.ingest.extract import extract_fields
+
+    f = extract_fields(_text("ANA26040150.txt"), DocType.ARRIVAL_NOTICE)
+    assert f["arrival_date"] == "15/03/2026"
+
+
+def test_extract_manifest_freight_term():
+    from ewcp.outcomes.dossier_check.ingest.extract import extract_fields
+
+    f = extract_fields(_text("HVWH26041037_HAWB_MANIFEST.txt"),
+                       DocType.MANIFEST)
+    assert f["freight_term"] == "COLLECT"
+
+
+def test_extract_ci_incoterm_and_currency():
+    from ewcp.outcomes.dossier_check.ingest.extract import extract_fields
+
+    f = extract_fields(_text("CI_空运.txt"), DocType.COMMERCIAL_INVOICE)
+    assert f["incoterm"] == "EXW"
+    assert f["total_currency"] == "USD"
+
+
 def test_extract_debit_note():
     from ewcp.outcomes.dossier_check.ingest.extract import extract_fields
 
@@ -104,7 +148,15 @@ def _docs():
     return docs
 
 
-def test_real_dossier_passes():
+def test_real_dossier_rows():
+    """The real anonymized dossier is internally consistent on identity,
+    quantities, parties, incoterm↔freight and clearance↔arrival — but
+    NOT on value: the tờ khai declares 2,309 USD (`Tổng trị giá hóa
+    đơn A - EXW - USD - 2.309`) while its own invoice CI-0000-SX totals
+    $1,400.00. That is a real divergence in the fixture data (whether
+    the original documents diverged or anonymization did), and the
+    customs_value check exists to catch exactly this — the honest
+    verdict is 'fail'."""
     from ewcp.outcomes.dossier_check.checks import (
         CheckRowStatus, check_dossier,
     )
@@ -117,7 +169,10 @@ def test_real_dossier_passes():
     assert statuses["quantity_consistency"] is CheckRowStatus.PASS
     assert statuses["weight_consistency"] is CheckRowStatus.PASS
     assert statuses["party_consistency"] is CheckRowStatus.PASS
-    assert result.verdict == "pass"
+    assert statuses["incoterm_freight"] is CheckRowStatus.PASS
+    assert statuses["clearance_arrival"] is CheckRowStatus.PASS
+    assert statuses["customs_value"] is CheckRowStatus.FAIL
+    assert result.verdict == "fail"
 
 
 def test_missing_required_doc_fails_completeness():
@@ -180,6 +235,305 @@ def test_unknown_doc_warned_not_dropped():
     )
 
 
+# -- new depth checks: incoterm↔freight, customs value, clearance↔arrival ----
+
+
+def _ship(src, doc_type, fields):
+    from ewcp.outcomes.dossier_check.model import ShipmentDoc
+
+    return ShipmentDoc(
+        source_file=src,
+        source_sha256="d" * 64,
+        doc_type=doc_type,
+        fields=fields,
+    )
+
+
+def test_incoterm_freight_consistent_air_dossier():
+    """EXW + FREIGHT COLLECT: under ex-works the buyer pays carriage —
+    a collect-on-delivery AWB is the consistent document."""
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+
+    result = check_dossier(_docs())
+    row = next(r for r in result.rows if r.check == "incoterm_freight")
+    assert row.status is CheckRowStatus.PASS
+
+
+def test_incoterm_seller_term_with_collect_fails():
+    """CIF + freight COLLECT: the term obliges the SELLER to pay main
+    carriage; a collect freight charge contradicts the declared term."""
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+
+    docs = [
+        _ship("tk.txt", DocType.CUSTOMS_DECL, {"incoterm": "CIF"}),
+        _ship("m.txt", DocType.MANIFEST, {"freight_term": "COLLECT"}),
+    ]
+    result = check_dossier(docs)
+    row = next(r for r in result.rows if r.check == "incoterm_freight")
+    assert row.status is CheckRowStatus.FAIL
+    assert "CIF" in row.detail and "COLLECT" in row.detail
+    assert "tk.txt" in row.doc_refs and "m.txt" in row.doc_refs
+
+
+def test_incoterm_buyer_term_with_prepaid_warns():
+    """EXW + freight PREPAID is not a hard contradiction — sellers often
+    prepay on the buyer's behalf — but it is a flag for review."""
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+
+    docs = [
+        _ship("tk.txt", DocType.CUSTOMS_DECL, {"incoterm": "EXW"}),
+        _ship("m.txt", DocType.MANIFEST, {"freight_term": "PREPAID"}),
+    ]
+    result = check_dossier(docs)
+    row = next(r for r in result.rows if r.check == "incoterm_freight")
+    assert row.status is CheckRowStatus.WARN
+
+
+def test_incoterm_ci_vs_decl_conflict_fails():
+    """The invoice says CIF while customs declared EXW — two parties'
+    papers disagree on who pays freight: hard inconsistency."""
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+
+    docs = [
+        _ship("tk.txt", DocType.CUSTOMS_DECL, {"incoterm": "EXW"}),
+        _ship("ci.txt", DocType.COMMERCIAL_INVOICE, {"incoterm": "CIF"}),
+    ]
+    result = check_dossier(docs)
+    row = next(r for r in result.rows if r.check == "incoterm_freight")
+    assert row.status is CheckRowStatus.FAIL
+
+
+def test_incoterm_unmeasured_warns():
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+
+    docs = [
+        _ship("tk.txt", DocType.CUSTOMS_DECL, {}),
+        _ship("m.txt", DocType.MANIFEST, {}),
+    ]
+    result = check_dossier(docs)
+    row = next(r for r in result.rows if r.check == "incoterm_freight")
+    assert row.status is CheckRowStatus.WARN
+
+
+def test_customs_value_real_divergence_fails():
+    """The fixture tờ khai declares 2,309 USD to customs while its CI
+    totals $1,400 — a 65% divergence, far past tolerance."""
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+
+    result = check_dossier(_docs())
+    row = next(r for r in result.rows if r.check == "customs_value")
+    assert row.status is CheckRowStatus.FAIL
+    assert "2" in row.detail and "309" in row.detail
+    assert "400" in row.detail
+
+
+def test_customs_value_within_tolerance_passes():
+    """Minor rounding between declared invoice value and the CI (here
+    1.5%) stays inside tolerance."""
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+
+    docs = [
+        _ship(
+            "tk.txt",
+            DocType.CUSTOMS_DECL,
+            {"decl_value": "1000", "decl_currency": "USD"},
+        ),
+        _ship(
+            "ci.txt",
+            DocType.COMMERCIAL_INVOICE,
+            {"total_amount": "1,015", "total_currency": "USD"},
+        ),
+    ]
+    result = check_dossier(docs)
+    row = next(r for r in result.rows if r.check == "customs_value")
+    assert row.status is CheckRowStatus.PASS
+
+
+def test_customs_value_currency_mismatch_warns():
+    """Declared in USD but the CI prices in EUR — different units cannot
+    be compared numerically; flag, not a blind fail or pass."""
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+
+    docs = [
+        _ship(
+            "tk.txt",
+            DocType.CUSTOMS_DECL,
+            {"decl_value": "1000", "decl_currency": "USD"},
+        ),
+        _ship(
+            "ci.txt",
+            DocType.COMMERCIAL_INVOICE,
+            {"total_amount": "900", "total_currency": "EUR"},
+        ),
+    ]
+    result = check_dossier(docs)
+    row = next(r for r in result.rows if r.check == "customs_value")
+    assert row.status is CheckRowStatus.WARN
+
+
+def test_customs_value_unmeasured_warns():
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+
+    docs = [
+        _ship("tk.txt", DocType.CUSTOMS_DECL, {}),
+        _ship("ci.txt", DocType.COMMERCIAL_INVOICE, {}),
+    ]
+    result = check_dossier(docs)
+    row = next(r for r in result.rows if r.check == "customs_value")
+    assert row.status is CheckRowStatus.WARN
+
+
+def test_clearance_arrival_consistent():
+    """Real dossier: ngày hàng đến 15/03 = arrival-notice ETA 15/03 and
+    clearance stamped the same day — consistent."""
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+
+    result = check_dossier(_docs())
+    row = next(r for r in result.rows if r.check == "clearance_arrival")
+    assert row.status is CheckRowStatus.PASS
+
+
+def test_clearance_before_arrival_fails():
+    """Cleared 14/03 while the goods only arrived 15/03 — an impossible
+    sequence: customs cannot clear cargo that has not landed."""
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+
+    docs = [
+        _ship(
+            "tk.txt",
+            DocType.CUSTOMS_DECL,
+            {"cleared_at": "14/03/2026 10:00:00",
+             "arrival_date": "15/03/2026"},
+        ),
+    ]
+    result = check_dossier(docs)
+    row = next(r for r in result.rows if r.check == "clearance_arrival")
+    assert row.status is CheckRowStatus.FAIL
+
+
+def test_clearance_arrival_vs_notice_mismatch_fails():
+    """Tờ khai says goods arrived 15/03; the agent's arrival notice says
+    ETA 16/03 — the two date records disagree."""
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+
+    docs = [
+        _ship(
+            "tk.txt",
+            DocType.CUSTOMS_DECL,
+            {"cleared_at": "16/03/2026 09:00:00",
+             "arrival_date": "15/03/2026"},
+        ),
+        _ship(
+            "ana.txt",
+            DocType.ARRIVAL_NOTICE,
+            {"arrival_date": "16/03/2026"},
+        ),
+    ]
+    result = check_dossier(docs)
+    row = next(r for r in result.rows if r.check == "clearance_arrival")
+    assert row.status is CheckRowStatus.FAIL
+    assert "ana.txt" in row.doc_refs
+
+
+def test_clearance_unmeasured_warns():
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+
+    docs = [_ship("tk.txt", DocType.CUSTOMS_DECL, {})]
+    result = check_dossier(docs)
+    row = next(r for r in result.rows if r.check == "clearance_arrival")
+    assert row.status is CheckRowStatus.WARN
+
+
+# -- consistent dossier fixture (tờ khai đủ field, self-agreeing values) -----
+
+CONS_FIX = (
+    Path(__file__).parent.parent / "fixtures" / "dossier_consistent"
+)
+
+
+def _docs_at(dirpath: Path):
+    from ewcp.outcomes.dossier_check.ingest.extract import extract_fields
+    from ewcp.outcomes.dossier_check.model import ShipmentDoc
+
+    docs = []
+    for p in sorted(dirpath.glob("*.txt")):
+        text = p.read_text()
+        docs.append(
+            ShipmentDoc(
+                source_file=p.name,
+                source_sha256=hashlib.sha256(
+                    p.read_bytes()
+                ).hexdigest(),
+                doc_type=classify(text),
+                fields=extract_fields(text, classify(text)),
+            )
+        )
+    return docs
+
+
+def test_consistent_fixture_classifies_and_extracts():
+    """The new fixture's tờ khai must classify + extract every anchor —
+    guard that the fixture itself is shaped like the real layout."""
+    from ewcp.outcomes.dossier_check.ingest.extract import extract_fields
+
+    text = (CONS_FIX / "ToKhai_consistent.txt").read_text()
+    assert classify(text) is DocType.CUSTOMS_DECL
+    f = extract_fields(text, DocType.CUSTOMS_DECL)
+    assert f["decl_no"] == "0912345605"
+    assert f["cleared_at"] == "16/03/2026 15:10:22"
+    assert f["arrival_date"] == "16/03/2026"
+    assert f["transport_means"] == "CK0288/25APR"
+    assert f["incoterm"] == "EXW"
+    assert f["decl_currency"] == "USD"
+    assert Decimal(f["decl_value"]) == Decimal("1400")
+    assert Decimal(f["tax_value"]) == Decimal("36400000")
+    assert f["hawb_no"] == "SAMP26040002"
+    assert f["ci_no"] == "CI-1400-SX"
+
+
+def test_consistent_dossier_all_checks_pass():
+    """The fully consistent dossier is the clean-pass e2e baseline —
+    every check including the three new depth checks must PASS."""
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+
+    result = check_dossier(_docs_at(CONS_FIX))
+    not_pass = [
+        (r.check, r.status.value, r.detail)
+        for r in result.rows
+        if r.status is not CheckRowStatus.PASS
+    ]
+    assert not_pass == []
+    assert result.verdict == "pass"
+
+
 # -- spec validators (mutation) ------------------------------------------------
 
 def test_validators_catch_tampered_result():
@@ -228,6 +582,14 @@ def _dossier_zip() -> bytes:
         for p in sorted(FIX.glob("*.txt")):
             if p.name.startswith("Hồ_Sơ_TT"):
                 continue
+            z.write(p, p.name)
+    return buf.getvalue()
+
+
+def _cons_zip() -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for p in sorted(CONS_FIX.glob("*.txt")):
             z.write(p, p.name)
     return buf.getvalue()
 
@@ -660,10 +1022,12 @@ def test_disposition_does_not_carry_over_rerun(client):
         f"/workruns/{wid}/decisions",
         json={"decided_by": "ketoan@x.vn", "answer": "request_changes"},
     )
-    # supply the COMPLETE dossier this time -> clean pass
+    # supply the COMPLETE + CONSISTENT dossier this time -> clean pass
+    # (the real_anonymized zip itself carries a genuine customs-vs-CI
+    # value divergence; the consistent fixture is the clean-pass path)
     resp = client.post(
         f"/tasks/{wid}/inputs",
-        files={"dossier_zip": ("d.zip", _dossier_zip(), "application/zip")},
+        files={"dossier_zip": ("d.zip", _cons_zip(), "application/zip")},
     )
     body = resp.json()
     assert body["status"] == "candidate_complete"
@@ -742,10 +1106,15 @@ def test_extract_bill_of_lading():
     assert f["consignee"] == "MAUX INDUSTRIAL CO.LTD"
 
 
-def test_sea_dossier_passes_without_manifest():
+def test_sea_dossier_rows():
     """A sea dossier carries a B/L instead of an air manifest — the
-    transport-doc requirement must accept either, and the B/L slots
-    into every cross-doc check (hawb binding, pieces, weight, party)."""
+    transport-doc requirement accepts either, and the B/L slots into
+    every cross-doc check. This fixture is additionally a stitched
+    INCONSISTENT dossier: the same ToKhai (declared 2,309 USD) is
+    paired with CI_sea's $1,400 — customs_value must FAIL — and the
+    B/L marks 'Freight: PREPAID' against the declared EXW, which the
+    incoterm check flags (WARN: seller-prepaid-on-behalf happens in
+    practice, but needs review)."""
     from ewcp.outcomes.dossier_check.checks import (
         CheckRowStatus, check_dossier,
     )
@@ -770,7 +1139,10 @@ def test_sea_dossier_passes_without_manifest():
     assert by_name["completeness"].status is CheckRowStatus.PASS
     assert by_name["hawb_binding"].status is CheckRowStatus.PASS
     assert by_name["party_consistency"].status is CheckRowStatus.PASS
-    assert result.verdict == "pass"
+    assert by_name["incoterm_freight"].status is CheckRowStatus.WARN
+    assert by_name["clearance_arrival"].status is CheckRowStatus.PASS
+    assert by_name["customs_value"].status is CheckRowStatus.FAIL
+    assert result.verdict == "fail"
 
 
 def test_bl_with_arrival_text_still_bl():
@@ -829,3 +1201,60 @@ def test_bl_subtotal_packages_does_not_win():
         DocType.BILL_OF_LADING,
     )
     assert f["pieces"] == "7"
+
+
+# -- mutation tests: a corrupted report row must not survive the ----------
+# spec validator — verdict_recompute re-runs the check engine on the
+# canonical docs, so relabeling or dropping a FAIL row is caught.
+
+
+def test_mutation_fail_row_relabeled_pass_caught():
+    """Relabeling customs_value FAIL -> PASS in the reported result is
+    exactly the corruption the validator exists to catch."""
+    from ewcp.outcomes.dossier_check.checks import check_dossier
+    from ewcp.outcomes.dossier_check.model import (
+        CheckRow, CheckRowStatus, DossierResult,
+    )
+    from ewcp.outcomes.dossier_check.spec import build_checks
+    import dataclasses
+
+    docs = _docs()  # real anonymized dossier — customs_value FAILs
+    result = check_dossier(docs)
+    assert any(
+        r.check == "customs_value" and r.status is CheckRowStatus.FAIL
+        for r in result.rows
+    )
+    mutated = [
+        (
+            dataclasses.replace(r, status=CheckRowStatus.PASS)
+            if r.check == "customs_value"
+            else r
+        )
+        for r in result.rows
+    ]
+    bad = DossierResult(rows=mutated, verdict="pass")
+    checks = build_checks({"dossier": docs}, bad)
+    assert any(
+        c.name == "verdict_recompute" and c.result.value == "fail"
+        for c in checks
+    )
+
+
+def test_mutation_fail_row_dropped_caught():
+    """Dropping the customs_value row from the report is caught the
+    same way — the recompute sees a row set that no longer matches."""
+    from ewcp.outcomes.dossier_check.checks import check_dossier
+    from ewcp.outcomes.dossier_check.model import (
+        CheckRowStatus, DossierResult,
+    )
+    from ewcp.outcomes.dossier_check.spec import build_checks
+
+    docs = _docs()
+    result = check_dossier(docs)
+    mutated = [r for r in result.rows if r.check != "customs_value"]
+    bad = DossierResult(rows=mutated, verdict="pass")
+    checks = build_checks({"dossier": docs}, bad)
+    assert any(
+        c.name == "verdict_recompute" and c.result.value == "fail"
+        for c in checks
+    )

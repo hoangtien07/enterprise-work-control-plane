@@ -116,15 +116,13 @@ _DOC_SUFFIXES = {".xml", ".pdf", ".txt"}
 # headroom for multipart boundaries/headers when pre-checking Content-Length
 _MULTIPART_OVERHEAD = 1024 * 1024
 
-# Run-view `counts` wire keys for the seeded pack counters — the pane's
-# legacy display names. Any other int key a pack's spec.summarize emits
-# (n_pos, n_receipts, ...) passes through verbatim so the pane and the
-# static demo UI render pack-specific counters generically.
-_COUNT_KEY_RENAME = {
-    "n_invoices": "invoices",
-    "n_book_rows": "book_rows",
-    "n_docs": "docs",
-}
+# Run-view `counts` wire keys: int fields a pack's spec.summarize emits
+# pass through, with the `n_` counter prefix stripped for the wire
+# (n_pos -> pos, n_invoices -> invoices). Counters a pack does not emit
+# stay absent rather than zero-filled.
+def _count_key(k: str) -> str:
+    return k[2:] if k.startswith("n_") else k
+
 
 logger = logging.getLogger(__name__)
 
@@ -607,11 +605,12 @@ def create_app(
                 view["skipped"] = summary.get("skipped", [])
                 # counters are pack-owned (spec.summarize) — emit only
                 # what the pack actually counted instead of zero-filling
-                # counters it does not have.
+                # counters it does not have; n_* keys are stripped of
+                # the summarize() prefix for the wire.
                 counts: dict[str, int] = {}
                 for k, v in summary.items():
                     if isinstance(v, int) and not isinstance(v, bool):
-                        counts[_COUNT_KEY_RENAME.get(k, k)] = v
+                        counts[_count_key(k)] = v
                 view["counts"] = counts
             except (OSError, json.JSONDecodeError):
                 pass

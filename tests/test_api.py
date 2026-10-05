@@ -171,6 +171,75 @@ def test_runs_partitioned_by_tenant(client):
     assert runs_a[0]["workrun_id"] != runs_b[0]["workrun_id"]
 
 
+DOSSIER_FIX = Path(__file__).parent.parent / "fixtures" / "dossier_consistent"
+TWM_FIX = Path(__file__).parent.parent / "fixtures" / "three_way"
+
+
+def _zip_dir(dirpath: Path) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for p in sorted(dirpath.iterdir()):
+            if p.is_file():
+                z.write(p, p.name)
+    return buf.getvalue()
+
+
+def test_run_view_counts_spec_driven(client):
+    """The wire's counts must reflect the pack's own summarize(): a
+    dossier run reports docs and omits the recon keys; a three-way
+    run surfaces pos/receipts instead of faking the canonical recon
+    labels with zeros."""
+    r = client.post(
+        "/outcomes/dossier_check/run",
+        data={"tenant_id": "t"},
+        files={
+            "dossier_zip": (
+                "d.zip", _zip_dir(DOSSIER_FIX), "application/zip",
+            ),
+        },
+    )
+    assert r.status_code == 200, r.text
+    counts = r.json()["counts"]
+    assert counts["docs"] > 0
+    assert "invoices" not in counts and "book_rows" not in counts
+    assert all(type(v) is int for v in counts.values())
+
+    files = [
+        (
+            "po_files",
+            (p.name, p.read_bytes(), "application/octet-stream"),
+        )
+        for p in sorted((TWM_FIX / "po").iterdir())
+    ]
+    files.append((
+        "invoices_zip",
+        (
+            "invoices.zip", _zip_of(TWM_FIX / "invoices"),
+            "application/zip",
+        ),
+    ))
+    files += [
+        (
+            "receipts",
+            (p.name, p.read_bytes(), "application/octet-stream"),
+        )
+        for p in sorted((TWM_FIX / "receipts").iterdir())
+    ]
+    r = client.post(
+        "/outcomes/three_way_match/run",
+        data={"tenant_id": "t", "mst_doanh_nghiep": "0300000001"},
+        files=files,
+    )
+    assert r.status_code == 200, r.text
+    counts = r.json()["counts"]
+    # spec-driven keys from three_way's own summarize()
+    assert counts["pos"] > 0
+    assert counts["receipts"] > 0
+    assert counts["invoices"] > 0
+    assert "docs" not in counts  # not this pack's counter: absent, not 0
+    assert all(type(v) is int for v in counts.values())
+
+
 def test_decision_reject_does_not_verify(client):
     invoices_zip = _zip_of(FIX / "invoices")
     books = (FIX / "books" / "misa_export.csv").read_bytes()

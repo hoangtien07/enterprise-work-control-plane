@@ -101,6 +101,61 @@ def _hdon(root: ET.Element, fname: str) -> ET.Element:
     raise InvoiceParseError(f"{fname}: unrecognized XML root {_local(root.tag)!r}")
 
 
+# TTChung/TTHDLDon (tính chất hóa đơn) per QĐ1510: 1 mới tạo, 2 thay
+# thế, 3 điều chỉnh, 4 bị thay thế, 5 bị điều chỉnh. An absent or
+# unrecognized code behaves as an original — the document describes
+# itself; only the named kinds drive group-aware matching.
+_TTHDLDON_KINDS = {
+    "1": "original",
+    "2": "replacement",
+    "3": "adjustment",
+    "4": "replaced",
+    "5": "adjusted",
+}
+
+
+def _related_ref(d: ET.Element) -> tuple[str, str, str]:
+    """Extract (ref_number, ref_serial, ref_date) from TTChung/TTHDLQuan.
+
+    The container tag is fixed by the decree but inner tag names vary
+    by emitter (vendor files seen with KHMSHDCLQuan/KHHDCLQuan/
+    SHDCLQuan/NLapCLQuan) [giả định: any inner leaf whose local name
+    carries the SHD/KHH/KHMS/NLap prefix is the related field] — pick
+    leaves by prefix instead of hard-coding one layout."""
+    rel = _find(d, "TTChung/TTHDLQuan")
+    if rel is None:
+        return "", "", ""
+    leaves: dict[str, str] = {}
+    for el in rel.iter():
+        if el is rel:
+            continue
+        text = (el.text or "").strip()
+        if text:
+            leaves.setdefault(_local(el.tag), text)
+
+    def pick(*prefixes: str) -> str:
+        for name, val in leaves.items():
+            if any(name.startswith(p) for p in prefixes):
+                return val
+        return ""
+
+    number = pick("SHD")
+    # ký hiệu hóa đơn gốc = mẫu số + ký hiệu joined (same rule as the
+    # invoice's own serial: KHMS-part + KHH-part)
+    serial = (pick("KHMS") or "") + (pick("KHH") or "")
+    date = pick("NLap", "NgayLap", "NLD")
+    return number, serial, date
+
+
+def _adj_info(d: ET.Element) -> tuple[str, str, str, str]:
+    """(kind, ref_number, ref_serial, ref_date) — additive envelope
+    fields, shared by both schemas (the container sits under TTChung
+    in TCT and is tolerated in legacy too)."""
+    kind = _TTHDLDON_KINDS.get(_opt(d, "TTChung/TTHDLDon"), "original")
+    number, serial, date = _related_ref(d)
+    return kind, number, serial, date
+
+
 def _parse_tct(hdon: ET.Element, fname: str, sha: str) -> Invoice:
     d = _find(hdon, "DLHDon")
     if d is None:
@@ -166,7 +221,18 @@ def _parse_tct(hdon: ET.Element, fname: str, sha: str) -> Invoice:
         ),
         currency=_opt(d, "TTChung/DVTTe") or "VND",
         mccqt=_opt(hdon, "MCCQT"),
+        **_adj_kwargs(d),
     )
+
+
+def _adj_kwargs(d: ET.Element) -> dict:
+    kind, ref_number, ref_serial, ref_date = _adj_info(d)
+    return {
+        "kind": kind,
+        "ref_number": ref_number,
+        "ref_serial": ref_serial,
+        "ref_date": ref_date,
+    }
 
 
 def _parse_legacy(hdon: ET.Element, fname: str, sha: str) -> Invoice:
@@ -220,6 +286,7 @@ def _parse_legacy(hdon: ET.Element, fname: str, sha: str) -> Invoice:
             _req(d, "TToan/TgTTTBSo", fname), fname, "TToan/TgTTTBSo"
         ),
         mccqt=_opt(hdon, "MCCQT"),
+        **_adj_kwargs(d),
     )
 
 

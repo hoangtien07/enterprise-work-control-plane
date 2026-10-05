@@ -119,7 +119,7 @@ def _summarize(pipeline) -> dict:
     return {"n_docs": len(pipeline.docs)}
 
 
-VALIDATOR_VERSION = "dossier:v1"
+VALIDATOR_VERSION = "dossier:v2"
 
 
 def _check(

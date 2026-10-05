@@ -32,8 +32,8 @@ from ewcp.kernel.outcome import (
     RouteInfo,
 )
 
-from .model import norm_currency
-from .recon.match import ReconResult, ReconStatus
+from .model import Invoice, norm_currency
+from .recon.match import ReconResult, ReconStatus, _group_net
 
 _KY_RE = re.compile(
     r"(\d{4})-(\d{1,2})|(\d{1,2})[/\-](\d{4})|"
@@ -162,7 +162,7 @@ def _summarize(pipeline) -> dict:
     }
 
 
-VALIDATOR_VERSION = "recon:v1"
+VALIDATOR_VERSION = "recon:v2"
 
 
 def _check(name: str, ok: bool, detail: str, evidence_hash: str | None = None) -> StateCheck:
@@ -222,12 +222,14 @@ def build_checks(
     sum_input = sum((i.total for i in invoices), Decimal("0"))
     sum_reported = Decimal("0")
     for row in result.rows:
+        members: list[Invoice] = []
         for ref in row.invoice_refs:
             inv = inv_by_src.get(ref)
             if inv is None:
                 tot_ok = False
                 tot_notes.append(f"unknown invoice ref {ref}")
                 continue
+            members.append(inv)
             sum_reported += inv.total
             if row.status is ReconStatus.MATCHED and not (
                 inv.mccqt or ""
@@ -243,34 +245,43 @@ def build_checks(
                 tot_notes.append(
                     f"{ref}: UNVERIFIED_SOURCE but invoice carries MCCQT"
                 )
-            for brid in row.book_refs:
-                e = book_by_id.get(brid)
-                if e is None:
-                    tot_ok = False
-                    tot_notes.append(f"unknown book ref {brid}")
-                    continue
-                if row.status is ReconStatus.MATCHED and (
-                    norm_currency(inv.currency) != norm_currency(e.currency)
-                ):
-                    tot_ok = False
-                    tot_notes.append(
-                        f"{ref}: MATCHED across currencies "
-                        f"{inv.currency}/{e.currency}"
-                    )
-                if row.status is ReconStatus.MATCHED and (
-                    inv.total != e.total or inv.tax != e.tax
-                ):
-                    tot_ok = False
-                    tot_notes.append(
-                        f"{ref}: MATCHED but {inv.total}/{inv.tax}"
-                        f" != {e.total}/{e.tax}"
-                    )
-                if row.status is ReconStatus.AMOUNT_MISMATCH and (
-                    norm_currency(inv.currency) == norm_currency(e.currency)
-                    and inv.total == e.total and inv.tax == e.tax
-                ):
-                    tot_ok = False
-                    tot_notes.append(f"{ref}: MISMATCH but amounts identical")
+        if not members:
+            continue
+        # group-aware: related invoices reconcile by NET (adjustments
+        # sum into their original; a replacement restates it). A single
+        # original's net is just its own totals — the general form.
+        net_total, net_tax = _group_net(members)
+        for brid in row.book_refs:
+            e = book_by_id.get(brid)
+            if e is None:
+                tot_ok = False
+                tot_notes.append(f"unknown book ref {brid}")
+                continue
+            if row.status is ReconStatus.MATCHED and any(
+                norm_currency(m.currency) != norm_currency(e.currency)
+                for m in members
+            ):
+                tot_ok = False
+                tot_notes.append(
+                    f"{row.source}: MATCHED across currencies "
+                    f"vs {e.currency}"
+                )
+            if row.status is ReconStatus.MATCHED and (
+                net_total != e.total or net_tax != e.tax
+            ):
+                tot_ok = False
+                tot_notes.append(
+                    f"{row.source}: MATCHED but net "
+                    f"{net_total}/{net_tax} != {e.total}/{e.tax}"
+                )
+            if row.status is ReconStatus.AMOUNT_MISMATCH and all(
+                norm_currency(m.currency) == norm_currency(e.currency)
+                for m in members
+            ) and net_total == e.total and net_tax == e.tax:
+                tot_ok = False
+                tot_notes.append(
+                    f"{row.source}: MISMATCH but net amounts identical"
+                )
     if sum_reported != sum_input:
         tot_ok = False
         tot_notes.append(

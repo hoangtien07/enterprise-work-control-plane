@@ -1,0 +1,31 @@
+GIẤY BÁO HÀNG ĐẾN/ARRIVAL NOTICE
+
+Kính gửi:
+Số:
+
+Chúng tôi xin trân trọng thông báo lô hàng nhập của Quý công ty với chi tiết sau:
+We would like to inform your import shipment with the below details:
+
+SAMPLE AIRLINES
+ :
+ Từ (From)
+ 16/03/2026
+ :
+ Ngày đến (ETA)
+ CK0288
+ :
+ Chuyến (Flight No.)
+ NINGBO SAMPLE TRADE CO.,LTD
+ :
+ Người gửi (Shipper)
+ SAMP26040002
+ :
+ Vận đơn phụ (HAWB No.)
+ 7 PACKAGES
+ :
+ Số kiện (No. of Pieces)
+ 89.000 KGS
+ :
+ Trọng lượng (Gross Weight)
+
+LÔ HÀNG NHẬP

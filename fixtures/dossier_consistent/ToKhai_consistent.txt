@@ -1,0 +1,178 @@
+<IMP>
+Số tờ khai /
+Số tờ khai tạm nhập tái xuất tương ứng
+Mã phân loại kiểm tra Mã loại hình
+Tên cơ quan Hải quan tiếp nhận tờ khai
+Ngày đăng ký Ngày thay đổi đăng ký
+Người nhập khẩu
+Số điện thoại
+Người ủy thác nhập khẩu
+Mã
+Tên
+Người xuất khẩu
+Mã
+Tên
+Mã nước
+Người ủy thác xuất khẩu
+Đại lý Hải quan Mã nhân viên Hải quan
+Số vận đơn Địa điểm lưu kho
+1 Địa điểm dỡ hàng
+2 Địa điểm xếp hàng
+3 Phương tiện vận chuyển
+4
+5 Ngày hàng đến
+Số lượng PK Ký hiệu và số hiệu
+Tổng trọng lượng hàng (Gross) KGM
+Số lượng container
+Số hóa đơn
+Số tiếp nhận hóa đơn điện tử
+Ngày phát hành
+Phương thức thanh toán
+Tổng trị giá tính thuế
+ -
+Mã kết quả kiểm tra nội dung
+Giấy phép nhập khẩu
+1 - 2 - -
+4 - 5 -
+Mã phân loại khai trị giá
+Khai trị giá tổng hợp - -
+Các khoản điều chỉnh
+Phí vận chuyển
+Phí bảo hiểm
+Mã tên Trị giá khoản điều chỉnh
+1 - -
+2 - -
+3 - -
+4 - -
+5 - -
+Chi tiết khai trị giá
+1 Tổng tiền thuế phải nộp VND
+2 Số tiền bảo lãnh VND
+3 Tỷ giá tính thuế -
+4 -
+5 -
+6 Mã xác định thời hạn nộp thuế Người nộp thuế
+Mã lý do đề nghị BP Phân loại nộp thuế
+Tổng số dòng hàng của tờ khai
+0912345605 Số tờ khai đầu tiên
+16/03/2026 09:05:00 Thời hạn tái nhập/ tái xuất
+Tên Công Ty TNHH Công Nghiệp Mẫu X
+1 Mã số hàng hóa đại diện của tờ khai 8301
+1/6
+NINGBO SAMPLE TRADE CO.,LTD
+Mã bộ phận xử lý tờ khai 00
+A12  1 [ 4 ]
+HQNOIBAI
+Mã 0912345601
+Mã bưu chính (+84)43
+Địa chỉ Cụm Công nghiệp Kênh Giang, Phường Lưu Kiếm, Thành phố Hải Phòng, Việt Nam.
+0990000007
+Mã bưu chính
+Địa chỉ
+RM 1,NO.1 SAMPLE ROAD SAMPLE STREET, YINZHOU DIST.,
+SAMPLEPORT CITY, CHINA
+CN
+
+01B1A03 CTCP DVHH HK ACSV
+SAMP26040002 VNHAN HA NOI
+CNPVG PUDONG
+CK0288/25APR
+16/03/2026
+7
+##9990000005##89
+Ngày được phép nhập kho đầu tiên
+Mã văn bản pháp quy khác MO
+A - CI-1400-SX
+15/04/2026
+KC
+Tổng trị giá hóa đơn A - EXW - USD - 1.400
+36.400.000
+Tổng hệ số phân bổ trị giá 1.400
+3
+6
+ -
+A - VND - 4.200.000
+D -  -  -
+Mã phân loại Tổng hệ số phân bổ
+-
+-
+-
+-
+-
+15032026#&  Phương thức thanh toán TT.
+Tên sắc thuế Tổng tiền thuế Số dòng tổng
+N  Thuế NK 2.800.000 VND 2 4.200.000
+V  Thuế GTGT 1.400.000 VND 2
+  VND USD 26.000
+  VND
+  VND
+  VND D 1
+A
+Tổng số trang của tờ khai 6 1
+*0912345605*
+Tờ khai hàng hóa nhập khẩu (thông quan)
+<IMP>
+Số tờ khai /
+Số tờ khai tạm nhập tái xuất tương ứng
+Mã phân loại kiểm tra Mã loại hình
+Tên cơ quan Hải quan tiếp nhận tờ khai
+Ngày đăng ký
+Số đính kèm khai báo điện tử 1 2 3
+Phần ghi chú
+Số quản lý của nội bộ doanh nghiệp Số quản lý người sử dụng
+Phân loại chỉ thị của Hải quan
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+Mục thông báo của Hải quan
+Tên trưởng đơn vị Hải quan
+Ngày cấp phép
+Ngày hoàn thành kiểm tra
+Phân loại thẩm tra sau thông quan
+Ngày phê duyệt BP
+Ngày hoàn thành kiểm tra BP
+Số ngày mong đợi đến khi cấp phép nhập khẩu
+Tổng số tiền thuế chậm nộp
+Dành cho VAT hàng hóa đặc biệt
+Thời hạn cho phép vận chuyển bảo thuế (khởi hành)
+Thông tin trung chuyển 1 ~
+2 ~
+3 ~
+Địa điểm đích cho vận chuyển bảo thuế
+2/6
+Tờ khai hàng hóa nhập khẩu (thông quan)
+0912345605 Số tờ khai đầu tiên
+1 Mã số hàng hóa đại diện của tờ khai 8301A12  1 [ 4 ]
+HQNOIBAI Mã bộ phận xử lý tờ khai 00
+16/03/2026 09:05:00 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+ -  -  -
+Hàng mới 100%.
+00159
+Ngày Tên Nội dung
+/  /
+/  /
+/  /
+/  /
+/  /
+/  /
+/  /
+/  /
+/  /
+/  /
+Trưởng Hải quan cửa khẩu sân bay quốc tế Nội Bài
+16/03/2026  15:10:22
+16/03/2026  09:05:00
+   /   /
+   /   /
+/  /
+/  / /  /
+/  / /  /
+Địa điểm Ngày đến Ngày khởi hành
+/  / /  /
