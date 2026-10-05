@@ -22,6 +22,9 @@ P0 demo hardening (demo-council-2026-10):
   202-persist-before-dispatch is kernel-council cluster 3 — deferred.)
 - ingest_errors/skipped are persisted per run (run_summary.json) and
   surfaced on run views — failures are visible, not silent.
+- Reconcile-on-boot (lifespan): a run persisted as `running` means the
+  last process died mid-attempt — it is closed FAILED at startup
+  ('interrupted by process restart') so the UI never spins forever.
 """
 from __future__ import annotations
 
@@ -33,6 +36,7 @@ import os
 import shutil
 import time
 import zipfile
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -222,7 +226,16 @@ def create_app(
         os.environ.get("EWCP_LLM_BUDGET_USD", str(llm_budget_usd))
     )
 
-    app = FastAPI(title="EWCP intake", version="0.2")
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        # reconcile-on-boot: rows still `running` belong to attempts the
+        # last process took down with it — fail them before serving, so
+        # the UI shows a terminal state instead of an infinite spinner.
+        # Paused statuses resume via decisions/inputs — left untouched.
+        engine.reconcile_interrupted()
+        yield
+
+    app = FastAPI(title="EWCP intake", version="0.2", lifespan=_lifespan)
     # pipelines hold ingest/recon context needed to build close() checks;
     # when absent (restart) decide() rebuilds it from the persisted inputs.
     app.state.pipelines = {}

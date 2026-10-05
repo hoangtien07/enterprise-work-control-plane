@@ -190,6 +190,46 @@ class WorkRunEngine:
         self._persist(run, manifest=manifest)
         return manifest
 
+    def reconcile_interrupted(self) -> list[WorkRun]:
+        """Boot-time crash recovery: a run persisted as RUNNING means
+        the process died mid-attempt — the attempt's executor died with
+        it, so nothing will ever re-drive it. Close it FAILED honestly
+        (same receipt shape as an executor throw) so the run shows a
+        real terminal state and can be deleted/retried through the
+        normal endpoints. Paused statuses (AWAITING_INPUT,
+        CANDIDATE_COMPLETE…) are resumable — left alone by design."""
+        if self._store is None:
+            return []
+        out = []
+        for workrun_id in self._store.interrupted_runs():
+            run = self._store.load_run(workrun_id)
+            receipt = run.receipt
+            if receipt is None:
+                receipt = ExecutionReceipt(
+                    attempt_id=(
+                        run.attempts[-1].attempt_id
+                        if run.attempts
+                        else "boot"
+                    )
+                )
+                run.receipt = receipt
+            receipt.events.append(
+                {
+                    "type": "throw",
+                    "error": "interrupted by process restart",
+                }
+            )
+            for attempt in run.attempts:
+                if attempt.status is TaskStatus.RUNNING:
+                    attempt.status = TaskStatus.FAILED
+            run._transition(TaskStatus.FAILED)
+            receipt.events.append(
+                {"type": "terminal", "status": run.status.value}
+            )
+            self._persist(run)
+            out.append(run)
+        return out
+
     def recover(self, workrun_id: str) -> WorkRun:
         """Reload a persisted run (restart-safe) — KernelError if unknown.
         Restores the EvidenceBundle too when one was persisted at close."""
