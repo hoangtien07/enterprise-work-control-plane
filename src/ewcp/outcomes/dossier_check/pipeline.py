@@ -105,6 +105,11 @@ class DossierCheckPipeline:
         for d in self.docs:
             self.input_hashes[d.source_file] = d.source_sha256
 
+    def analyze(self) -> None:
+        """Pack-contract name for the analysis stage (check) — the API
+        rebuild path calls analyze() without knowing the method name."""
+        self.check()
+
     def check(self) -> None:
         self.result = check_dossier(self.docs)
 
