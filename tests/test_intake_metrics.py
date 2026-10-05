@@ -610,3 +610,73 @@ def test_direct_outcome_run_counts_in_lane_not_intake(client):
     assert s["intake"]["total"] == 0  # no intake event — never routed
     assert s["runs"]["sealed_approved"] == 1
     assert s["runs"]["in_lane_success"] == 1.0
+
+
+# -- demand telemetry (unmapped intents -> pack-roadmap signal) ----------
+
+
+def _demand_rows(store_dir, tenant="demo"):
+    return SqliteStore(store_dir / "runs.db").list_demand_intents(tenant)
+
+
+def test_clarify_writes_demand_intent_row(client, store_dir):
+    intent = "báo cáo tài chính tháng 9 cho công ty ABC"
+    resp = _post_task(client, intent=intent)
+    body = resp.json()
+    assert body["status"] == "clarify"
+    assert body["assist_available"] is False
+    [row] = _demand_rows(store_dir)
+    # tenant is the partition key: another tenant sees no row
+    assert _demand_rows(store_dir, tenant="other") == []
+    assert row["intent_hash"] == _hash(intent)
+    assert row["intent_len"] == len(intent)
+    assert row["route_via"] == "keyword"
+    assert row["ts"] > 0
+    # both hash columns are sha256[:16], never raw text
+    for col in ("intent_hash", "prefix_hash"):
+        assert len(row[col]) == 16
+        int(row[col], 16)
+
+
+def test_routed_intake_writes_no_demand_row(client, store_dir):
+    resp = _post_task(client, intent="đối soát hóa đơn", files=_uploads())
+    assert resp.json()["status"] != "clarify"
+    assert _demand_rows(store_dir) == []
+
+
+def test_summary_exposes_unmapped_counts_and_clusters(client):
+    # two demands sharing a 32-char prefix collapse into one cluster
+    _post_task(client, intent="báo cáo tài chính tháng 9 cho công ty ABC")
+    _post_task(client, intent="báo cáo tài chính tháng 9 cho công ty XYZ")
+    _post_task(client, intent="hôm nay trời đẹp")
+    s = _summary(client, tenant_id="demo")
+    assert s["demand"]["unmapped_intents"] == 3
+    top = s["demand"]["top_clusters"]
+    assert top[0]["count"] == 2
+    assert all(set(c) == {"prefix_hash", "count"} for c in top)
+    # demand counts are tenant-scoped
+    s2 = _summary(client, tenant_id="other")
+    assert s2["demand"]["unmapped_intents"] == 0
+    assert s2["demand"]["top_clusters"] == []
+
+
+def test_demand_row_stores_no_pii_email_intent(client, store_dir):
+    intent = "báo giá dịch vụ gửi cho nam.nguyen@congtyabc.vn tháng 9"
+    resp = _post_task(client, intent=intent)
+    assert resp.json()["status"] == "clarify"
+    [row] = _demand_rows(store_dir)
+    for needle in (
+        "nam.nguyen@congtyabc.vn",
+        "nam.nguyen",
+        "congtyabc",
+        "báo giá",
+        intent,
+    ):
+        assert all(needle not in str(v) for v in row.values())
+    # raw table dump: no column can carry the email either
+    raw = sqlite3.connect(store_dir / "runs.db").execute(
+        "SELECT * FROM demand_intents"
+    ).fetchall()
+    assert all(
+        "nam.nguyen@congtyabc.vn" not in str(v) for r in raw for v in r
+    )

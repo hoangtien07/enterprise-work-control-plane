@@ -202,6 +202,15 @@ def _intent_hash(intent: str) -> str:
     return hashlib.sha256(norm.encode()).hexdigest()[:16]
 
 
+def _prefix_hash(intent: str) -> str:
+    """sha256[:16] of the intent's normalized first-32-chars prefix —
+    clusters demands that share an opening ("báo cáo công nợ cho khách
+    A/B…") so the pack roadmap sees recurring need, not one-off
+    phrasing. Stored, never the prefix itself (PII)."""
+    norm = unicodedata.normalize("NFC", intent.strip().lower())
+    return hashlib.sha256(norm[:32].encode()).hexdigest()[:16]
+
+
 def _tenant_keys_from_env() -> dict[str, str]:
     """`EWCP_TENANT_KEYS` as JSON {"api_key": "tenant_id"} or a
     comma-separated "key:tenant" list."""
@@ -463,19 +472,25 @@ def create_app(
 
     # -- P1.5 telemetry: emit-only events feeding GET /metrics/summary --
 
-    def _record_clarify(tenant: str, intent_hash: str, via: str) -> None:
-        """An intake that fell through to clarify. The previous open
-        clarify (still inside its answer window) resolves as
-        'reclarified' — its follow-up failed to route too."""
+    def _record_clarify(tenant: str, intent: str, via: str) -> None:
+        """An intake that fell through to clarify. Writes the matching
+        demand_intents row — unmapped demand is logged whether or not
+        an assist lane ever exists (breadth-council 03, "giá trị phụ
+        rẻ nhất") — and resolves the previous open clarify (still
+        inside its answer window) as 'reclarified' — its follow-up
+        failed to route too. Only hashes + length are persisted."""
+        intent_hash = _intent_hash(intent)
         prev = store.open_clarify_intake(
             tenant, time.time() - clarify_ttl_s
         )
-        store.save_metric_event(
+        # one transaction: the intake event and its demand row must
+        # commit together or the summary undercounts demand forever
+        store.save_clarify_intake(
             tenant,
-            "intake",
             intent_hash=intent_hash,
+            prefix_hash=_prefix_hash(intent),
+            intent_len=len(intent),
             route_via=via,
-            outcome=None,
         )
         if prev is not None:
             store.save_metric_event(
@@ -1321,6 +1336,7 @@ def create_app(
             clar["converted"] / clar_done if clar_done else None
         )
 
+        demand_rows = store.list_demand_intents(tenant, since_ts=since)
         run_rows = store.runs_created_since(tenant, since)
         runs = {
             k: 0
@@ -1394,6 +1410,17 @@ def create_app(
                 ],
             },
             "clarify": clar,
+            "demand": {
+                # unmapped intents logged on the clarify path — the
+                # pack-roadmap signal behind a future assist lane
+                "unmapped_intents": len(demand_rows),
+                "top_clusters": [
+                    {"prefix_hash": h, "count": n}
+                    for h, n in Counter(
+                        r["prefix_hash"] for r in demand_rows
+                    ).most_common(10)
+                ],
+            },
             "runs": {
                 "total": len(run_rows),
                 **runs,
@@ -1861,12 +1888,15 @@ def create_app(
             # budget exhausted / provider down — degrade to keyword
             routed = route_intent(intent, outcomes)
         if routed.outcome_type is None:
-            _record_clarify(tenant, intent_h, routed.via)
+            _record_clarify(tenant, intent, routed.via)
             return {
                 "status": "clarify",
                 "clarify_question": routed.clarify_question
                 or "Anh mô tả lại việc cần làm?",
                 "router_via": routed.via,
+                # assist lane chưa build (breadth-council 03: sau
+                # ≥3–4 governed packs) — field giữ chỗ hợp đồng wire
+                "assist_available": False,
             }
 
         uploads = await _collect_uploads(request)
@@ -2179,12 +2209,13 @@ def create_app(
             # budget exhausted / provider down — degrade to keyword
             routed = route_intent(intent, outcomes)
         if routed.outcome_type is None:
-            _record_clarify(tenant, intent_h, "email")
+            _record_clarify(tenant, intent, "email")
             return {
                 "status": "clarify",
                 "clarify_question": routed.clarify_question
                 or "Anh mô tả lại việc cần làm?",
                 "router_via": routed.via,
+                "assist_available": False,  # assist lane chưa build
             }
 
         spec = outcomes.get(routed.outcome_type)

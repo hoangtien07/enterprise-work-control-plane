@@ -105,6 +105,7 @@ def _project_run(view: dict, *, idempotent_replay: bool = False) -> dict:
             "status": "clarify",
             "clarify_question": view.get("clarify_question"),
             "router_via": view.get("router_via"),
+            "assist_available": view.get("assist_available"),
         }
     out: dict = {}
     for k in (
