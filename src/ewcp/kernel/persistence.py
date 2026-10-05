@@ -490,6 +490,19 @@ class SqliteStore:
                 (cutoff_epoch,),
             ).fetchall()
 
+    def interrupted_runs(self) -> list[str]:
+        """Ids of runs persisted as `running` — the process died before
+        a paused/terminal status could be written. Boot reconciliation
+        fails them honestly; paused statuses are resumable and stay."""
+        with self._lock:
+            return [
+                r[0]
+                for r in self._conn.execute(
+                    "SELECT workrun_id FROM workruns WHERE status=?",
+                    (TaskStatus.RUNNING.value,),
+                ).fetchall()
+            ]
+
 
 class FileCAS:
     """Filesystem content-addressed store, partitioned per tenant.

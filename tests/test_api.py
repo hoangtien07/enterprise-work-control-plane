@@ -8,6 +8,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from ewcp.api.app import create_app
+from ewcp.kernel.models import (
+    TaskMode,
+    TaskRequest,
+    TaskStatus,
+    WorkRun,
+)
 from ewcp.kernel.persistence import SqliteStore
 
 FIX = Path(__file__).parent.parent / "fixtures" / "recon"
@@ -496,6 +502,60 @@ def test_index_serves_demo_ui(client):
     r = client.get("/")
     assert r.status_code == 200
     assert "EWCP" in r.text and "invoice" not in r.headers["content-type"]
+
+
+def test_boot_reconciles_interrupted_runs(tmp_path):
+    """Reconcile-on-boot: a run persisted as `running` means the last
+    process died mid-attempt — nothing will ever re-drive it (the
+    pipeline object died with the process). Lifespan startup must move
+    it to an honest terminal state; paused statuses stay untouched —
+    they resume via the decisions/inputs endpoints."""
+    store_dir, work_dir = tmp_path / "store", tmp_path / "work"
+    store_dir.mkdir()
+
+    def _task() -> TaskRequest:
+        return TaskRequest(
+            intent="đối soát",
+            mode=TaskMode.GOVERNED_OUTCOME,
+            outcome_type="invoice_recon",
+            tenant_id="t1",
+        )
+
+    store = SqliteStore(store_dir / "runs.db")
+    dead = WorkRun(task=_task())
+    dead.start_attempt()  # row persisted mid-flight, as a crash leaves it
+    store.save_run(dead)
+    untouched = {}
+    for st in (
+        TaskStatus.AWAITING_INPUT,
+        TaskStatus.AWAITING_APPROVAL,
+        TaskStatus.CANDIDATE_COMPLETE,
+        TaskStatus.VERIFIED,
+        TaskStatus.FAILED,
+        TaskStatus.CANCELLED,
+    ):
+        r = WorkRun(task=_task(), _status=st)
+        store.save_run(r)
+        untouched[r.workrun_id] = st
+    store.close()
+
+    app = create_app(store_dir=store_dir, work_dir=work_dir)
+    with TestClient(app) as c:  # entering runs the lifespan startup
+        view = c.get(f"/workruns/{dead.workrun_id}").json()
+        assert view["status"] == "failed"
+        assert "restart" in view["error"]
+        for wid, st in untouched.items():
+            assert c.get(f"/workruns/{wid}").json()["status"] == st.value
+
+    after = SqliteStore(store_dir / "runs.db")
+    crashed = after.load_run(dead.workrun_id)
+    assert crashed.status is TaskStatus.FAILED
+    throws = [
+        e for e in crashed.receipt.events if e.get("type") == "throw"
+    ]
+    assert throws[-1]["error"] == "interrupted by process restart"
+    assert all(a.status is TaskStatus.FAILED for a in crashed.attempts)
+    after.close()
 
 
 def test_rate_limit(tmp_path):
