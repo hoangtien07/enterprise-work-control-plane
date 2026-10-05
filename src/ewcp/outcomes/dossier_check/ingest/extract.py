@@ -121,7 +121,7 @@ _BL_LABELED_RE = re.compile(
 # shipment totals are labeled ("No. of Packages: N", "Total ... Packages: N");
 # a loose "Packages: N" line can be a goods-description line item
 _PIECES_LABELED_RE = re.compile(
-    r"(?:No\.?\s*of|Total)\s*[^\n:]{0,30}?Packages?\s*:?\s*(\d+)",
+    r"(?:No\.?\s*of|\bTotal\b)\s*[^\n:]{0,30}?Packages?\s*:?\s*(\d+)",
     re.IGNORECASE,
 )
 _PIECES_LOOSE_RE = re.compile(

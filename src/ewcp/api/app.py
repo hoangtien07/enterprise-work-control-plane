@@ -359,7 +359,7 @@ def create_app(
                 for d in store.list_decisions(run.workrun_id)
                 if d.status is DecisionStatus.DECIDED
             ),
-            key=lambda d: d.decided_at or 0,
+            key=lambda d: (d.decided_at or 0, d.created_at),
             default=None,
         )
         if decided is not None:
@@ -1666,10 +1666,23 @@ def create_app(
     # An allowlist maps names to repo-bundled fixture dirs/files — no
     # path traversal, nothing tenant-scoped, nothing secret (the data
     # ships in the public repo anyway).
-    _fixtures_root = Path(
-        os.environ.get("EWCP_FIXTURES_DIR")
-        or (Path(__file__).resolve().parents[3] / "fixtures")
-    )
+    _fixture_env = os.environ.get("EWCP_FIXTURES_DIR")
+    if _fixture_env:
+        _fixtures_root = Path(_fixture_env)
+    else:
+        # installed/package deployments have no repo-relative fixtures —
+        # fall back to the working dir (Docker WORKDIR /app has them)
+        _fixtures_root = next(
+            (
+                p
+                for p in (
+                    Path(__file__).resolve().parents[3] / "fixtures",
+                    Path.cwd() / "fixtures",
+                )
+                if p.is_dir()
+            ),
+            Path(__file__).resolve().parents[3] / "fixtures",
+        )
 
     def _zip_dir(src: Path, skip_prefixes: tuple[str, ...] = ()) -> bytes:
         buf = io.BytesIO()

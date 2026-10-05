@@ -6,6 +6,7 @@ Router: keyword + LLM-fake + registry-as-last-word.
 """
 import hashlib
 import io
+from dataclasses import replace
 import json
 import zipfile
 from decimal import Decimal
@@ -16,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from ewcp.api.app import create_app
 from ewcp.runtime.llm_gateway import LLMGateway, BudgetGuard
-from ewcp.kernel.models import Deliverable, HumanDecision, TaskStatus
+from ewcp.kernel.models import Deliverable, HumanDecision, TaskStatus, DecisionStatus
 from ewcp.kernel.outcome import OutcomeRegistry
 from ewcp.kernel.persistence import SqliteStore
 from ewcp.outcomes.invoice_recon.spec import SPEC
@@ -1413,3 +1414,28 @@ def test_demo_fixture_zip_and_csv(client):
 
     assert client.get("/demo/fixtures/../etc/passwd").status_code == 404
     assert client.get("/demo/fixtures/nope").status_code == 404
+
+
+def test_decision_tied_decided_at_prefers_later_created(client, store_dir):
+    """When answers share a decided_at instant, the view must still
+    surface the later-created decision — tie-break by created_at."""
+    resp = _post_task(
+        client, intent="đối soát hóa đơn", files=_uploads()
+    )
+    wid = resp.json()["workrun_id"]
+    store = SqliteStore(store_dir / "runs.db")
+    ds = store.list_decisions(wid)
+    assert len(ds) >= 2
+    # fabricate the tie review warned about: same decided_at on both
+    for i, d in enumerate(ds[:2]):
+        store.save_decision(
+            replace(
+                d,
+                status=DecisionStatus.DECIDED,
+                decided_at=1000.0,
+                answer="x",
+                decided_by=f"decider-{i}",
+            )
+        )
+    view = client.get(f"/workruns/{wid}").json()
+    assert view["decision"]["decided_by"] == "decider-1"
