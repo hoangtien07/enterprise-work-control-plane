@@ -1333,12 +1333,21 @@ def create_app(
             )
         # declared digests come from the *manifest* (sealed + hashed),
         # not the evidence bundle's loose array — a substituted
-        # deliverable declaration cannot survive the seal
+        # deliverable declaration cannot survive the seal. Names only
+        # steer diagnostics (missing vs tampered), never the verdict —
+        # the loose array may supply them for manifests sealed before
+        # name was recorded.
         man_pre = ev.get("manifest", {})
+        loose_names = {
+            d.get("deliverable_id"): d.get("name")
+            for d in ev.get("deliverables", [])
+        }
         declared = {
             d["deliverable_id"]: (
                 d.get("sha256", ""),
-                d.get("name", d["deliverable_id"]),
+                d.get("name")
+                or loose_names.get(d["deliverable_id"])
+                or d["deliverable_id"],
             )
             for d in man_pre.get("deliverables", ev.get("deliverables", []))
         }

@@ -330,6 +330,48 @@ def test_verify_pass_and_tamper_fail(client):
     assert bad["got_sha256"] == hashlib.sha256(tampered).hexdigest()
 
 
+def test_verify_legacy_manifest_tamper_not_missing(client):
+    """Manifests sealed before `name` was recorded: the verifier must
+    still name-match via the loose top-level deliverables so a tampered
+    file reads as 'hash lệch', not 'chưa upload'."""
+    wid = _sealed_run(client)
+    ev_body = client.get(f"/workruns/{wid}/evidence").json()
+    # simulate a pre-name manifest: strip names from the sealed view only
+    for d in ev_body["manifest"]["deliverables"]:
+        d.pop("name", None)
+
+    dl = client.get(f"/workruns/{wid}").json()["deliverables"]
+    files = [
+        (
+            "files",
+            (
+                Path(d["uri"]).name,
+                client.get(
+                    f"/workruns/{wid}/deliverables/{d['deliverable_id']}"
+                ).content,
+            ),
+        )
+        for d in dl
+    ]
+    tampered = files[0][1][1] + b"x"
+    resp = client.post(
+        "/verify",
+        files=[("evidence_json", ("evidence.json", json.dumps(ev_body)))]
+        + files[1:]
+        + [("files", (files[0][1][0], tampered))],
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["verdict"] == "FAIL"
+    bad = next(
+        a
+        for a in body["artifacts"]
+        if a["deliverable_id"] == dl[0]["deliverable_id"]
+    )
+    assert bad["missing"] is False
+    assert bad["got_sha256"] == hashlib.sha256(tampered).hexdigest()
+
+
 # -- router ------------------------------------------------------------------
 
 def test_router_keyword():
