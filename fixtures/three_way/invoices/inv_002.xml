@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SYNTHETIC fixture — approximates NĐ123 e-invoice shape; NOT from real data -->
+<HDon>
+  <DLHDon>
+    <TTChung>
+      <KHMSHDon>1C25TAA</KHMSHDon>
+      <SHDon>0000102</SHDon>
+      <NgayLap>2025-09-11</NgayLap>
+    </TTChung>
+    <NBan>
+      <Ten>Cong ty TNHH Mau Alpha</Ten>
+      <MST>0100000001</MST>
+    </NBan>
+    <NMua>
+      <Ten>Cong ty TNHH Mau Buyer</Ten>
+      <MST>0300000001</MST>
+    </NMua>
+    <LHHDon>
+      <InvoiceLine>
+        <Ten>Vat tu B</Ten>
+        <SoLuong>100</SoLuong>
+        <DonGia>50000</DonGia>
+        <ThanhTien>5000000</ThanhTien>
+        <ThueSuat>0.1</ThueSuat>
+        <TienThue>500000</TienThue>
+      </InvoiceLine>
+    </LHHDon>
+    <TToan>
+      <TgTCThue>5000000</TgTCThue>
+      <TgTThue>500000</TgTThue>
+      <TgTTTBSo>5500000</TgTTTBSo>
+    </TToan>
+  </DLHDon>
+  <MCCQT>00AAA0000000000000000000000000000000000099</MCCQT>
+</HDon>
