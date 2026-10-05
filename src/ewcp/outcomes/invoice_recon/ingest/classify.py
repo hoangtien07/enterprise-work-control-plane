@@ -28,10 +28,9 @@ def classify(text: str) -> DocType:
         return DocType.DEBIT_NOTE
     if "TỜ KHAI" in t or ("HẢI QUAN" in t and "NGƯỜI NHẬP KHẩU" in t):
         return DocType.CUSTOMS_DECL
-    if "D/O" in t or "LÔ HÀNG NHẬP" in t or "ARRIVAL" in t:
-        return DocType.ARRIVAL_NOTICE
-    # sea-freight transport doc — checked before MANIFEST because a
-    # (non-negotiable) B/L can also carry the "NOT NEGOTIABLE" marker
+    # sea-freight transport doc — checked before ARRIVAL (a B/L's own
+    # boilerplate can mention arrival) and before MANIFEST (a
+    # non-negotiable B/L also carries the "NOT NEGOTIABLE" marker)
     if (
         "BILL OF LADING" in t
         or "SEA WAYBILL" in t
@@ -39,6 +38,8 @@ def classify(text: str) -> DocType:
         or ("VESSEL" in t and "PORT OF LOADING" in t)
     ):
         return DocType.BILL_OF_LADING
+    if "D/O" in t or "LÔ HÀNG NHẬP" in t or "ARRIVAL" in t:
+        return DocType.ARRIVAL_NOTICE
     if "AIR WAYBILL" in t or "HAWB" in t or "NOT NEGOTIABLE" in t:
         return DocType.MANIFEST
     if "PACKING" in t:

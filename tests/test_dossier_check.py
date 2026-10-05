@@ -750,3 +750,38 @@ def test_sea_dossier_passes_without_manifest():
     assert by_name["hawb_binding"].status is CheckRowStatus.PASS
     assert by_name["party_consistency"].status is CheckRowStatus.PASS
     assert result.verdict == "pass"
+
+
+def test_bl_with_arrival_text_still_bl():
+    """A B/L whose boilerplate mentions 'arrival' must still classify
+    as the transport doc, not an arrival notice."""
+    text = (
+        (SEA_FIX / "BL_sea.txt").read_text()
+        + "\nCARGO ARRIVAL WILL BE NOTIFIED TO CONSIGNEE\n"
+    )
+    assert classify(text) is DocType.BILL_OF_LADING
+
+
+def test_bl_longform_label_extracts_number():
+    from ewcp.outcomes.dossier_check.ingest.extract import extract_fields
+
+    f = extract_fields(
+        "BILL OF LADING\nBill of Lading No: DIFF1234\n"
+        "Consignee:\nMAUX INDUSTRIAL CO.LTD\n",
+        DocType.BILL_OF_LADING,
+    )
+    assert f["hawb_no"] == "DIFF1234"
+
+
+def test_bl_line_item_packages_do_not_override_total():
+    """Goods rows may list per-item package counts before the shipment
+    total — extraction must prefer the labeled total."""
+    from ewcp.outcomes.dossier_check.ingest.extract import extract_fields
+
+    f = extract_fields(
+        "BILL OF LADING\nB/L NO: X1\n"
+        "STEEL PIPES Packages: 3\nCOPPER WIRE Packages: 2\n"
+        "No. of Packages: 7\n",
+        DocType.BILL_OF_LADING,
+    )
+    assert f["pieces"] == "7"

@@ -115,7 +115,17 @@ def _customs_decl(text: str) -> dict[str, str]:
 
 
 _BL_LABELED_RE = re.compile(
-    r"[HM]?B/?L\s*NO\.?:\s*([A-Z0-9-]+)", re.IGNORECASE
+    r"(?:[HM]?B/?L|BILL\s+OF\s+LADING)\s*NO\.?:\s*([A-Z0-9-]+)",
+    re.IGNORECASE,
+)
+# shipment totals are labeled ("No. of Packages: N", "Total ... Packages: N");
+# a loose "Packages: N" line can be a goods-description line item
+_PIECES_LABELED_RE = re.compile(
+    r"(?:No\.?\s*of|Total)\s*[^\n:]{0,30}?Packages?\s*:?\s*(\d+)",
+    re.IGNORECASE,
+)
+_PIECES_LOOSE_RE = re.compile(
+    r"Packages?\s*:?\s*(\d+)", re.IGNORECASE
 )
 
 
@@ -127,9 +137,9 @@ def _bill_of_lading(text: str) -> dict[str, str]:
         f["hawb_no"] = v
     elif v := _m(_HAWB_RE, text):
         f["hawb_no"] = v
-    if m := re.search(
-        r"(?:No\.?\s*of\s*)?Packages?\s*:?\s*(\d+)", text, re.IGNORECASE
-    ):
+    if m := _PIECES_LABELED_RE.search(text):
+        f["pieces"] = m.group(1)
+    elif m := _PIECES_LOOSE_RE.search(text):
         f["pieces"] = m.group(1)
     if m := re.search(
         r"Gross\s*Weight\s*:?\s*([\d.,]+)\s*KGS?", text, re.IGNORECASE
