@@ -227,3 +227,89 @@ def test_books_bad_row_reported(tmp_path):
         with pytest.raises(Exception) as exc:
             parse_books_csv(fh, source_file="bad.csv")
     assert "bad.csv" in str(exc.value)
+
+
+# ---- books .xlsx + preamble -------------------------------------------------
+
+def _write_xlsx(path, rows):
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    for r in rows:
+        ws.append(r)
+    wb.save(path)
+
+
+def test_books_xlsx_diacritics_headers_and_preamble(tmp_path):
+    """Real MISA/Fast shape: title rows, diacritics headers, date cells
+    as datetime, a Tổng cộng footer — must parse like the CSV path."""
+    import datetime as dt
+
+    f = tmp_path / "ke_toan_thang_9.xlsx"
+    _write_xlsx(
+        f,
+        [
+            ["CÔNG TY TNHH KIỂM THỬ"],  # preamble
+            ["BẢNG KÊ HÓA ĐƠN MUA VÀO"],
+            ["Kỳ: 09/2025"],
+            [],
+            [
+                "STT",
+                "Mã số thuế",
+                "Số hóa đơn",
+                "Ký hiệu",
+                "Ngày hóa đơn",
+                "Tổng tiền hàng",
+                "Tiền thuế GTGT",
+                "Tổng cộng",
+                "Ghi chú",
+            ],
+            ["1", "0100000001", "0000101", "1C25TAA",
+             dt.datetime(2025, 9, 5), 1000000, 100000, 1100000, "x"],
+            ["2", "0100000003", "0000103", "1C25TAA",
+             dt.date(2025, 9, 12), 2050000, 205000, 2255000, "y"],
+            ["Tổng cộng", "", "", "", "", 3050000, 305000, 3355000, ""],
+        ],
+    )
+    entries = parse_books_csv(f, source_file="books.csv")
+    assert len(entries) == 2  # preamble + footer skipped
+    e = entries[0]
+    assert e.mst_vendor == "0100000001" and e.number == "0000101"
+    assert e.serial == "1C25TAA" and e.date == "2025-09-05"
+    assert e.total == Decimal("1100000") and e.tax == Decimal("100000")
+
+
+def test_books_csv_preamble_rows_skipped(tmp_path):
+    """Preamble lines before the header (title, company) — detected by
+    scanning for a row with >=2 known column names."""
+    f = tmp_path / "pre.csv"
+    f.write_text(
+        "Công ty TNHH X\n"
+        "Bảng kê hóa đơn mua vào kỳ 09/2025\n"
+        "stt,mst_ncc,so_hd,ky_hieu,ngay_hd,tien_hang,tien_thue,tong_tien\n"
+        "1,0100000001,0000101,1C25TAA,05/09/2025,1.000.000,100.000,1.100.000\n"
+    )
+    with open(f) as fh:
+        entries = parse_books_csv(fh, source_file="pre.csv")
+    assert len(entries) == 1 and entries[0].date == "2025-09-05"
+    assert entries[0].total == Decimal("1100000")
+
+
+def test_books_xlsx_missing_columns_fail_loud(tmp_path):
+    f = tmp_path / "thin.xlsx"
+    _write_xlsx(f, [["Số hóa đơn", "Ngày hóa đơn"], ["1", "05/09/2025"]])
+    with pytest.raises(Exception) as exc:
+        parse_books_csv(f, source_file="books.csv")
+    assert "books.csv" in str(exc.value) and "missing required columns" in str(
+        exc.value
+    )
+
+
+def test_books_garbage_no_header(tmp_path):
+    f = tmp_path / "garbage.csv"
+    f.write_text("totally,unrelated,stuff\n1,2,3\n4,5,6\n")
+    with open(f) as fh:
+        with pytest.raises(Exception) as exc:
+            parse_books_csv(fh, source_file="garbage.csv")
+    assert "garbage.csv" in str(exc.value)
