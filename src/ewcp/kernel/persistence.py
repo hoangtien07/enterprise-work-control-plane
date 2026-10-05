@@ -117,6 +117,17 @@ CREATE TABLE IF NOT EXISTS metric_events (
 );
 CREATE INDEX IF NOT EXISTS idx_metric_events_tenant_kind_ts
     ON metric_events(tenant_id, kind, ts);
+CREATE TABLE IF NOT EXISTS demand_intents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id TEXT NOT NULL,
+    ts REAL NOT NULL,
+    intent_hash TEXT NOT NULL,
+    prefix_hash TEXT NOT NULL,
+    intent_len INTEGER NOT NULL,
+    route_via TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_demand_intents_tenant_ts
+    ON demand_intents(tenant_id, ts);
 CREATE TABLE IF NOT EXISTS schedules (
     schedule_id TEXT PRIMARY KEY,
     tenant_id TEXT NOT NULL,
@@ -795,6 +806,69 @@ class SqliteStore:
                 (tenant_id,),
             ).fetchall()
         return {i: r for i, r in rows if i is not None}
+
+    # --- Demand intents (lane-assist "giá trị phụ rẻ nhất") ---------
+    #
+    # One row per intake that fell through to clarify — demand the
+    # registry could not serve, logged whether or not the user ever
+    # runs an assist lane (breadth-council 03-gap-catalog: unmapped
+    # intents are pack-roadmap input, on-prem per tenant).
+    # PII: raw intent text NEVER lands here — sha256[:16] hashes only
+    # (exact + normalized-prefix) plus the text length, per AGENTS.md
+    # "Log không in PII". intent_hash joins back to the intake event;
+    # prefix_hash clusters demands that share an opening phrase.
+
+    def save_demand_intent(
+        self,
+        tenant_id: str,
+        intent_hash: str,
+        prefix_hash: str,
+        intent_len: int,
+        *,
+        route_via: str | None = None,
+        ts: float | None = None,
+    ) -> None:
+        """Append one unmapped-intent row. Callers pass hashes + length
+        only — the raw intent must never reach this layer."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO demand_intents"
+                " (tenant_id, ts, intent_hash, prefix_hash, intent_len,"
+                "  route_via)"
+                " VALUES (?,?,?,?,?,?)",
+                (
+                    tenant_id,
+                    time.time() if ts is None else ts,
+                    intent_hash,
+                    prefix_hash,
+                    intent_len,
+                    route_via,
+                ),
+            )
+
+    def list_demand_intents(
+        self,
+        tenant_id: str,
+        *,
+        since_ts: float | None = None,
+    ) -> list[dict]:
+        """Tenant-partitioned unmapped-demand stream, oldest first."""
+        sql = (
+            "SELECT id, ts, intent_hash, prefix_hash, intent_len,"
+            " route_via FROM demand_intents WHERE tenant_id=?"
+        )
+        params: list[Any] = [tenant_id]
+        if since_ts is not None:
+            sql += " AND ts>=?"
+            params.append(since_ts)
+        sql += " ORDER BY id"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        cols = (
+            "id", "ts", "intent_hash", "prefix_hash", "intent_len",
+            "route_via",
+        )
+        return [dict(zip(cols, r)) for r in rows]
 
     def runs_created_since(
         self, tenant_id: str, since_ts: float
