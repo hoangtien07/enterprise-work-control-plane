@@ -1,0 +1,35 @@
+BILL OF LADING
+FOR OCEAN TRANSPORT OR MULTIMODAL TRANSPORT
+SCAC/BL NO: SAMP26040001
+
+Shipper:
+NINGBO SYNTH TRADE CO.,LTD
+NINGBO, ZHEJIANG, CHINA
+
+Consignee:
+MAUX INDUSTRIAL CO.LTD
+OSAKA, JAPAN
+
+Notify Party:
+SAME AS CONSIGNEE
+
+Vessel/Voyage: MV SYNTH PACIFIC V.2604
+Port of Loading: NINGBO, CHINA
+Port of Discharge: OSAKA, JAPAN
+
+Container No: SYNX2604001 / Seal No: SL26040001
+Marks and Numbers: N/M
+
+Description of Goods: INDUSTRIAL COMPONENTS
+No. of Packages: 7 CTNS
+Gross Weight: 89.0 KGS
+Measurement: 0.45 CBM
+
+Freight: PREPAID
+Total Number of Containers or Packages: 7
+
+SAMP26040001 : (B/L No.)
+
+NOT NEGOTIABLE - SEA WAYBILL TERMS APPLY UNLESS OTHERWISE STATED
+Place and Date of Issue: NINGBO 2026-04-01
+Signed for the Carrier

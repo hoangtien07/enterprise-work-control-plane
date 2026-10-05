@@ -1,0 +1,502 @@
+<IMP>
+Số tờ khai /
+Số tờ khai tạm nhập tái xuất tương ứng
+Mã phân loại kiểm tra Mã loại hình
+Tên cơ quan Hải quan tiếp nhận tờ khai
+Ngày đăng ký Ngày thay đổi đăng ký
+Người nhập khẩu
+Số điện thoại
+Người ủy thác nhập khẩu
+Mã
+Tên
+Người xuất khẩu
+Mã
+Tên
+Mã nước
+Người ủy thác xuất khẩu
+Đại lý Hải quan Mã nhân viên Hải quan
+Số vận đơn Địa điểm lưu kho
+1 Địa điểm dỡ hàng
+2 Địa điểm xếp hàng
+3 Phương tiện vận chuyển
+4
+5 Ngày hàng đến
+Số lượng PK Ký hiệu và số hiệu
+Tổng trọng lượng hàng (Gross) KGM
+Số lượng container
+Số hóa đơn
+Số tiếp nhận hóa đơn điện tử
+Ngày phát hành
+Phương thức thanh toán
+Tổng trị giá tính thuế
+ - 
+Mã kết quả kiểm tra nội dung
+Giấy phép nhập khẩu
+1 - 2 - -
+4 - 5 -
+Mã phân loại khai trị giá
+Khai trị giá tổng hợp - -
+Các khoản điều chỉnh
+Phí vận chuyển
+Phí bảo hiểm
+Mã tên Trị giá khoản điều chỉnh
+1 - -
+2 - -
+3 - -
+4 - -
+5 - -
+Chi tiết khai trị giá
+1 Tổng tiền thuế phải nộp VND
+2 Số tiền bảo lãnh VND
+3 Tỷ giá tính thuế -
+4 -
+5 -
+6 Mã xác định thời hạn nộp thuế Người nộp thuế
+Mã lý do đề nghị BP Phân loại nộp thuế
+Tổng số dòng hàng của tờ khai
+0912345604 Số tờ khai đầu tiên
+15/03/2026 10:15:30 Thời hạn tái nhập/ tái xuất
+Tên Công Ty TNHH Công Nghiệp Mẫu X
+1 Mã số hàng hóa đại diện của tờ khai 8301
+1/6
+SHANGHAI SAMPLE TECHNOLOGY CO.,LTD
+Mã bộ phận xử lý tờ khai 00
+A12  1 [ 4 ]
+HQNOIBAI
+Mã 0912345601
+Mã bưu chính (+84)43
+Địa chỉ Cụm Công nghiệp Kênh Giang, Phường Lưu Kiếm, Thành phố Hải Phòng, Việt Nam.
+0990000006
+Mã bưu chính
+Địa chỉ
+RM 1,NO.1 SAMPLE ROAD SAMPLE STREET, YINZHOU DIST.,
+SAMPLEPORT CITY, CHINA
+CN
+  
+01B1A03 CTCP DVHH HK ACSV
+SAMP26040001 VNHAN HA NOI
+CNPVG PUDONG
+CK0287/24APR
+15/03/2026
+7
+##9990000004##89
+Ngày được phép nhập kho đầu tiên
+Mã văn bản pháp quy khác MO        
+A - CI-0000-SX
+20/04/2026
+KC
+Tổng trị giá hóa đơn A - EXW - USD - 2.309
+71.943.270
+Tổng hệ số phân bổ trị giá 2.309
+3
+6
+ - 
+A - VND - 11.609.100
+D -  -  - 
+Mã phân loại Tổng hệ số phân bổ
+-
+-
+-
+-
+-
+15032026#&  Phương thức thanh toán TT.
+Tên sắc thuế Tổng tiền thuế Số dòng tổng
+N  Thuế NK 15.893.574 VND 4 23.644.379
+V  Thuế GTGT 7.750.805 VND 4
+  VND USD 26.130
+  VND
+  VND
+  VND D 1
+A
+Tổng số trang của tờ khai 6 4
+*0912345604*
+Tờ khai hàng hóa nhập khẩu (thông quan)
+<IMP>
+Số tờ khai /
+Số tờ khai tạm nhập tái xuất tương ứng
+Mã phân loại kiểm tra Mã loại hình
+Tên cơ quan Hải quan tiếp nhận tờ khai
+Ngày đăng ký
+Số đính kèm khai báo điện tử 1 2 3
+Phần ghi chú
+Số quản lý của nội bộ doanh nghiệp Số quản lý người sử dụng
+Phân loại chỉ thị của Hải quan
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+Mục thông báo của Hải quan
+Tên trưởng đơn vị Hải quan
+Ngày cấp phép
+Ngày hoàn thành kiểm tra
+Phân loại thẩm tra sau thông quan
+Ngày phê duyệt BP
+Ngày hoàn thành kiểm tra BP
+Số ngày mong đợi đến khi cấp phép nhập khẩu
+Tổng số tiền thuế chậm nộp
+Dành cho VAT hàng hóa đặc biệt
+Thời hạn cho phép vận chuyển bảo thuế (khởi hành)
+Thông tin trung chuyển 1 ~
+2 ~
+3 ~
+Địa điểm đích cho vận chuyển bảo thuế
+2/6
+Tờ khai hàng hóa nhập khẩu (thông quan)
+0912345604 Số tờ khai đầu tiên
+1 Mã số hàng hóa đại diện của tờ khai 8301A12  1 [ 4 ]
+HQNOIBAI Mã bộ phận xử lý tờ khai 00
+15/03/2026 10:15:30 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+ -  -  - 
+Hàng mới 100%.
+00159
+Ngày Tên Nội dung
+/  /
+/  /
+/  /
+/  /
+/  /
+/  /
+/  /
+/  /
+/  /
+/  /
+Trưởng Hải quan cửa khẩu sân bay quốc tế Nội Bài
+15/03/2026  14:20:10
+15/03/2026  10:15:30
+   /   /
+   /   /
+/  /
+/  / /  /
+/  / /  /
+Địa điểm Ngày đến Ngày khởi hành
+/  / /  /
+<IMP>
+Số tờ khai /
+Số tờ khai tạm nhập tái xuất tương ứng
+Mã phân loại kiểm tra Mã loại hình
+Tên cơ quan Hải quan tiếp nhận tờ khai
+Ngày đăng ký
+Mã số hàng hóa 83014090 Mã quản lý riêng Mã phân loại tái xác nhận giá
+Mô tả hàng hóa
+Số lượng (1) SET
+Số của mục khai khoản điều chỉnh                Số lượng (2) PCE 
+Trị giá hóa đơn Đơn giá hóa đơn USD SET 
+Thuế nhập khẩu
+Trị giá tính thuế(S) Trị giá tính thuế(M) -
+Số lượng tính thuế Đơn giá tính thuế - VND - SET 
+Thuế suất A - Mã áp dụng thuế tuyệt đối
+Số tiền thuế Nước xuất xứ CN - - B01
+Số tiền miễn giảm Mã ngoài hạn ngạch
+Số thứ tự của dòng hàng trên tờ khai tạm nhập tái xuất tương ứng
+Danh mục miễn thuế nhập khẩu -
+Miễn / Giảm / Không chịu thuế nhập khẩu
+Thuế và thu khác
+1 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+2 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+3 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+4 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+5 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+3/6
+Tờ khai hàng hóa nhập khẩu (thông quan)
+0912345604 Số tờ khai đầu tiên
+1 A12  1 [ 4 ] Mã số hàng hóa đại diện của tờ khai 8301
+HQNOIBAI Mã bộ phận xử lý tờ khai 00
+15/03/2026 10:15:30 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+<01>
+[  ]
+Khoá SWING HANDLE LOCK dùng cho tủ điện, chất liệu bằng thép mạ kẽm, mã sản phẩm APS-3199,hàng 
+mới 100%
+50
+50
+900 18
+28.041.984,8419 VND
+560.839,696838
+25%
+7.010.496,2105 VND CHINA
+VND
+Thuế GTGT VB245
+35.052.481,0524 VND
+8%
+2.804.198,4842 VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+<IMP>
+Số tờ khai /
+Số tờ khai tạm nhập tái xuất tương ứng
+Mã phân loại kiểm tra Mã loại hình
+Tên cơ quan Hải quan tiếp nhận tờ khai
+Ngày đăng ký
+Mã số hàng hóa 83016000 Mã quản lý riêng Mã phân loại tái xác nhận giá
+Mô tả hàng hóa
+Số lượng (1) PCE
+Số của mục khai khoản điều chỉnh                Số lượng (2) PCE 
+Trị giá hóa đơn Đơn giá hóa đơn USD PCE 
+Thuế nhập khẩu
+Trị giá tính thuế(S) Trị giá tính thuế(M) -
+Số lượng tính thuế Đơn giá tính thuế - VND - PCE 
+Thuế suất A - Mã áp dụng thuế tuyệt đối
+Số tiền thuế Nước xuất xứ CN - - B01
+Số tiền miễn giảm Mã ngoài hạn ngạch
+Số thứ tự của dòng hàng trên tờ khai tạm nhập tái xuất tương ứng
+Danh mục miễn thuế nhập khẩu -
+Miễn / Giảm / Không chịu thuế nhập khẩu
+Thuế và thu khác
+1 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+2 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+3 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+4 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+5 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+4/6
+Tờ khai hàng hóa nhập khẩu (thông quan)
+0912345604 Số tờ khai đầu tiên
+1 A12  1 [ 4 ] Mã số hàng hóa đại diện của tờ khai 8301
+HQNOIBAI Mã bộ phận xử lý tờ khai 00
+15/03/2026 10:15:30 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+<02>
+[  ]
+Thanh Clemon bộ phận của khoá swing handle lock, bằng thép mạ kẽm, mã của nhà cung cấp 208-
+9701,00-01150, không ren, dài 1150mm, mã sản phẩm APS-5793,hàng mới 100%.
+100
+100
+426 4,26
+13.273.206,1585 VND
+132.732,061585
+25%
+3.318.301,5396 VND CHINA
+VND
+Thuế GTGT VB245
+16.591.507,6981 VND
+8%
+1.327.320,6158 VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+<IMP>
+Số tờ khai /
+Số tờ khai tạm nhập tái xuất tương ứng
+Mã phân loại kiểm tra Mã loại hình
+Tên cơ quan Hải quan tiếp nhận tờ khai
+Ngày đăng ký
+Mã số hàng hóa 74152100 Mã quản lý riêng Mã phân loại tái xác nhận giá
+Mô tả hàng hóa
+Số lượng (1) PCE
+Số của mục khai khoản điều chỉnh                Số lượng (2) PCE 
+Trị giá hóa đơn Đơn giá hóa đơn USD PCE 
+Thuế nhập khẩu
+Trị giá tính thuế(S) Trị giá tính thuế(M) -
+Số lượng tính thuế Đơn giá tính thuế - VND - PCE 
+Thuế suất A - Mã áp dụng thuế tuyệt đối
+Số tiền thuế Nước xuất xứ CN - - B01
+Số tiền miễn giảm Mã ngoài hạn ngạch
+Số thứ tự của dòng hàng trên tờ khai tạm nhập tái xuất tương ứng
+Danh mục miễn thuế nhập khẩu -
+Miễn / Giảm / Không chịu thuế nhập khẩu
+Thuế và thu khác
+1 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+2 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+3 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+4 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+5 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+5/6
+Tờ khai hàng hóa nhập khẩu (thông quan)
+0912345604 Số tờ khai đầu tiên
+1 A12  1 [ 4 ] Mã số hàng hóa đại diện của tờ khai 8301
+HQNOIBAI Mã bộ phận xử lý tờ khai 00
+15/03/2026 10:15:30 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+<03>
+[  ]
+Long đen MKN-F3-402-00 , mã sản phẩm GCN-818, không có ren, chất liệu đồng C5191, đường kính 
+ngoài 26mm, đường kính trong 17mm. Hàng mới 100%
+100
+100
+180 1,8
+5.608.396,9684 VND
+56.083,969684
+10%
+560.839,6968 VND CHINA
+VND
+Thuế GTGT VB901
+6.169.236,6652 VND
+10%
+616.923,6665 VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+<IMP>
+Số tờ khai /
+Số tờ khai tạm nhập tái xuất tương ứng
+Mã phân loại kiểm tra Mã loại hình
+Tên cơ quan Hải quan tiếp nhận tờ khai
+Ngày đăng ký
+Mã số hàng hóa 84831090 Mã quản lý riêng Mã phân loại tái xác nhận giá
+Mô tả hàng hóa
+Số lượng (1) PCE
+Số của mục khai khoản điều chỉnh                Số lượng (2) PCE 
+Trị giá hóa đơn Đơn giá hóa đơn USD PCE 
+Thuế nhập khẩu
+Trị giá tính thuế(S) Trị giá tính thuế(M) -
+Số lượng tính thuế Đơn giá tính thuế - VND - PCE 
+Thuế suất A - Mã áp dụng thuế tuyệt đối
+Số tiền thuế Nước xuất xứ CN - - B01
+Số tiền miễn giảm Mã ngoài hạn ngạch
+Số thứ tự của dòng hàng trên tờ khai tạm nhập tái xuất tương ứng
+Danh mục miễn thuế nhập khẩu -
+Miễn / Giảm / Không chịu thuế nhập khẩu
+Thuế và thu khác
+1 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+2 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+3 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+4 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+5 Tên Mã áp dụng thuế suất
+Trị giá tính thuế Số lượng tính thuế
+Thuế suất Miễn / Giảm / Không chịu thuế và thu khác
+Số tiền thuế
+Số tiền miễn giảm
+6/6
+Tờ khai hàng hóa nhập khẩu (thông quan)
+0912345604 Số tờ khai đầu tiên
+1 A12  1 [ 4 ] Mã số hàng hóa đại diện của tờ khai 8301
+HQNOIBAI Mã bộ phận xử lý tờ khai 00
+15/03/2026 10:15:30 Ngày thay đổi đăng ký Thời hạn tái nhập/ tái xuất
+<04>
+[  ]
+Trục Taro (Trục truyền động) bằng thép, dùng truyền chuyển động quay và mô men xoắn cho mũi taro 
+của máy taro, mã sản phẩm APS-5827,APS-5828,APS-5829, mới 100%
+11
+11
+803 73
+25.019.682,0312 VND
+2.274.516,548291
+20%
+5.003.936,4062 VND CHINA
+VND
+Thuế GTGT VB901
+30.023.618,4374 VND
+10%
+3.002.361,8437 VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND
+VND

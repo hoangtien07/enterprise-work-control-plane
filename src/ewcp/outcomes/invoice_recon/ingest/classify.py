@@ -12,6 +12,7 @@ class DocType(Enum):
     VAT_INVOICE = "vat_invoice"
     DEBIT_NOTE = "debit_note"
     ARRIVAL_NOTICE = "arrival_notice"
+    BILL_OF_LADING = "bill_of_lading"
     COMMERCIAL_INVOICE = "commercial_invoice"
     PACKING_LIST = "packing_list"
     MANIFEST = "manifest"
@@ -29,6 +30,15 @@ def classify(text: str) -> DocType:
         return DocType.CUSTOMS_DECL
     if "D/O" in t or "LÔ HÀNG NHẬP" in t or "ARRIVAL" in t:
         return DocType.ARRIVAL_NOTICE
+    # sea-freight transport doc — checked before MANIFEST because a
+    # (non-negotiable) B/L can also carry the "NOT NEGOTIABLE" marker
+    if (
+        "BILL OF LADING" in t
+        or "SEA WAYBILL" in t
+        or "VẬN ĐƠN ĐƯỜNG BIỂN" in text
+        or ("VESSEL" in t and "PORT OF LOADING" in t)
+    ):
+        return DocType.BILL_OF_LADING
     if "AIR WAYBILL" in t or "HAWB" in t or "NOT NEGOTIABLE" in t:
         return DocType.MANIFEST
     if "PACKING" in t:

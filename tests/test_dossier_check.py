@@ -697,3 +697,56 @@ def test_partial_unmeasured_party_warns():
     # structured refs must carry the unmeasured file too — consumers
     # parse doc_refs, not the prose detail
     assert "CI2.txt" in row.doc_refs
+
+
+# -- sea freight (bill of lading) -----------------------------------------------
+
+SEA_FIX = Path(__file__).parent.parent / "fixtures" / "dossier_sea"
+
+
+def test_classify_bill_of_lading():
+    text = (SEA_FIX / "BL_sea.txt").read_text()
+    assert classify(text) is DocType.BILL_OF_LADING
+
+
+def test_extract_bill_of_lading():
+    from ewcp.outcomes.dossier_check.ingest.extract import extract_fields
+
+    f = extract_fields(
+        (SEA_FIX / "BL_sea.txt").read_text(), DocType.BILL_OF_LADING
+    )
+    assert f["hawb_no"] == "SAMP26040001"
+    assert f["pieces"] == "7"
+    assert Decimal(f["gross_kg"]) == Decimal("89.0")
+    assert f["consignee"] == "MAUX INDUSTRIAL CO.LTD"
+
+
+def test_sea_dossier_passes_without_manifest():
+    """A sea dossier carries a B/L instead of an air manifest — the
+    transport-doc requirement must accept either, and the B/L slots
+    into every cross-doc check (hawb binding, pieces, weight, party)."""
+    from ewcp.outcomes.dossier_check.checks import (
+        CheckRowStatus, check_dossier,
+    )
+    from ewcp.outcomes.dossier_check.ingest.extract import extract_fields
+    from ewcp.outcomes.dossier_check.model import ShipmentDoc
+
+    docs = []
+    for p in sorted(SEA_FIX.glob("*.txt")):
+        text = p.read_text()
+        docs.append(
+            ShipmentDoc(
+                source_file=p.name,
+                source_sha256=hashlib.sha256(
+                    p.read_bytes()
+                ).hexdigest(),
+                doc_type=classify(text),
+                fields=extract_fields(text, classify(text)),
+            )
+        )
+    result = check_dossier(docs)
+    by_name = {r.check: r for r in result.rows}
+    assert by_name["completeness"].status is CheckRowStatus.PASS
+    assert by_name["hawb_binding"].status is CheckRowStatus.PASS
+    assert by_name["party_consistency"].status is CheckRowStatus.PASS
+    assert result.verdict == "pass"

@@ -18,9 +18,11 @@ from .model import CheckRow, CheckRowStatus, DossierResult, ShipmentDoc
 REQUIRED = (
     DocType.COMMERCIAL_INVOICE,
     DocType.PACKING_LIST,
-    DocType.MANIFEST,
     DocType.CUSTOMS_DECL,
 )
+# A shipment travels by air (manifest/AWB) or sea (bill of lading) —
+# either transport doc satisfies the requirement.
+TRANSPORT_DOCS = (DocType.MANIFEST, DocType.BILL_OF_LADING)
 # Expected but not blocking: payment-support and advisory docs.
 EXPECTED_SOFT = (DocType.DEBIT_NOTE, DocType.VAT_INVOICE)
 
@@ -60,6 +62,8 @@ def check_dossier(docs: list[ShipmentDoc]) -> DossierResult:
 
     # -- completeness ------------------------------------------------------
     missing_req = [d.value for d in REQUIRED if not by_type.get(d)]
+    if not any(by_type.get(d) for d in TRANSPORT_DOCS):
+        missing_req.append("vận đơn(manifest/bill_of_lading)")
     missing_soft = [d.value for d in EXPECTED_SOFT if not by_type.get(d)]
     unknown = [d.source_file for d in docs if d.doc_type is DocType.UNKNOWN]
     detail_parts: list[str] = []
@@ -164,7 +168,9 @@ def check_dossier(docs: list[ShipmentDoc]) -> DossierResult:
     qty_compared = 0
     cis = by_type.get(DocType.COMMERCIAL_INVOICE, [])
     pkls = by_type.get(DocType.PACKING_LIST, [])
-    mans = by_type.get(DocType.MANIFEST, [])
+    mans = by_type.get(DocType.MANIFEST, []) + by_type.get(
+        DocType.BILL_OF_LADING, []
+    )
     cuss = by_type.get(DocType.CUSTOMS_DECL, [])
     debs = by_type.get(DocType.DEBIT_NOTE, [])
 
