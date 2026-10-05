@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SYNTHETIC corrupt fixture — truncated mid-element, unparseable on purpose.
+     This file demonstrates the ingest quarantine: the run must NOT die on it;
+     it lands in ingest_errors and drives an option_choice ask-back. -->
+<HDon>
+  <DLHDon>
+    <TTChung>
+      <THDon>HÓA ĐƠN GIÁ TRỊ GIA TĂNG</THDon>
+      <SHDon>0000006</SHDon>
+      <MST><![CDATA[010000006]]>
+      <NBan>
+        <Ten>CÔNG TY TRÁCH NHIỆM HỮU HẠN FILE HỎNG DEMO

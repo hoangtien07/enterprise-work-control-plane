@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SYNTHETIC — NEEDS_REVIEW: no exact key match, amount matches a book
+     entry dated 3 days apart (candidate-tier match) -->
+<HDon>
+  <DLHDon>
+    <TTChung>
+      <KHMSHDon>1C25TAA</KHMSHDon>
+      <SHDon>0000105</SHDon>
+      <NgayLap>2025-09-20</NgayLap>
+    </TTChung>
+    <NBan>
+      <Ten>Cong ty TNHH Mau Epsilon</Ten>
+      <MST>0100000005</MST>
+    </NBan>
+    <NMua>
+      <Ten>Cong ty TNHH Mau Buyer</Ten>
+      <MST>0300000001</MST>
+    </NMua>
+    <LHHDon>
+      <InvoiceLine>
+        <Ten>Dich vu mau E</Ten>
+        <SoLuong>1</SoLuong>
+        <DonGia>750000</DonGia>
+        <ThanhTien>750000</ThanhTien>
+        <ThueSuat>0.1</ThueSuat>
+        <TienThue>75000</TienThue>
+      </InvoiceLine>
+    </LHHDon>
+    <TToan>
+      <TgTCThue>750000</TgTCThue>
+      <TgTThue>75000</TgTThue>
+      <TgTTTBSo>825000</TgTTTBSo>
+    </TToan>
+  </DLHDon>
+</HDon>
