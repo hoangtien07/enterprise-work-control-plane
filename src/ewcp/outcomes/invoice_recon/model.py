@@ -41,6 +41,9 @@ class Invoice:
     tax: Decimal = Decimal("0")
     total: Decimal = Decimal("0")
     currency: str = "VND"
+    # mã của cơ quan thuế — present on tax-authority-issued e-invoices
+    # (HDon/MCCQT, QĐ1450/QĐ-TCT); "" for PDF-sourced or pre-mã invoices
+    mccqt: str = ""
 
 
 @dataclass(frozen=True)

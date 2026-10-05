@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SYNTHETIC fixture in the REAL QĐ1450/QĐ-TCT schema — bare HDon root
+     (no TDiep transport envelope), as served by some provider portals.
+     Hand-written, NOT from real data. -->
+<HDon>
+  <DLHDon>
+    <TTChung>
+      <PBan>2.0.1</PBan>
+      <THDon>Hóa đơn giá trị gia tăng</THDon>
+      <KHMSHDon>1</KHMSHDon>
+      <KHHDon>C25TAA</KHHDon>
+      <SHDon>0000305</SHDon>
+      <NLap>2025-09-18</NLap>
+      <DVTTe>VND</DVTTe>
+      <TGia>1</TGia>
+    </TTChung>
+    <NDHDon>
+      <NBan>
+        <Ten>Cong ty TNHH Mau Gamma</Ten>
+        <MST>0100000003</MST>
+        <DChi>789 Le Loi, TP.HCM</DChi>
+      </NBan>
+      <NMua>
+        <Ten>Cong ty TNHH Mau Buyer</Ten>
+        <MST>0300000001</MST>
+      </NMua>
+      <DSHHDVu>
+        <HHDVu>
+          <TChat>1</TChat>
+          <STT>1</STT>
+          <THHDVu>Dich vu mau C</THHDVu>
+          <SLuong>1</SLuong>
+          <DGia>750000</DGia>
+          <ThTien>750000</ThTien>
+          <TSuat>10%</TSuat>
+        </HHDVu>
+      </DSHHDVu>
+      <TToan>
+        <TgTCThue>750000</TgTCThue>
+        <TgTThue>75000</TgTThue>
+        <TgTTTBSo>825000</TgTTTBSo>
+      </TToan>
+    </NDHDon>
+  </DLHDon>
+</HDon>
