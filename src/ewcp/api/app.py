@@ -352,7 +352,12 @@ def create_app(
     # governed general agent when a port is wired — never to a clarify
     # dead-end. No port → the historical clarify response stands.
     foundation_executor = None
+    # the provider key serves both the intent router and the general
+    # lane's ModelBroker — read once, used by both blocks below
+    llm_key = llm_api_key or os.environ.get("EWCP_LLM_API_KEY")
+
     foundation_ws_base = None
+    foundation_broker = None
     if foundation_port is not None:
         from ewcp.capability.registry import (
             CapabilityRegistry,
@@ -362,6 +367,7 @@ def create_app(
         from ewcp.foundation.executor import FoundationAgentExecutor
         from ewcp.foundation.invoke import CapabilityInvoker
         from ewcp.foundation.port import FoundationConfig
+        from ewcp.runtime.model_broker import ModelBroker, set_broker
         from ewcp.sandbox.exec_wrapper import ensure_wrapper
 
         if foundation_cfg is None:
@@ -391,6 +397,19 @@ def create_app(
             work_dir=work_dir,
             idem_ttl_s=idempotency_ttl_s,
         )
+        # M-EA3: the lane's paid model calls are governed by a broker
+        # minting per-WorkRun virtual keys over the gateway. No provider
+        # key -> no broker -> the adapter fails closed before any call.
+        if llm_key:
+            foundation_broker = ModelBroker(
+                client=GeminiClient(api_key=llm_key),
+                price_per_mtok_usd=Decimal(
+                    str(foundation_cfg.token_usd_per_mtok)
+                ),
+                cap_usd=Decimal(str(foundation_cfg.budget_usd)),
+                max_output_tokens=foundation_cfg.max_output_tokens,
+                store=store,
+            )
         foundation_executor = FoundationAgentExecutor(
             port=foundation_port,
             cfg=foundation_cfg,
@@ -400,12 +419,20 @@ def create_app(
             input_root=work_dir,
             capabilities=capabilities,
             invoker=foundation_invoker,
+            model_broker=foundation_broker,
         )
+        # publish for the in-process adapter (extension resolves it
+        # lazily through ewcp.runtime.model_broker.get_broker)
+        set_broker(foundation_broker)
+    else:
+        # no general lane -> no broker may serve this process
+        from ewcp.runtime.model_broker import set_broker
+
+        set_broker(None)
 
     # LLM intent router (spec 002): egress = intent text only, every call
     # metered through LLMGateway with a per-task budget cap (invariant 7).
     # No key → keyword fallback only; the gateway never sees file bytes.
-    llm_key = llm_api_key or os.environ.get("EWCP_LLM_API_KEY")
     llm_gateway = None
     if llm_key:
         llm_gateway = LLMGateway(
@@ -640,6 +667,19 @@ def create_app(
         "interrupted": "Bị gián đoạn (restart) — chờ chạy lại",
     }
 
+    def _spend_view(run) -> dict:
+        """Ledger-derived spend for the run view — $ is the invariant-7
+        surface (tokens counted, usd priced, calls = ledger rows)."""
+        ledger = store.load_ledger(run.workrun_id)
+        out = {
+            "tokens": sum(e.tokens for e in ledger),
+            "usd": float(sum(e.usd for e in ledger)),
+            "calls": len(ledger),
+        }
+        if foundation_broker is not None:
+            out["cap_usd"] = float(foundation_broker.cap_usd)
+        return out
+
     def _run_view(run) -> dict:
         view = {
             "workrun_id": run.workrun_id,
@@ -660,6 +700,8 @@ def create_app(
             "sandbox_net": (
                 run.task.context.get("general") or {}
             ).get("sandbox_net"),
+            # M-EA3: $ visibility — ledger-derived spend for the pane
+            "spend": _spend_view(run),
             "pending_questions": [
                 {
                     "decision_id": d.decision_id,

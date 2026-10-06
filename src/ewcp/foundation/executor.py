@@ -90,6 +90,7 @@ class FoundationAgentExecutor:
         input_root: Path,
         capabilities: "CapabilityRegistry | None" = None,
         invoker=None,  # CapabilityInvoker — None = invoke unavailable
+        model_broker=None,  # ModelBroker — None = ungoverned (dev only)
     ) -> None:
         self._port = port
         self._cfg = cfg
@@ -99,6 +100,7 @@ class FoundationAgentExecutor:
         self._input_root = Path(input_root)
         self._caps = capabilities
         self._invoker = invoker
+        self._broker = model_broker
 
     def required_scopes(self, task: TaskRequest) -> set[tuple[str, str]]:
         return set(GENERAL_SCOPES)
@@ -186,6 +188,15 @@ class FoundationAgentExecutor:
         )
         (ws.ewcp / "plan_prompt.md").write_text(prompt)
 
+        # invariant 7: the run's LLM virtual key is minted kernel-side
+        # and handed to the port — the adapter routes every paid model
+        # call under it. No broker wired -> key is None and a governed
+        # port denies before touching a provider (fail-closed).
+        virtual_key = (
+            self._broker.open_session(wid)
+            if self._broker is not None
+            else None
+        )
         try:
             result = self._port.turn(
                 thread_id=f"ewcp-{wid}",
@@ -194,12 +205,17 @@ class FoundationAgentExecutor:
                 workspace=ws.root,
                 model=self._cfg.model,
                 timeout_s=self._cfg.turn_timeout_s,
+                virtual_key=virtual_key,
             )
         except Exception as exc:
             raise KernelError(
                 f"foundation turn failed: {type(exc).__name__}: {exc}"
             ) from exc
-        self._record_spend(wid, result)
+        if self._broker is None:
+            # ungoverned fallback path keeps the old token accounting —
+            # when the broker is wired, the gateway already ledgered
+            # every call under the virtual key (no double count)
+            self._record_spend(wid, result)
 
         envelopes, rejects = ws.drain_outbox()
         if rejects:

@@ -252,8 +252,8 @@ class FakePort:
         self.calls: list[dict] = []
         self.script = list(script or [])
 
-    def turn(self, *, thread_id, user_id, message, workspace, model, timeout_s):
-        self.calls.append({"workspace": Path(workspace), "message": message})
+    def turn(self, *, thread_id, user_id, message, workspace, model, timeout_s, virtual_key=None):
+        self.calls.append({"workspace": Path(workspace), "message": message, "virtual_key": virtual_key})
         i = len(self.calls) - 1
         if i < len(self.script) and self.script[i] is not None:
             self.script[i](Path(workspace))

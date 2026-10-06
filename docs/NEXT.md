@@ -76,6 +76,21 @@ Done 2026-10-01: EVIDENCE_MAP cập nhật — lab PRs #46–51 merged vào `dev
 evidence tiers wired, spec 001 + synthetic fixtures, `ewcp` CLI).
 M-0.5 hoàn tất; còn lại chỉ items 17+ (hậu M-0.5, gated).
 
+Done 2026-10-06: M-EA3 model governance (kernel side) — `ModelBroker`
+(`runtime/model_broker.py`) mint virtual key opaque per WorkRun →
+`LLMGateway` + `BudgetGuard` $-cap (`budget_usd`, reserve est+max_out
+trước call, deny khi chạm cap, guard re-seed spent từ durable ledger);
+`GeminiClient` nâng lên full chat surface (systemInstruction,
+functionCall/functionResponse, toolConfig, thoughtSignature echo +
+DUMMY patch cho active loop — verified live trên gemini-3.1-flash-lite);
+`SpendEntry.virtual_key` + ledger migration; executor mint key mỗi
+attempt truyền `turn(virtual_key=)`; `_run_view.spend{tokens,usd,calls,
+cap_usd?}`; `FoundationConfig` += `budget_usd`(2.0)/`max_output_tokens`
+(8192) env `EWCP_FOUNDATION_{BUDGET_USD,MAX_OUTPUT_TOKENS}`. Cap chỉ bite
+khi `token_usd_per_mtok>0` có giá (đúng spec: 0 = ghi tokens không giá).
+Còn lại trên fork: `GovernedChatModel` adapter + key inject vào
+configurable + governed profile config.yaml.
+
 Done 2026-10-06: M-EA1 kernel side (spec 005) — outcome `general` lane
 (registry guard + `_require_outcome`), `FoundationPort` seam +
 `FoundationAgentExecutor` (plan/execute phases, limits fail-closed),

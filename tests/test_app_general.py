@@ -23,8 +23,14 @@ class FakePort:
         self.calls: list[dict] = []
         self.script = list(script or [])
 
-    def turn(self, *, thread_id, user_id, message, workspace, model, timeout_s):
-        self.calls.append({"workspace": Path(workspace), "message": message})
+    def turn(self, *, thread_id, user_id, message, workspace, model, timeout_s, virtual_key=None):
+        self.calls.append(
+            {
+                "workspace": Path(workspace),
+                "message": message,
+                "virtual_key": virtual_key,
+            }
+        )
         i = len(self.calls) - 1
         if i < len(self.script) and self.script[i] is not None:
             self.script[i](Path(workspace))
@@ -325,3 +331,40 @@ class TestStandalone:
 
         with pytest.raises(KernelError):
             OutcomeRegistry().register(OutcomeSpec(outcome_type="general"))
+
+
+class TestSpendView:
+    """M-EA3: run view exposes spend so the pane can render $."""
+
+    def _run(self, tmp_path, monkeypatch=None):
+        port = FakePort(script=[_propose])
+        if monkeypatch is not None:
+            monkeypatch.setenv("EWCP_LLM_API_KEY", "k")
+        client, _ = _client(tmp_path, port=port)
+        body = _post_task(client).json()
+        return client, body["workrun_id"], port
+
+    def test_spend_block_emitted(self, tmp_path):
+        client, wid, _ = self._run(tmp_path)
+        view = client.get(f"/workruns/{wid}").json()
+        spend = view["spend"]
+        # one turn ran; no broker wired without EWCP_LLM_API_KEY so the
+        # turn-level fallback recorded the tokens
+        assert spend["tokens"] == 15
+        assert spend["usd"] == 0.0
+        assert spend["calls"] == 1
+        assert "cap_usd" not in spend
+
+    def test_spend_block_shows_cap_when_governed(
+        self, tmp_path, monkeypatch
+    ):
+        client, wid, port = self._run(tmp_path, monkeypatch)
+        view = client.get(f"/workruns/{wid}").json()
+        spend = view["spend"]
+        # broker wired (llm key present): no provider call happened yet
+        # under a virtual key, and the run's $ cap is visible
+        assert spend["tokens"] == 0
+        assert spend["calls"] == 0
+        assert spend["cap_usd"] > 0
+        # and the turn was keyed — the port got the run's virtual key
+        assert port.calls[0]["virtual_key"]

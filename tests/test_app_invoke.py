@@ -28,7 +28,7 @@ class _Port:
         self.script = list(script)
 
     def turn(self, *, thread_id, user_id, message, workspace, model,
-             timeout_s):
+             timeout_s, virtual_key=None):
         from ewcp.foundation.port import TurnResult
 
         ws = Path(workspace)

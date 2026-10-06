@@ -722,10 +722,10 @@ chiếu decide() approve semantics hiện hữu: nếu close() đã check
   frontend polish = task riêng trên ewcp-product.
 - Backgrounding attempt-1 (planning turn chạy sync trong request —
   `turn_timeout_s` 600 cap; nới qua worker queue là slice 2).
-- DeerMem/memory, virtual-key LLM budget routing qua LLMGateway —
-  token usage ghi ledger (`save_spend`, usd=0 nếu không cấu hình giá)
-  nhưng enforcement là run_budget_s/attempts cap, không phải $ cap.
-  Ghi rõ trong PR đây là gap đã biết vs invariant 7.
+- ~~Virtual-key LLM budget routing qua LLMGateway~~ **shipped M-EA3**
+  (`runtime/model_broker.py`): virtual key per WorkRun → `BudgetGuard`
+  $-cap (precheck/reserve/deny-trước-call), ledger ghi spend có giá +
+  `virtual_key`, `$` trong run view. DeerMem/memory vẫn out of scope.
 
 ## 10. Module map + persistence + grants
 
