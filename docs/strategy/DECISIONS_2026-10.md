@@ -192,3 +192,24 @@ Verbatim founder: "Q24 PA-A" (trả lời ma trận
   mid-merge được gom lại qua PR #23 (consolidated landing).
 Tất cả 11 câu: QUYẾT ĐỊNH. Không còn blocker founder cho M-0.5.
 Mục còn mở nằm trong `docs/NEXT.md` (execution queue), không nằm ở đây.
+
+## Batch 6 — execution agent direction (founder, 2026-10-05)
+
+Founder chốt direction sau council review
+(`docs/reviews/exec-agent-council-2026-10/`). Target architecture doc:
+`docs/strategy/EXEC_AGENT_ARCH.md`.
+
+- **Q33 — EWCP = general-purpose execution agent.** Outcome packs là
+  **fast-path**; general agent là **fallback** khi router không map pack.
+  Hệ quả: Execution Router 3 nhánh (pack | agent | clarify); coverage
+  boundary không còn là pack registry.
+- **Q34 — reuse deer-flow harness đã fork.** LangGraph super-agent trong
+  ewcp-product giữ vai trò general lane; kernel mount in-process qua
+  `ewcp_packs`. Không tự build agent loop trong kernel repo.
+- **Q35 — sandbox = subprocess + workspace dir + network policy +
+  resource limits.** P0 = LocalSandboxProvider của fork; managed
+  sandbox SaaS (E2B) loại khỏi P0 vì residency constraint.
+- **Q36 — adopt AcceptanceContract per-run** cho task ngoài pack
+  (interpretation founder: "tham khảo frontier"). OutcomeSpec trở thành
+  prebuilt AcceptanceContract + specialized executor. Chi tiết schema +
+  blast radius + migration: `EXEC_AGENT_ARCH.md` §2 (ADR-E1..E4).
