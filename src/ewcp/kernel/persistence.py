@@ -414,8 +414,8 @@ class SqliteStore:
 
     def load_run(self, workrun_id: str) -> WorkRun:
         row = self._conn.execute(
-            "SELECT task_json, status, receipt_json, deliverables_json"
-            " FROM workruns WHERE workrun_id=?",
+            "SELECT task_json, status, receipt_json, deliverables_json,"
+            " created_at FROM workruns WHERE workrun_id=?",
             (workrun_id,),
         ).fetchone()
         if row is None:
@@ -424,6 +424,9 @@ class SqliteStore:
             task=_task_from_json(row[0]),
             workrun_id=workrun_id,
             _status=TaskStatus(row[1]),
+            # real first-persist time — the run's birth survives reload,
+            # so run-level deadlines anchored to it survive restarts
+            created_at=row[4],
         )
         attempt_rows = list(
             self._conn.execute(

@@ -118,7 +118,10 @@ class FoundationAgentExecutor:
 
         wid = ctx.workrun_id
         gen = task.context.setdefault("general", {})
-        gen.setdefault("run_started_at", time.time())
+        if "run_started_at" not in gen:
+            # the budget clock anchors at run birth (first persist),
+            # not this attempt — a restart must not reset the deadline
+            gen["run_started_at"] = self._run_started_at(wid)
         if ctx.seq > self._cfg.max_attempts:
             raise KernelError(
                 f"max_attempts {self._cfg.max_attempts} exceeded "
@@ -211,6 +214,15 @@ class FoundationAgentExecutor:
             raise KernelError(
                 f"foundation turn failed: {type(exc).__name__}: {exc}"
             ) from exc
+        if result.stop_reason == "timeout":
+            # kernel-side cut (spec §4): the adapter ended the turn by
+            # timeout — release its thread resources best-effort. A
+            # flapping abort must never flip a resumable attempt into
+            # FAILED; the attempt still counts toward max_attempts.
+            try:
+                self._port.abort(thread_id=f"ewcp-{wid}")
+            except Exception:
+                pass
         if self._broker is None:
             # ungoverned fallback path keeps the old token accounting —
             # when the broker is wired, the gateway already ledgered
@@ -490,6 +502,17 @@ class FoundationAgentExecutor:
         )
         self._save_contract(contract)
         return contract
+
+    def _run_started_at(self, wid: str) -> float:
+        """Run birth from the store (first persist) — the durable
+        anchor for run_budget_s across restarts; falls back to now
+        when the run isn't persisted yet (kernel-less tests)."""
+        if self._store is not None:
+            try:
+                return self._store.load_run(wid).created_at
+            except KernelError:
+                pass
+        return time.time()
 
     def _record_spend(self, wid: str, result) -> None:
         """Token usage → spend ledger (invariant 7 — per-workrun
