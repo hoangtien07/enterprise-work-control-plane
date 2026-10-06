@@ -10,9 +10,14 @@ use (kernel unit tests cover env/netns/wrapper, not the provider).
 
 An EWCP thread (``user_id`` starts ``"ewcp-"``) gets an ``EwcpSandbox``
 — commands wrapped through ``ewcp-exec.sh`` (rlimits + cwd pin) inside
-a deny-all netns when the probe passed, else soft mode with a
-loopback EgressProxy and ``sandbox_net="soft"`` on the run. Ordinary
-threads delegate to the stock ``LocalSandboxProvider`` path unchanged.
+a deny-all netns, and — when the jail probe passes — inside the
+userns+mountns+pidns chroot built by ``ewcp-jail.sh``. Probe failures
+degrade to the v1 soft mode (loopback EgressProxy + env whitelist) with
+``sandbox_net="soft"`` / ``sandbox_fs="none"`` on the run view.
+``net_mode="allowlist"`` keeps the netns closed but bridges
+``127.0.0.1:FWD`` inside it to the kernel's unix-socket EgressProxy,
+which only forwards allowlisted hosts. Ordinary threads delegate to
+the stock ``LocalSandboxProvider`` path unchanged.
 """
 
 from __future__ import annotations
@@ -25,6 +30,16 @@ from ewcp.kernel.errors import KernelError
 
 from .env import build_ewcp_sandbox_env, filter_extra_env
 from .exec_wrapper import ensure_wrapper
+from .jail import (
+    EGRESS_FWD_PORT,
+    JailSpec,
+    ensure_egress_forwarder,
+    ensure_jail,
+    ensure_jail_etc,
+    jail_root_for,
+    probe_jail,
+    sweep_jail_roots,
+)
 from .netns import EgressProxy, build_ewcp_command, probe_unshare_netns
 
 logger = logging.getLogger(__name__)
@@ -47,9 +62,37 @@ except ImportError:  # pragma: no cover — kernel env
     _HARNESS_OK = False
 
 
+NET_MODES = ("deny_all", "allowlist")
+
+
+def _resolve_flags(
+    *, net_mode: str, fs_jail: bool, unshare_ok: bool, jail_ok: bool
+) -> dict:
+    """Pure flag decision (unit-tested kernel-side; the provider is
+    only loadable inside the harness env).
+
+    jail requires userns — ``jail_ok`` is only consulted when the
+    unshare probe passed. ``soft_proxy`` = loopback TCP proxy +
+    env injection (deny-all or allowlist); ``egress_unix`` = the
+    netns loopback→unix-socket bridge (allowlist hard mode only).
+    """
+    if net_mode not in NET_MODES:
+        raise ValueError(
+            f"net_mode {net_mode!r} must be one of {NET_MODES}"
+        )
+    flags = {
+        "use_unshare": unshare_ok,
+        "use_jail": bool(unshare_ok and fs_jail and jail_ok),
+        "soft_proxy": not unshare_ok,
+        "egress_unix": bool(unshare_ok and net_mode == "allowlist"),
+    }
+    return flags
+
+
 class EwcpSandbox(LocalSandbox):  # type: ignore[misc]
-    """LocalSandbox with the EWCP command boundary: netns + wrapper +
-    env whitelist + ``EWCP_AGENT_CMD_TIMEOUT_S`` default timeout."""
+    """LocalSandbox with the EWCP command boundary: netns + fs jail +
+    rlimit wrapper + env whitelist + ``EWCP_AGENT_CMD_TIMEOUT_S``
+    default timeout."""
 
     def __init__(
         self,
@@ -59,7 +102,13 @@ class EwcpSandbox(LocalSandbox):  # type: ignore[misc]
         wrapper: Path,
         rlimits: dict,
         use_unshare: bool,
+        jail_script: Path | None = None,
+        jail: JailSpec | None = None,
+        bin_dir: Path | None = None,
+        egress_sock: str | None = None,
+        fwd_port: int | None = None,
         soft_proxy_port: int | None = None,
+        egress_port: int | None = None,
         cfg_cmd_timeout_s: float = 120.0,
     ) -> None:
         if not _HARNESS_OK:
@@ -68,7 +117,13 @@ class EwcpSandbox(LocalSandbox):  # type: ignore[misc]
         self._wrapper = Path(wrapper)
         self._rlimits = dict(rlimits)
         self._use_unshare = use_unshare
+        self._jail_script = Path(jail_script) if jail_script else None
+        self._jail = jail
+        self._bin_dir = bin_dir
+        self._egress_sock = egress_sock
+        self._fwd_port = fwd_port
         self._soft_proxy_port = soft_proxy_port
+        self._egress_port = egress_port
         self._cfg_cmd_timeout_s = cfg_cmd_timeout_s
 
     def _workspace_dir(self) -> Path:
@@ -98,6 +153,11 @@ class EwcpSandbox(LocalSandbox):  # type: ignore[misc]
             self._rlimits,
             extra=extra,
             soft_proxy_port=self._soft_proxy_port,
+            egress_port=self._egress_port,
+            egress_sock=self._egress_sock,
+            fwd_port=self._fwd_port,
+            bin_dir=self._bin_dir,
+            jail=self._jail,
         )
         if timeout is None:
             timeout = float(
@@ -110,6 +170,8 @@ class EwcpSandbox(LocalSandbox):  # type: ignore[misc]
             resolved,
             wrapper=self._wrapper,
             use_unshare=self._use_unshare,
+            jail=self._jail_script,
+            jail_root=self._jail.root if self._jail else None,
         )
         stdout, stderr, returncode, timed_out = self._run_posix_command(
             ["/bin/sh", "-c", wrapped], timeout, sandbox_env
@@ -143,41 +205,110 @@ class EwcpSandboxProvider(LocalSandboxProvider):  # type: ignore[misc]
             raise KernelError("EwcpSandboxProvider requires deerflow-harness")
         super().__init__(*args, **kwargs)
         net_mode = getattr(cfg, "net_mode", "deny_all") if cfg else "deny_all"
-        if net_mode != "deny_all":
-            raise NotImplementedError(
-                f"net_mode {net_mode!r} reserved — v1 enforces deny_all only"
+        if net_mode not in NET_MODES:
+            raise ValueError(
+                f"net_mode {net_mode!r} must be one of {NET_MODES}"
             )
         self._cfg = cfg
+        self._net_mode = net_mode
+        self._net_allowlist = tuple(
+            getattr(cfg, "net_allowlist", ()) or ()
+        )
+        self._fs_jail = bool(getattr(cfg, "fs_jail", True) if cfg else True)
         self._rlimits = dict(
             rlimits or getattr(cfg, "rlimits", None) or {}
         )
         self._wrapper_bin = Path(wrapper_bin) if wrapper_bin else None
         self._proxy: EgressProxy | None = None
+        self._unix_proxy: EgressProxy | None = None
 
-    def _net_flags(self) -> tuple[bool, int | None]:
-        """(use_unshare, soft_proxy_port) for a new EWCP sandbox."""
-        if probe_unshare_netns():
-            return True, None
-        if self._proxy is None:
-            self._proxy = EgressProxy()
+    def _bin_dir(self) -> Path:
+        return self._wrapper_bin or Path.home() / ".ewcp" / "_sandbox_bin"
+
+    def _flags(self) -> dict:
+        """Resolved sandbox flags for a new EWCP sandbox — the probes
+        are process-cached; the proxies are per-provider singletons."""
+        flags = _resolve_flags(
+            net_mode=self._net_mode,
+            fs_jail=self._fs_jail,
+            unshare_ok=probe_unshare_netns(),
+            jail_ok=probe_jail() if self._fs_jail else False,
+        )
+        if self._fs_jail and flags["use_unshare"] and not flags["use_jail"]:
             logger.warning(
-                "unprivileged userns unavailable — sandbox_net=soft "
-                "(loopback deny-all proxy, env-based; bypassable)"
+                "fs jail probe failed — sandbox_fs=none "
+                "(cwd pin + env whitelist only)"
             )
-        return False, self._proxy.start()
+        if flags["soft_proxy"] and self._proxy is None:
+            self._proxy = EgressProxy(
+                allowlist=self._net_allowlist
+                if self._net_mode == "allowlist"
+                else ()
+            )
+            logger.warning(
+                "unprivileged userns unavailable — sandbox_net=%s-soft "
+                "(loopback proxy, env-based; bypassable)",
+                self._net_mode,
+            )
+        if flags["egress_unix"] and self._unix_proxy is None:
+            self._unix_proxy = EgressProxy(allowlist=self._net_allowlist)
+        if flags["use_jail"]:
+            sweep_jail_roots(self._bin_dir())
+        return flags
 
     def _make_sandbox(self, sandbox_id: str, mappings) -> EwcpSandbox:
-        wrapper = ensure_wrapper(
-            self._wrapper_bin or Path.home() / ".ewcp" / "_sandbox_bin"
-        )
-        use_unshare, proxy_port = self._net_flags()
+        bin_dir = self._bin_dir()
+        wrapper = ensure_wrapper(bin_dir)
+        flags = self._flags()
+        jail = None
+        entry_script = None
+        egress_sock = None
+        egress_port = None
+        soft_proxy_port = None
+        if flags["use_jail"]:
+            jail = JailSpec(
+                root=jail_root_for(bin_dir, sandbox_id),
+                bin_dir=bin_dir,
+                etc_dir=ensure_jail_etc(bin_dir),
+                binds=tuple(
+                    (str(m.local_path), str(m.container_path))
+                    for m in mappings
+                ),
+            )
+        if flags["egress_unix"]:
+            egress_sock = str(
+                self._unix_proxy.start_unix(bin_dir / "egress.sock")
+            )
+            ensure_egress_forwarder(bin_dir)
+            egress_port = EGRESS_FWD_PORT
+            if jail is not None:
+                jail = JailSpec(
+                    root=jail.root,
+                    bin_dir=jail.bin_dir,
+                    etc_dir=jail.etc_dir,
+                    binds=jail.binds,
+                    egress_sock=egress_sock,
+                    fwd_port=EGRESS_FWD_PORT,
+                )
+        if flags["use_jail"] or flags["egress_unix"]:
+            # ewcp-jail.sh is the ns entrypoint for both duties (fs jail
+            # and/or the allowlist forwarder); it execs the wrapper.
+            entry_script = ensure_jail(bin_dir)
+        if flags["soft_proxy"]:
+            soft_proxy_port = self._proxy.start()
         return EwcpSandbox(
             sandbox_id,
             path_mappings=mappings,
             wrapper=wrapper,
             rlimits=self._rlimits,
-            use_unshare=use_unshare,
-            soft_proxy_port=proxy_port,
+            use_unshare=flags["use_unshare"],
+            jail_script=entry_script,
+            jail=jail,
+            bin_dir=bin_dir if entry_script else None,
+            egress_sock=None if jail else egress_sock,
+            fwd_port=None if jail else EGRESS_FWD_PORT,
+            soft_proxy_port=soft_proxy_port,
+            egress_port=egress_port,
             cfg_cmd_timeout_s=getattr(self._cfg, "cmd_timeout_s", 120.0)
             if self._cfg
             else 120.0,
