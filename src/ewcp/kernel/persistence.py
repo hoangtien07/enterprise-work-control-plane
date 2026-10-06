@@ -1153,6 +1153,27 @@ class SqliteStore:
                 (cutoff_epoch,),
             ).fetchall()
 
+    # statuses a sweep may delete: the terminal set plus INTERRUPTED —
+    # dead-but-resumable rows past TTL are ops-retired, not live
+    # (M-EA5). Live rows (received/running/awaiting_*/candidate_complete)
+    # are NEVER sweepable however stale their updated_at looks.
+    _SWEEPABLE_STATUSES = ("verified", "failed", "cancelled", "interrupted")
+
+    def sweepable_runs(
+        self, cutoff_epoch: float
+    ) -> list[tuple[str, str, str]]:
+        """Stale AND dead runs as (workrun_id, task_id, tenant_id) —
+        tenant_id is needed to locate the run's thread workspace dir."""
+        with self._lock:
+            return self._conn.execute(
+                "SELECT workrun_id,"
+                " json_extract(task_json,'$.task_id'), tenant_id"
+                " FROM workruns WHERE updated_at < ?"
+                f" AND status IN"
+                f" ({','.join('?' for _ in self._SWEEPABLE_STATUSES)})",
+                (cutoff_epoch, *self._SWEEPABLE_STATUSES),
+            ).fetchall()
+
     # --- Schedules (P2a: nhịp kế toán định kỳ) ---
     #
     # A Schedule fires one governed TaskRequest when its cron is due —

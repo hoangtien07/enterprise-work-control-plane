@@ -252,6 +252,7 @@ def create_app(
     clarify_ttl_s: float | None = None,
     abandoned_ttl_s: float | None = None,
     scheduler_poll_s: float | None = None,
+    retention_sweep_s: float | None = None,
     require_auth: bool | None = None,
     email_tokens: dict[str, str] | None = None,
     email_senders: dict[str, tuple[str, ...] | list[str]] | None = None,
@@ -299,6 +300,13 @@ def create_app(
         # (single-shot deploys, tests driving tick() manually)
         scheduler_poll_s = float(
             os.environ.get("EWCP_SCHEDULER_POLL_S", "30")
+        )
+    if retention_sweep_s is None:
+        # periodic retention sweep cadence inside the lifespan loop
+        # (M-EA5); <=0 disables the periodic pass — the request-time
+        # sweeps on POST /tasks|/outcomes|/email still apply
+        retention_sweep_s = float(
+            os.environ.get("EWCP_RETENTION_SWEEP_S", "3600")
         )
 
     # Email intake (P2a): fail-closed — no EWCP_EMAIL_TOKENS means the
@@ -507,22 +515,42 @@ def create_app(
             if r.status is TaskStatus.INTERRUPTED:
                 _post_resume_decision(r.workrun_id)
         # scheduler loop: one immediate tick catches up runs missed
-        # while the process was down (catch-up-once policy), then polls
+        # while the process was down (catch-up-once policy), then polls.
+        # The same loop drives the periodic retention sweep (M-EA5):
+        # when schedules are disabled the sweep still runs at its own
+        # cadence — retention is hygiene, not a scheduler feature.
         sched_task: asyncio.Task | None = None
-        if scheduler_poll_s > 0:
+        poll = (
+            scheduler_poll_s
+            if scheduler_poll_s > 0
+            else retention_sweep_s
+        )
+        if poll > 0:
             stop = asyncio.Event()
+            last_sweep = 0.0
 
             async def _sched_loop() -> None:
+                nonlocal last_sweep
                 while not stop.is_set():
-                    try:
-                        # sync sqlite + pipeline work stays off the
-                        # event loop, same as request-dispatched runs
-                        await run_in_threadpool(scheduler.tick)
-                    except Exception:
-                        logger.exception("scheduler tick failed")
+                    if scheduler_poll_s > 0:
+                        try:
+                            # sync sqlite + pipeline work stays off the
+                            # event loop, same as request-dispatched runs
+                            await run_in_threadpool(scheduler.tick)
+                        except Exception:
+                            logger.exception("scheduler tick failed")
+                    if (
+                        retention_sweep_s > 0
+                        and time.time() - last_sweep >= retention_sweep_s
+                    ):
+                        try:
+                            await run_in_threadpool(_sweep_retention)
+                        except Exception:
+                            logger.exception("retention sweep failed")
+                        last_sweep = time.time()
                     try:
                         await asyncio.wait_for(
-                            stop.wait(), timeout=scheduler_poll_s
+                            stop.wait(), timeout=poll
                         )
                     except TimeoutError:
                         pass
@@ -1491,23 +1519,68 @@ def create_app(
         pipeline.analyze()
         return pipeline
 
+    def _thread_dir(tenant: str, wid: str) -> Path | None:
+        """The run's canonical thread workspace dir (its user-data
+        root's parent) — None when the general lane isn't wired."""
+        if foundation_ws_base is None:
+            return None
+        from ewcp.workspace.primitive import Workspace
+
+        return Workspace.for_run(
+            foundation_ws_base, tenant, wid, "_"
+        ).root.parent
+
+    def _sweep_thread_dirs(cutoff: float) -> None:
+        """Orphan/stale thread workspace dirs — the separate job
+        spec 005 §3.1 NOTE calls for. A dir is deletable when its mtime
+        is past cutoff AND its run row is gone or dead; a live run's
+        dir is never touched however old it looks."""
+        if foundation_ws_base is None:
+            return
+        for d in foundation_ws_base.glob("users/*/threads/ewcp-*"):
+            if not d.is_dir():
+                continue
+            try:
+                if d.stat().st_mtime >= cutoff:
+                    continue
+            except OSError:
+                continue
+            try:
+                run = store.load_run(d.name[len("ewcp-"):])
+            except Exception:
+                run = None  # row gone — orphan
+            if run is not None and (
+                run.status.value not in store._SWEEPABLE_STATUSES
+            ):
+                continue
+            try:
+                shutil.rmtree(d)
+            except OSError:
+                continue
+
     def _sweep_retention() -> None:
         """Demo/public instances have no operator to empty the volume —
-        sweep runs past retention so uploads can never fill the disk.
-        Artifacts first, rows second: a removal failure keeps the run
-        deletable on the next sweep instead of orphaning its files."""
+        sweep DEAD runs past retention so uploads can never fill the
+        disk (M-EA5: status-gated — a live run paused on a human
+        question is never swept). Artifacts first, rows second: a
+        removal failure keeps the run deletable on the next sweep
+        instead of orphaning its files."""
         if retention_days < 0:
             return
         cutoff = time.time() - retention_days * 86400
-        for wid, tid in store.stale_runs(cutoff):
+        for wid, tid, tenant in store.sweepable_runs(cutoff):
             try:
                 shutil.rmtree(work_dir / tid)
             except FileNotFoundError:
                 pass
             except OSError:
                 continue
+            tdir = _thread_dir(tenant, wid)
+            if tdir is not None:
+                shutil.rmtree(tdir, ignore_errors=True)
             store.delete_run(wid)
             app.state.pipelines.pop(wid, None)
+        _sweep_thread_dirs(cutoff)
         store.sweep_idempotency_keys(time.time() - idempotency_ttl_s)
 
     @app.get("/outcomes")
@@ -2184,6 +2257,9 @@ def create_app(
         # files first, rows second — if removal fails the run still
         # exists so the delete can be retried (no silent orphans)
         shutil.rmtree(work_dir / run.task.task_id)
+        tdir = _thread_dir(run.task.tenant_id, workrun_id)
+        if tdir is not None:
+            shutil.rmtree(tdir, ignore_errors=True)
         store.delete_run(workrun_id)
         app.state.pipelines.pop(workrun_id, None)
         return Response(status_code=204)
