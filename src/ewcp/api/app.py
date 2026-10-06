@@ -31,6 +31,11 @@ P0 demo hardening (demo-council-2026-10):
 - Async execution: engine.run is dispatched on a worker thread so the
   event loop is never blocked by ingest/recon CPU work. (Full
   202-persist-before-dispatch is kernel-council cluster 3 — deferred.)
+- General-lane intake is fully async: POST /tasks persists the run
+  RUNNING (pre-dispatch stub — kill-honest like M-EA4) and hands the
+  attempt drive to a background thread, so the response never waits
+  on port.turn. Packs stay sync (fast; their 422/missing-input
+  contracts depend on the immediate result).
 - ingest_errors/skipped are persisted per run (run_summary.json) and
   surfaced on run views — failures are visible, not silent.
 - Reconcile-on-boot (lifespan): a run persisted as `running` means the
@@ -48,6 +53,7 @@ import logging
 import os
 import shutil
 import sqlite3
+import threading
 import time
 import unicodedata
 import uuid
@@ -1241,6 +1247,23 @@ def create_app(
                 raise
         return run
 
+    def _drive_general(task: TaskRequest, workrun_id: str) -> None:
+        """Background driver for async general intake — the work the
+        old sync intake did in-request: engine.run + the RUNNING
+        continuation-resume loop, then the candidate's ask-back chain
+        (nobody else will post it). The engine persists every verdict
+        at dispatch, so a throw here leaves an honest run row, never
+        a silent one."""
+        try:
+            run = _sync_execute_general(task, workrun_id)
+        except Exception:
+            logger.exception(
+                "general run %s background drive failed", workrun_id
+            )
+            return
+        if run.status is TaskStatus.CANDIDATE_COMPLETE:
+            _post_run_decisions(run, None)
+
     def _post_run_decisions(
         run: WorkRun, pipeline
     ) -> None:
@@ -1847,6 +1870,13 @@ def create_app(
                 )
                 ws.ensure()
                 ws.write_contract(contract)
+                # resume marker for the next attempt's prompt
+                gen = dict(run.task.context.get("general") or {})
+                gen["resume_kind"] = "contract_approved"
+                run.task = replace(
+                    run.task,
+                    context={**run.task.context, "general": gen},
+                )
                 run = await run_in_threadpool(_sync_resume_general, run)
                 if run.status is TaskStatus.CANDIDATE_COMPLETE:
                     _post_run_decisions(run, None)
@@ -1924,6 +1954,15 @@ def create_app(
                         f"run is {run.status.value} — only "
                         "interrupted runs resume",
                     )
+                # resume markers for the fresh attempt's first prompt:
+                # the kind + the question the operator answered
+                gen = dict(run.task.context.get("general") or {})
+                gen["resume_kind"] = "interrupted"
+                gen["resume_note"] = pending.prompt
+                run.task = replace(
+                    run.task,
+                    context={**run.task.context, "general": gen},
+                )
                 run = await run_in_threadpool(_sync_resume_general, run)
                 if run.status is TaskStatus.CANDIDATE_COMPLETE:
                     _post_run_decisions(run, None)
@@ -1936,6 +1975,7 @@ def create_app(
                 # a resume signal — the answer rides in context so the
                 # next turn's prompt carries it to the agent
                 gen = dict(run.task.context.get("general") or {})
+                gen["resume_kind"] = "answer_received"
                 gen["resume_note"] = (
                     f"{pending.prompt} -> {decided.answer}"
                 )
@@ -2367,15 +2407,19 @@ def create_app(
                     GENERAL_OUTCOME_TYPE, run.workrun_id,
                 )
                 _write_general_inputs(task.task_id, uploads)
-                run = await run_in_threadpool(
-                    _sync_execute_general, task, run.workrun_id
-                )
-                if run.status is TaskStatus.CANDIDATE_COMPLETE:
-                    # supersede stale pre-attempt questions — the same
-                    # contract as after a pack run (a just-posted
-                    # contract_approval is never touched here: the run
-                    # reached candidate only when nothing awaits a human)
-                    _post_run_decisions(run, None)
+                # async intake: persist the RUNNING stub pre-dispatch
+                # (a kill in the gap reconciles INTERRUPTED — same
+                # honesty as the engine's persist-early), then hand
+                # the attempt drive to a background thread so the
+                # response never waits on port.turn
+                run.start_attempt()
+                store.save_run(run)
+                threading.Thread(
+                    target=_drive_general,
+                    args=(task, run.workrun_id),
+                    daemon=True,
+                    name=f"ewcp-general-{run.workrun_id}",
+                ).start()
                 return _run_view(run)
             return {
                 "status": "clarify",
@@ -2511,18 +2555,15 @@ def create_app(
             if not uploads and not revision_note:
                 raise HTTPException(422, "no inputs supplied")
             _write_general_inputs(run.task.task_id, uploads)
+            gen = dict(run.task.context.get("general") or {})
+            gen["resume_kind"] = "inputs_provided"
             if revision_note:
-                run.task = replace(
-                    run.task,
-                    context={
-                        **run.task.context,
-                        "general": {
-                            **(run.task.context.get("general") or {}),
-                            "revision_note": revision_note,
-                        },
-                    },
-                )
-                store.save_run(run)
+                gen["revision_note"] = revision_note
+            run.task = replace(
+                run.task,
+                context={**run.task.context, "general": gen},
+            )
+            store.save_run(run)
             store.save_decision(
                 pending.decide(by=run.task.tenant_id, answer="provided")
             )

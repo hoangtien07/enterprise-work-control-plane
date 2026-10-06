@@ -161,5 +161,21 @@ def resume_prompt(kind: str) -> str:
         "contract_approved": "Contract vừa được duyệt — chuyển sang thực thi.",
         "inputs_provided": "Người dùng vừa cung cấp input — xem `uploads/`.",
         "answer_received": "Người dùng vừa trả lời — tiếp tục.",
+        "interrupted": "Run bị gián đoạn bởi restart — tiếp tục từ checkpoint gần nhất.",
         "continuation": "Tiếp tục từ trạng thái đã lưu.",
     }.get(kind, "Tiếp tục.")
+
+
+def resume_block(
+    kind: str, *, note: str | None = None, checkpoint: str | None = None
+) -> str:
+    """Resume context appended to a re-driven attempt's first prompt:
+    the one-line reason (resume_prompt), the checkpoint the attempt
+    re-reads, and the note that triggered the re-drive (an operator
+    answer, a resume_run after INTERRUPTED...)."""
+    lines = ["## Tiếp tục sau gián đoạn", "", resume_prompt(kind)]
+    if checkpoint:
+        lines += ["", f"Checkpoint gần nhất: `{checkpoint}`"]
+    if note:
+        lines += ["", f"Ghi chú: {note}"]
+    return "\n".join(lines)
