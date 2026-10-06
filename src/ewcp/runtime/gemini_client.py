@@ -15,6 +15,7 @@ files/documents.
 from __future__ import annotations
 
 import json
+import time
 
 import httpx
 
@@ -188,12 +189,23 @@ def _sanitize_schema(schema: dict) -> dict:
     }
 
 
+# Transient statuses worth one more attempt — provider hiccups, never a
+# request-shapes problem (4xx other than 429/408 stays fatal).
+_RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
+
+
 class GeminiClient:
     """ModelClient for Gemini's generateContent REST API."""
 
-    def __init__(self, api_key: str, timeout: float = 60.0) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        timeout: float = 120.0,
+        max_attempts: int = 3,
+    ) -> None:
         self._key = api_key
         self._timeout = timeout
+        self._max_attempts = max_attempts
 
     def complete(
         self, model: str, messages: list[dict], **kwargs: object
@@ -236,14 +248,32 @@ class GeminiClient:
             gen_config["stopSequences"] = list(kwargs["stop"])
         if gen_config:
             body["generationConfig"] = gen_config
-        resp = httpx.post(
-            _ENDPOINT.format(model=model),
-            params={"key": self._key},
-            json=body,
-            timeout=self._timeout,
-        )
-        resp.raise_for_status()
-        return _normalize(resp.json())
+        # Bounded retry: a single transient read timeout or 5xx must not
+        # kill a WorkRun — the decide() path runs execute synchronously and
+        # marks the run failed on any raise (M-EA6 run wr-28452faf05b9).
+        for attempt in range(self._max_attempts):
+            try:
+                resp = httpx.post(
+                    _ENDPOINT.format(model=model),
+                    params={"key": self._key},
+                    json=body,
+                    timeout=self._timeout,
+                )
+                resp.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                if (
+                    exc.response.status_code not in _RETRYABLE_STATUS
+                    or attempt + 1 >= self._max_attempts
+                ):
+                    raise
+                time.sleep(min(2**attempt, 8))
+            except httpx.TransportError:
+                if attempt + 1 >= self._max_attempts:
+                    raise
+                time.sleep(min(2**attempt, 8))
+            else:
+                return _normalize(resp.json())
+        raise AssertionError("unreachable")
 
 
 def _normalize(data: dict) -> dict:

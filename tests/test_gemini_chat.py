@@ -260,6 +260,86 @@ class TestRequestShape:
         assert {"text": "answer"} in parts
 
 
+class TestTransientRetry:
+    """Provider hiccups must not surface as WorkRun failures — the
+    decide() path runs execute synchronously and marks the run failed on
+    any raise (M-EA6: wr-28452faf05b9 died on one ReadTimeout)."""
+
+    def _flaky(self, monkeypatch, failures, response):
+        calls = {"n": 0}
+
+        class _Resp:
+            def __init__(self, status=200, payload=None):
+                self._status = status
+                self._payload = payload or response
+
+            def raise_for_status(self):
+                if self._status >= 400:
+                    raise httpx.HTTPStatusError(
+                        "err", request=None, response=_FakeResp(self._status)
+                    )
+
+            def json(self):
+                return self._payload
+
+        class _FakeResp:
+            def __init__(self, status):
+                self.status_code = status
+
+        def fake_post(url, *, params, json, timeout):
+            calls["n"] += 1
+            failure = failures.pop(0) if failures else None
+            if failure == "timeout":
+                raise httpx.ReadTimeout("read timed out")
+            if isinstance(failure, int):
+                return _Resp(status=failure)
+            return _Resp()
+
+        monkeypatch.setattr(httpx, "post", fake_post)
+        monkeypatch.setattr(
+            "ewcp.runtime.gemini_client.time.sleep", lambda s: None
+        )
+        return calls
+
+    def test_retries_transient_read_timeout(self, monkeypatch):
+        calls = self._flaky(
+            monkeypatch, ["timeout"], _canned([{"text": "ok"}])
+        )
+        resp = GeminiClient(api_key="K").complete(
+            model="m", messages=[{"role": "user", "content": "hi"}]
+        )
+        assert resp["text"] == "ok"
+        assert calls["n"] == 2
+
+    def test_retry_exhaustion_reraises(self, monkeypatch):
+        calls = self._flaky(
+            monkeypatch, ["timeout"] * 5, _canned([{"text": "ok"}])
+        )
+        with pytest.raises(httpx.ReadTimeout):
+            GeminiClient(api_key="K").complete(
+                model="m", messages=[{"role": "user", "content": "hi"}]
+            )
+        assert calls["n"] == 3  # max_attempts, no more
+
+    def test_retries_5xx_and_429(self, monkeypatch):
+        calls = self._flaky(
+            monkeypatch, [503, 429], _canned([{"text": "ok"}])
+        )
+        resp = GeminiClient(api_key="K").complete(
+            model="m", messages=[{"role": "user", "content": "hi"}]
+        )
+        assert resp["text"] == "ok"
+        assert calls["n"] == 3
+
+    def test_client_error_stays_fatal(self, monkeypatch):
+        calls = self._flaky(monkeypatch, [400], _canned([{"text": "x"}]))
+        with pytest.raises(httpx.HTTPStatusError):
+            GeminiClient(api_key="K").complete(
+                model="m", messages=[{"role": "user", "content": "hi"}]
+            )
+        assert calls["n"] == 1  # 4xx (non-429) never retried
+
+
 class TestResponseShape:
     def test_normalizes_blocks_tool_calls_usage(self, monkeypatch):
         client, _ = _client(
