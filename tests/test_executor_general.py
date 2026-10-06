@@ -312,6 +312,48 @@ class TestSignals:
         # rejections land in task.context["general"]["rejections"]
         assert run.task.context["general"]["rejections"]
 
+    def test_turn_error_honours_ask_human_envelope(self, tmp_path):
+        """A turn erroring after the agent wrote an ask_human envelope
+        surfaces the question — it does not fail the run (observed:
+        flash-lite calls the stripped clarification tool mid-turn)."""
+
+        class ErrorPort(FakePort):
+            def turn(self, **kw):
+                super().turn(**kw)
+                return TurnResult(
+                    final_text="ask_clarification: tool not found",
+                    stop_reason="error:ToolException",
+                )
+
+        def ask(ws: Path):
+            _outbox_write(
+                ws,
+                "001-ask_human.json",
+                "ask_human",
+                {"kind": "missing_input", "prompt": "cần file totals.csv"},
+            )
+
+        port = ErrorPort(script=[ask])
+        store, engine, *_ = _mk(tmp_path, port)
+        run = engine.run(_task(tmp_path), ExecutionStrategy.FOUNDATION_AGENT)
+        assert run.status is TaskStatus.AWAITING_INPUT
+        assert store.list_pending_decisions(run.workrun_id)[0].kind == "missing_input"
+
+    def test_turn_error_without_envelopes_fails(self, tmp_path):
+        """An error turn with nothing actionable still fails the run."""
+
+        class ErrorPort(FakePort):
+            def turn(self, **kw):
+                super().turn(**kw)
+                return TurnResult(
+                    final_text="boom", stop_reason="error:RuntimeError"
+                )
+
+        port = ErrorPort()  # silent turn that errors
+        store, engine, *_ = _mk(tmp_path, port)
+        with pytest.raises(KernelError):
+            engine.run(_task(tmp_path), ExecutionStrategy.FOUNDATION_AGENT)
+
     def test_run_status_running_loops(self, tmp_path):
         def silent(_ws):
             pass

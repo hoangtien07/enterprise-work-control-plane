@@ -389,6 +389,22 @@ def test_deliverable_download_bounded_to_task_dir(client, tmp_path):
     assert resp.status_code == 403
 
 
+def test_outcome_detail_on_general_run_is_404(client, tmp_path):
+    """The general lane has no pack result file — /outcome must answer
+    404, not 500 on the unregistered (synthesized) spec."""
+    store = SqliteStore(tmp_path / "store" / "runs.db")
+    run = WorkRun(
+        task=TaskRequest(
+            intent="x",
+            outcome_type="general",
+            task_id="task-gen",
+        ),
+        workrun_id="wr-gen1",
+    )
+    store.save_run(run)
+    assert client.get("/workruns/wr-gen1/outcome").status_code == 404
+
+
 def test_approve_after_fresh_app_rebuilds_pipeline(tmp_path):
     """Restart simulation: a new app instance over the same store/work
     dirs can still approve the persisted candidate run."""

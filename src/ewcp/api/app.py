@@ -2757,7 +2757,9 @@ def create_app(
         run's DECLARED deliverables (never a directory scan), inside the
         work boundary."""
         run = _load_scoped(workrun_id, request)
-        want = outcomes.get(run.task.outcome_type).result_basename or None
+        # general lane resolves via _spec_view (synthesized, not in
+        # the registry) — its spec has no result_basename → clean 404
+        want = _spec_view(run).result_basename or None
         # the result under review is the CURRENT attempt's — a stale
         # earlier-attempt result must never be served post-correction
         current = (
