@@ -416,7 +416,9 @@ class TestLimits:
 
     def test_run_budget(self, tmp_path):
         port = FakePort()
-        cfg = FoundationConfig(run_budget_s=0.001)
+        # budget anchored at run birth (first persist): generous enough
+        # for attempt 1's own dispatch write, busted by the sleep
+        cfg = FoundationConfig(run_budget_s=0.05)
         store, engine, *_ = _mk(tmp_path, port, cfg=cfg)
         task = _task(tmp_path)
         run = engine.run(task, ExecutionStrategy.FOUNDATION_AGENT)
@@ -431,7 +433,7 @@ class TestLimits:
                 contract_hash=c.contract_hash,
             )
         )
-        time.sleep(0.01)
+        time.sleep(0.06)
         with pytest.raises(KernelError):
             engine.resume(run, ExecutionStrategy.FOUNDATION_AGENT)
         assert run.status is TaskStatus.FAILED

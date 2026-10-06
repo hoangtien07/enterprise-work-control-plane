@@ -114,6 +114,9 @@ class WorkRun:
     _status: TaskStatus = TaskStatus.RECEIVED
     attempts: list[Attempt] = field(default_factory=list)
     bundle: "EvidenceBundle | None" = None
+    # run birth — construction time in memory, first-persist time after
+    # a reload (the durable anchor run-level deadlines hang off)
+    created_at: float = field(default_factory=time.time)
     # pre-attempt staging: only rows persisted before per-attempt
     # lineage existed (or a direct assignment before start_attempt)
     # land here; normal writes go through the current attempt

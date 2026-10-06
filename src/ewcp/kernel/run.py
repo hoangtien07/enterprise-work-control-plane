@@ -138,6 +138,12 @@ class WorkRunEngine:
                 }
             )
 
+        # M-EA4 kill-resilience: persist the RUNNING row BEFORE the turn
+        # starts. A process death mid-attempt leaves exactly this row —
+        # the boot reconciler finds it and closes INTERRUPTED/FAILED
+        # honestly. Without it the dead run keeps its last paused or
+        # terminal write and an orphaned attempt can never resume.
+        self._persist(run)
         try:
             status = executor.execute(ctx, run.task, candidate_complete)
         except Exception as exc:

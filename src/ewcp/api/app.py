@@ -460,6 +460,8 @@ def create_app(
                 if r.status is TaskStatus.INTERRUPTED
                 else "failed",
             )
+            if r.status is TaskStatus.INTERRUPTED:
+                _post_resume_decision(r.workrun_id)
         # scheduler loop: one immediate tick catches up runs missed
         # while the process was down (catch-up-once policy), then polls
         sched_task: asyncio.Task | None = None
@@ -489,6 +491,34 @@ def create_app(
                 stop.set()
                 sched_task.cancel()
                 await asyncio.gather(sched_task, return_exceptions=True)
+
+    def _post_resume_decision(workrun_id: str) -> None:
+        """M-EA4: an INTERRUPTED general run is resumable — surface it
+        as a pending question so the operator (not the boot) decides
+        when to re-drive; auto-resume on boot would spend LLM budget
+        unannounced. Deduped: a still-pending question stays."""
+        if any(
+            d.kind == "resume_interrupted"
+            for d in store.list_pending_decisions(workrun_id)
+        ):
+            return
+        store.save_decision(
+            HumanDecision(
+                workrun_id=workrun_id,
+                kind="resume_interrupted",
+                prompt=(
+                    "Run bị gián đoạn khi process restart — "
+                    "chạy lại từ checkpoint gần nhất?"
+                ),
+                options=(
+                    DecisionOption(
+                        id="resume_run",
+                        label="Chạy lại",
+                        action="resume_run",
+                    ),
+                ),
+            )
+        )
 
     app = FastAPI(title="EWCP intake", version="0.2", lifespan=_lifespan)
     # pipelines hold ingest/recon context needed to build close() checks;
@@ -1880,6 +1910,23 @@ def create_app(
                     )
                 app.state.pipelines[run.workrun_id] = pipeline
                 _post_run_decisions(run, pipeline)
+                return _run_view(run)
+            if opt is not None and opt.action == "resume_run":
+                # M-EA4: a reconciled general run resumes through the
+                # normal resume path — a fresh attempt on the lineage
+                if pending.kind != "resume_interrupted":
+                    raise HTTPException(
+                        422, "resume_run on a non-resume decision"
+                    )
+                if run.status is not TaskStatus.INTERRUPTED:
+                    raise HTTPException(
+                        409,
+                        f"run is {run.status.value} — only "
+                        "interrupted runs resume",
+                    )
+                run = await run_in_threadpool(_sync_resume_general, run)
+                if run.status is TaskStatus.CANDIDATE_COMPLETE:
+                    _post_run_decisions(run, None)
                 return _run_view(run)
             if (
                 run.task.outcome_type == GENERAL_OUTCOME_TYPE
