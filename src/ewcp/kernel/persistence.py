@@ -133,6 +133,16 @@ CREATE TABLE IF NOT EXISTS demand_intents (
 );
 CREATE INDEX IF NOT EXISTS idx_demand_intents_tenant_ts
     ON demand_intents(tenant_id, ts);
+CREATE TABLE IF NOT EXISTS acceptance_contracts (
+    workrun_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    contract_hash TEXT NOT NULL,
+    proposed_by TEXT NOT NULL,
+    approved_by TEXT,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (workrun_id, version)
+);
 CREATE TABLE IF NOT EXISTS schedules (
     schedule_id TEXT PRIMARY KEY,
     tenant_id TEXT NOT NULL,
@@ -754,6 +764,70 @@ class SqliteStore:
             )
         ]
 
+    # --- Acceptance contracts (spec 005) ---
+    #
+    # Per-run, versioned: the model proposes, a human approves (the
+    # decision_id lands in approved_by — outside the contract_hash).
+    # Rows are append-mostly; save_contract upserts a version so an
+    # approval can be recorded in place.
+
+    def save_contract(self, contract) -> None:
+        """Upsert one contract version (approval is a column update,
+        not a new version)."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO acceptance_contracts"
+                " (workrun_id, version, payload_json, contract_hash,"
+                "  proposed_by, approved_by, created_at)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (
+                    contract.workrun_id,
+                    contract.version,
+                    json.dumps(contract.to_dict(), sort_keys=True),
+                    contract.contract_hash,
+                    contract.proposed_by,
+                    contract.approved_by,
+                    time.time(),
+                ),
+            )
+
+    def load_contract(
+        self, workrun_id: str, version: int | None = None
+    ):
+        """Latest version (or a pinned one). None when absent."""
+        from .contract import AcceptanceContract
+
+        if version is None:
+            row = self._conn.execute(
+                "SELECT payload_json FROM acceptance_contracts"
+                " WHERE workrun_id=? ORDER BY version DESC LIMIT 1",
+                (workrun_id,),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT payload_json FROM acceptance_contracts"
+                " WHERE workrun_id=? AND version=?",
+                (workrun_id, version),
+            ).fetchone()
+        if row is None:
+            return None
+        return AcceptanceContract.from_dict(json.loads(row[0]))
+
+    def load_approved_contract(self, workrun_id: str):
+        """The latest APPROVED contract version — the one the run must
+        satisfy at seal time."""
+        from .contract import AcceptanceContract
+
+        row = self._conn.execute(
+            "SELECT payload_json FROM acceptance_contracts"
+            " WHERE workrun_id=? AND approved_by IS NOT NULL"
+            " ORDER BY version DESC LIMIT 1",
+            (workrun_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return AcceptanceContract.from_dict(json.loads(row[0]))
+
     # --- Metric events (P1.5 telemetry) ---
     #
     # Append-only counters feeding governed_resolution_rate
@@ -1016,6 +1090,7 @@ class SqliteStore:
             for table in (
                 "workruns", "attempts", "bundles", "manifests",
                 "decisions", "ledger", "idempotency_keys",
+                "acceptance_contracts",
             ):
                 self._conn.execute(
                     f"DELETE FROM {table} WHERE workrun_id=?",

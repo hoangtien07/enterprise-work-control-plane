@@ -53,7 +53,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .errors import UnregisteredOutcome
+from .errors import KernelError, UnregisteredOutcome
+
+# The general-agent lane's reserved outcome key — never registerable:
+# the kernel builds its spec via build_general_spec (spec 005 §2.2).
+GENERAL_OUTCOME_TYPE = "general"
+# Internal namespace — specs starting "__" are kernel-synthesized.
+_RESERVED_OUTCOME_PREFIX = "__"
 
 
 @dataclass(frozen=True)
@@ -186,6 +192,12 @@ class CheckContext:
     task_context: Mapping[str, Any] = field(default_factory=dict)
     input_paths: Mapping[str, Path] = field(default_factory=dict)
     out_dir: Path | None = None
+    # general-lane extras (spec 005): contract validators need the
+    # run's workspace + the run/store to measure decision-bound
+    # criteria — packs never set these (None by default).
+    workspace: Any = None
+    run: Any = None
+    store: Any = None
 
 
 @dataclass(frozen=True)
@@ -237,7 +249,15 @@ class OutcomeRegistry:
         self._specs: dict[str, OutcomeSpec] = {}
 
     def register(self, spec: OutcomeSpec) -> None:
-        self._specs[spec.outcome_type] = spec
+        name = spec.outcome_type
+        if name == GENERAL_OUTCOME_TYPE or name.startswith(
+            _RESERVED_OUTCOME_PREFIX
+        ):
+            raise KernelError(
+                f"outcome_type {name!r} is reserved — the kernel "
+                "owns the general lane and the '__' namespace"
+            )
+        self._specs[name] = spec
 
     def __contains__(self, outcome_type: object) -> bool:
         return outcome_type in self._specs

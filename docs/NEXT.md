@@ -76,6 +76,18 @@ Done 2026-10-01: EVIDENCE_MAP cập nhật — lab PRs #46–51 merged vào `dev
 evidence tiers wired, spec 001 + synthetic fixtures, `ewcp` CLI).
 M-0.5 hoàn tất; còn lại chỉ items 17+ (hậu M-0.5, gated).
 
+Done 2026-10-06: M-EA1 kernel side (spec 005) — outcome `general` lane
+(registry guard + `_require_outcome`), `FoundationPort` seam +
+`FoundationAgentExecutor` (plan/execute phases, limits fail-closed),
+`AcceptanceContract` + `contract_approval` decision + `approve_contract`
+action (ADR 0004 — extension có chủ đích của closed vocabulary),
+checks engine 6 validators, file-protocol workspace + `TaskState`,
+`CapabilityCatalog` materialize, sandbox modules (netns deny-all probe +
+env whitelist + `ewcp-exec.sh` + `EwcpSandboxProvider` cho product env),
+app fallback + `supply_inputs`/`decide()`/`_run_view` wiring.
+Còn lại trên fork (worker khác): `DeerFlowPortImpl` + `sandbox.use` config
++ fixture demo AC9. Gap đã ghi trong PR: không $-cap (invariant 7).
+
 ## Quy tắc queue
 
 - Không đụng items DEFERRED trong atlas (`03_DECISION_ATLAS.md`) — chúng

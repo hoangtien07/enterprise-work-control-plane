@@ -85,6 +85,7 @@ from ewcp.kernel.models import (
     WorkRun,
 )
 from ewcp.kernel.outcome import (
+    GENERAL_OUTCOME_TYPE,
     CheckContext,
     InputReq,
     OutcomeRegistry,
@@ -254,6 +255,8 @@ def create_app(
     llm_model: str = "gemini-3.5-flash",
     llm_budget_usd: float = 0.50,
     extra_specs: tuple[OutcomeSpec, ...] = (),
+    foundation_port=None,
+    foundation_cfg=None,
 ) -> FastAPI:
     store_dir = Path(store_dir)
     work_dir = Path(work_dir)
@@ -344,6 +347,49 @@ def create_app(
         ExecutorRegistry(), outcomes=outcomes, store=store,
         seal_key=seal_key,
     )
+
+    # Foundation lane (spec 005): an unmapped intent falls back to the
+    # governed general agent when a port is wired — never to a clarify
+    # dead-end. No port → the historical clarify response stands.
+    foundation_executor = None
+    foundation_ws_base = None
+    if foundation_port is not None:
+        from ewcp.capability.registry import (
+            CapabilityRegistry,
+            register_builtin_tools,
+            register_pack_capabilities,
+        )
+        from ewcp.foundation.executor import FoundationAgentExecutor
+        from ewcp.foundation.port import FoundationConfig
+        from ewcp.sandbox.exec_wrapper import ensure_wrapper
+
+        if foundation_cfg is None:
+            foundation_cfg = FoundationConfig.from_env()
+        if foundation_cfg.net_mode != "deny_all":
+            raise NotImplementedError(
+                f"net_mode {foundation_cfg.net_mode!r} reserved — "
+                "v1 enforces deny_all only"
+            )
+        capabilities = CapabilityRegistry()
+        register_builtin_tools(capabilities)
+        register_pack_capabilities(capabilities, outcomes)
+        # wrapper lives outside every workspace — the agent cannot
+        # write it (spec §4.1)
+        ensure_wrapper(work_dir / "_sandbox_bin")
+        foundation_ws_base = (
+            Path(foundation_cfg.workspace_base)
+            if foundation_cfg.workspace_base
+            else work_dir / "_general_ws"
+        )
+        foundation_executor = FoundationAgentExecutor(
+            port=foundation_port,
+            cfg=foundation_cfg,
+            store=store,
+            gateway=CapabilityGateway(),
+            workspace_base=foundation_ws_base,
+            input_root=work_dir,
+            capabilities=capabilities,
+        )
 
     # LLM intent router (spec 002): egress = intent text only, every call
     # metered through LLMGateway with a per-task budget cap (invariant 7).
@@ -596,6 +642,13 @@ def create_app(
             "thread_id": run.task.context.get("thread_id"),
             # G5: which optional inputs this attempt ran without
             "input_flags": list(run.task.context.get("input_flags") or ()),
+            # general lane bookkeeping is shown verbatim (phase,
+            # attempt counters, sandbox mode, rejections) — the pane
+            # renders whatever the executor recorded
+            "general": run.task.context.get("general"),
+            "sandbox_net": (
+                run.task.context.get("general") or {}
+            ).get("sandbox_net"),
             "pending_questions": [
                 {
                     "decision_id": d.decision_id,
@@ -895,6 +948,41 @@ def create_app(
         for name, members in uploads.items():
             _write_slot(task_id, reqs[name], members)
 
+    async def _collect_uploads_general(request: Request):
+        """Free-form uploads for the general lane — one fixed
+        `files` multipart key (the lane declares no input slots).
+        Per-file cap max_books_bytes, aggregate max_unpacked_bytes."""
+        form = await request.form()
+        members: list[tuple[str, bytes]] = []
+        total = 0
+        for f in form.getlist("files"):
+            if not getattr(f, "filename", None):
+                continue
+            data = await f.read(max_books_bytes + 1)
+            if len(data) > max_books_bytes:
+                raise HTTPException(
+                    413, f"{f.filename} exceeds {max_books_bytes} bytes"
+                )
+            total += len(data)
+            if total > max_unpacked_bytes:
+                raise HTTPException(
+                    413, "combined upload exceeds upload caps"
+                )
+            members.append((f.filename or "", data))
+        return members
+
+    def _write_general_inputs(task_id: str, files) -> None:
+        """Persist general-lane uploads under work/<task>/input as
+        index-prefixed basenames — the kernel re-stages them into the
+        thread workspace's uploads/ at every attempt."""
+        if not files:
+            return
+        run_input = work_dir / task_id / "input"
+        run_input.mkdir(parents=True, exist_ok=True)
+        for i, (name, data) in enumerate(files):
+            base = Path(name).name or f"file-{i}"
+            (run_input / f"{i:04d}-{base}").write_bytes(data)
+
     def _slot_present(run_input: Path, req: InputReq) -> bool:
         """On-disk presence for an input slot — supply_inputs decides
         resumability from the persisted bytes, never from memory."""
@@ -994,6 +1082,82 @@ def create_app(
             raise
         return run, pipeline
 
+    def _spec_view(run) -> OutcomeSpec:
+        """OutcomeSpec for a run — packs resolve through the registry;
+        `general` is built per-run from the store so the latest
+        approved contract governs its required checks (spec 005 §2.3)."""
+        if run.task.outcome_type == GENERAL_OUTCOME_TYPE:
+            from ewcp.foundation.spec import build_general_spec
+
+            return build_general_spec(store, run.workrun_id)
+        return outcomes.get(run.task.outcome_type)
+
+    def _engine_for_general() -> WorkRunEngine:
+        # per-request registry + engine for the same reason packs get
+        # one — a shared mutable registry can cross-wire concurrent
+        # dispatches. The executor itself is shared (it is stateless
+        # across runs: workspace/store/cfg only).
+        req_registry = ExecutorRegistry()
+        req_registry.register(
+            ExecutionStrategy.FOUNDATION_AGENT, foundation_executor
+        )
+        return WorkRunEngine(req_registry, outcomes=outcomes, store=store)
+
+    def _sync_execute_general(
+        task: TaskRequest, workrun_id: str | None = None
+    ) -> WorkRun:
+        """_sync_execute without the pipeline — the general lane's
+        driver: run attempt 1, then keep resuming while the executor
+        reports RUNNING (continuation turns within max_attempts)."""
+        req_engine = _engine_for_general()
+        try:
+            run = req_engine.run(
+                task, ExecutionStrategy.FOUNDATION_AGENT,
+                workrun_id=workrun_id,
+            )
+        except Exception:
+            wid = workrun_id
+            if wid is None and req_engine.runs():
+                wid = req_engine.runs()[-1].workrun_id
+            store.save_metric_event(
+                task.tenant_id,
+                "run",
+                workrun_id=wid,
+                outcome=GENERAL_OUTCOME_TYPE,
+                resolution="failed",
+            )
+            raise
+        while run.status is TaskStatus.RUNNING:
+            try:
+                run = req_engine.resume(
+                    run, ExecutionStrategy.FOUNDATION_AGENT
+                )
+            except Exception:
+                _record_run_resolution(run, "failed")
+                raise
+        return run
+
+    def _sync_resume_general(run: WorkRun) -> WorkRun:
+        """Resume a general run after an answer landed — same as
+        _sync_resume minus _pipeline_for, strategy FOUNDATION_AGENT,
+        and the RUNNING driver loop (continuation turns)."""
+        store.save_run(run)
+        req_engine = _engine_for_general()
+        try:
+            run = req_engine.resume(run, ExecutionStrategy.FOUNDATION_AGENT)
+        except Exception:
+            _record_run_resolution(run, "failed")
+            raise
+        while run.status is TaskStatus.RUNNING:
+            try:
+                run = req_engine.resume(
+                    run, ExecutionStrategy.FOUNDATION_AGENT
+                )
+            except Exception:
+                _record_run_resolution(run, "failed")
+                raise
+        return run
+
     def _post_run_decisions(
         run: WorkRun, pipeline
     ) -> None:
@@ -1006,7 +1170,7 @@ def create_app(
         either re-flags the same issue in a fresh question or it's
         gone), then post questions for the new result: a stale warning
         must never mask new failures."""
-        spec = outcomes.get(run.task.outcome_type)
+        spec = _spec_view(run)
         for d in store.list_pending_decisions(run.workrun_id):
             if d.kind != "missing_input":
                 store.save_decision(
@@ -1146,6 +1310,10 @@ def create_app(
     def _rebuild_pipeline(run):
         """Reconstruct the ingest/analysis context of a candidate run
         from its persisted input dir (restart-safe recovery)."""
+        if run.task.outcome_type == GENERAL_OUTCOME_TYPE:
+            # no pipeline exists — contract checks rebuild from the
+            # workspace and the store instead (spec.build_checks)
+            return None
         spec = outcomes.get(run.task.outcome_type)
         run_input = work_dir / run.task.task_id / "input"
         if any(
@@ -1551,7 +1719,40 @@ def create_app(
                     opt.id,
                 )
             store.save_decision(decided)
-            spec = outcomes.get(run.task.outcome_type)
+            spec = _spec_view(run)
+            if opt is not None and opt.action == "approve_contract":
+                # spec 005 §7.3: the human signed off on the draft —
+                # bind the deciding decision into the contract, write
+                # the approved contract.json for the agent, resume into
+                # the EXECUTE phase
+                if pending.kind != "contract_approval":
+                    raise HTTPException(
+                        422,
+                        "approve_contract on a non-contract decision",
+                    )
+                contract = store.load_contract(workrun_id)
+                if contract is None:
+                    raise HTTPException(
+                        409, "no contract draft to approve"
+                    )
+                contract = replace(
+                    contract, approved_by=decided.decision_id
+                )
+                store.save_contract(contract)
+                from ewcp.workspace.primitive import Workspace
+
+                ws = Workspace.for_run(
+                    foundation_ws_base,
+                    run.task.tenant_id,
+                    workrun_id,
+                    run.task.task_id,
+                )
+                ws.ensure()
+                ws.write_contract(contract)
+                run = await run_in_threadpool(_sync_resume_general, run)
+                if run.status is TaskStatus.CANDIDATE_COMPLETE:
+                    _post_run_decisions(run, None)
+                return _run_view(run)
             if opt is not None and opt.action == "await_input":
                 # pause for corrected inputs — the slot dir is replaced
                 # wholesale on resume
@@ -1612,8 +1813,24 @@ def create_app(
                 app.state.pipelines[run.workrun_id] = pipeline
                 _post_run_decisions(run, pipeline)
                 return _run_view(run)
-            # action-less options only record the answer — the approval
-            # ask opens once every ask-back is decided
+            if (
+                run.task.outcome_type == GENERAL_OUTCOME_TYPE
+                and run.status is TaskStatus.AWAITING_INPUT
+            ):
+                # every answered pending on an awaiting general run is
+                # a resume signal — the answer rides in context so the
+                # next turn's prompt carries it to the agent
+                gen = dict(run.task.context.get("general") or {})
+                gen["resume_note"] = (
+                    f"{pending.prompt} -> {decided.answer}"
+                )
+                run.task = replace(
+                    run.task,
+                    context={**run.task.context, "general": gen},
+                )
+                run = await run_in_threadpool(_sync_resume_general, run)
+                if run.status is TaskStatus.CANDIDATE_COMPLETE:
+                    _post_run_decisions(run, None)
             return _run_view(run)
 
         # decisions only exist on a candidate awaiting review — terminal
@@ -1662,7 +1879,7 @@ def create_app(
             raise HTTPException(422, str(exc))
         store.save_decision(decision)
 
-        spec = outcomes.get(run.task.outcome_type)
+        spec = _spec_view(run)
         if body.answer == "request_changes":
             # correction = new attempt on the same run (spec 002 AC3):
             # pause for fixed inputs instead of opening a fresh run
@@ -1683,21 +1900,22 @@ def create_app(
             # misroute signal (candidate rejected = deliverable refused)
             _record_run_resolution(run, "rejected")
             return {**_run_view(run), "decision": decision.status.value}
-        pipeline = app.state.pipelines.get(
-            workrun_id
-        ) or _rebuild_pipeline(run)
-        if pipeline is None:
-            raise HTTPException(
-                409, "pipeline inputs not persisted — cannot rebuild"
+        if run.task.outcome_type == GENERAL_OUTCOME_TYPE:
+            # no pipeline exists — the contract checks evaluate against
+            # the workspace files and the store (decisions for
+            # human_approval), through the spec's build_checks
+            from ewcp.workspace.primitive import Workspace
+
+            ws = Workspace.for_run(
+                foundation_ws_base,
+                run.task.tenant_id,
+                workrun_id,
+                run.task.task_id,
             )
-        # the pack owns its close() checks — the app hands it the
-        # pipeline's canonicals + the context bound to this attempt,
-        # never pipeline internals or the run object (G2)
-        run_input = work_dir / run.task.task_id / "input"
-        checks = (
-            spec.build_checks(
-                pipeline.canonicals(),
-                pipeline.result,
+            ws.ensure()
+            checks = spec.build_checks(
+                None,
+                None,
                 tuple(
                     run.current_attempt.deliverables
                     if run.current_attempt
@@ -1705,16 +1923,46 @@ def create_app(
                 ),
                 CheckContext(
                     task_context=run.task.context,
-                    input_paths={
-                        r.slot_name: run_input / r.slot_name
-                        for r in spec.requires_inputs
-                    },
-                    out_dir=pipeline.out_dir,
+                    input_paths={},
+                    out_dir=work_dir / run.task.task_id / "out" / workrun_id,
+                    workspace=ws,
+                    run=run,
+                    store=store,
                 ),
             )
-            if spec.build_checks is not None
-            else []
-        )
+        else:
+            pipeline = app.state.pipelines.get(
+                workrun_id
+            ) or _rebuild_pipeline(run)
+            if pipeline is None:
+                raise HTTPException(
+                    409, "pipeline inputs not persisted — cannot rebuild"
+                )
+            # the pack owns its close() checks — the app hands it the
+            # pipeline's canonicals + the context bound to this attempt,
+            # never pipeline internals or the run object (G2)
+            run_input = work_dir / run.task.task_id / "input"
+            checks = (
+                spec.build_checks(
+                    pipeline.canonicals(),
+                    pipeline.result,
+                    tuple(
+                        run.current_attempt.deliverables
+                        if run.current_attempt
+                        else ()
+                    ),
+                    CheckContext(
+                        task_context=run.task.context,
+                        input_paths={
+                            r.slot_name: run_input / r.slot_name
+                            for r in spec.requires_inputs
+                        },
+                        out_dir=pipeline.out_dir,
+                    ),
+                )
+                if spec.build_checks is not None
+                else []
+            )
         checks.append(_approval_check(decision))
         try:
             manifest = engine.close(run, checks)
@@ -1958,7 +2206,62 @@ def create_app(
             # budget exhausted / provider down — degrade to keyword
             routed = route_intent(intent, outcomes)
         if routed.outcome_type is None:
+            # demand telemetry stays either way (spec 005 §2.1)
             _record_clarify(tenant, intent, routed.via)
+            if foundation_executor is not None:
+                # general lane: the unmapped intent is itself the task —
+                # uploads arrive under the fixed `files` key
+                uploads = await _collect_uploads_general(request)
+                ctx = {
+                    "thread_id": "",  # filled with task_id below
+                    "intent": intent,
+                    "router_via": routed.via,
+                    "general": {"phase": "plan"},
+                }
+                task = TaskRequest(
+                    intent=intent,
+                    mode=TaskMode.GOVERNED_OUTCOME,
+                    outcome_type=GENERAL_OUTCOME_TYPE,
+                    tenant_id=tenant,
+                    context=ctx,
+                )
+                task = replace(
+                    task,
+                    context={**task.context, "thread_id": task.task_id},
+                )
+                run = WorkRun(task=task)
+                if idem_key:
+                    claimed_wid = store.claim_idempotency_key(
+                        tenant, idem_key, run, idempotency_ttl_s
+                    )
+                    if claimed_wid != run.workrun_id:
+                        store.save_metric_event(
+                            tenant,
+                            "intake",
+                            intent_hash=intent_h,
+                            route_via="idempotent_replay",
+                            outcome=GENERAL_OUTCOME_TYPE,
+                            workrun_id=claimed_wid,
+                        )
+                        return JSONResponse(
+                            _run_view(store.load_run(claimed_wid)),
+                            headers={"Idempotent-Replay": "true"},
+                        )
+                _record_routed(
+                    tenant, intent_h, routed.via,
+                    GENERAL_OUTCOME_TYPE, run.workrun_id,
+                )
+                _write_general_inputs(task.task_id, uploads)
+                run = await run_in_threadpool(
+                    _sync_execute_general, task, run.workrun_id
+                )
+                if run.status is TaskStatus.CANDIDATE_COMPLETE:
+                    # supersede stale pre-attempt questions — the same
+                    # contract as after a pack run (a just-posted
+                    # contract_approval is never touched here: the run
+                    # reached candidate only when nothing awaits a human)
+                    _post_run_decisions(run, None)
+                return _run_view(run)
             return {
                 "status": "clarify",
                 "clarify_question": routed.clarify_question
@@ -2081,6 +2384,42 @@ def create_app(
         )
         if pending is None:
             raise HTTPException(409, "no input request pending")
+
+        if run.task.outcome_type == GENERAL_OUTCOME_TYPE:
+            # the lane declares no input slots — files arrive under
+            # `files`; a contract revision rides as `revision_note`
+            form = await request.form()
+            uploads = await _collect_uploads_general(request)
+            revision_note = str(
+                form.get("revision_note") or ""
+            ).strip()[:4000]
+            if not uploads and not revision_note:
+                raise HTTPException(422, "no inputs supplied")
+            _write_general_inputs(run.task.task_id, uploads)
+            if revision_note:
+                run.task = replace(
+                    run.task,
+                    context={
+                        **run.task.context,
+                        "general": {
+                            **(run.task.context.get("general") or {}),
+                            "revision_note": revision_note,
+                        },
+                    },
+                )
+                store.save_run(run)
+            store.save_decision(
+                pending.decide(by=run.task.tenant_id, answer="provided")
+            )
+            try:
+                run = await run_in_threadpool(_sync_resume_general, run)
+            except Exception as exc:
+                raise HTTPException(
+                    422, f"resume failed: {type(exc).__name__}"
+                )
+            if run.status is TaskStatus.CANDIDATE_COMPLETE:
+                _post_run_decisions(run, None)
+            return _run_view(run)
 
         uploads = await _collect_uploads(request)
         if not uploads:
