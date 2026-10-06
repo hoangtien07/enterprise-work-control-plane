@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from .errors import InvalidTransition
 
 if TYPE_CHECKING:
-    from .evidence import EvidenceBundle, ExecutionReceipt
+    from .evidence import EvidenceBundle, ExecutionReceipt, StateCheck
 
 
 class TaskMode(Enum):
@@ -36,11 +36,30 @@ class TaskStatus(Enum):
     VERIFIED = "verified"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    # orphaned by a process restart and resumable per spec.on_crash — a
+    # restart is not a verdict, so it is not terminal (founder Q3 pins
+    # terminality only for VERIFIED/FAILED/CANCELLED)
+    INTERRUPTED = "interrupted"
 
 
 TERMINAL_STATUSES = frozenset(
     {TaskStatus.VERIFIED, TaskStatus.FAILED, TaskStatus.CANCELLED}
 )
+
+
+class AttemptStatus(Enum):
+    """Attempt-level vocabulary — deliberately *not* TaskStatus.
+
+    An attempt can never be VERIFIED: verification is a run-level act
+    (the sealed manifest), so VERIFIED does not exist here. CRASHED is
+    the honest terminal for an attempt orphaned by a process restart —
+    the executor died with it, that is not "the work failed".
+    """
+
+    RUNNING = "running"
+    CANDIDATE_COMPLETE = "candidate_complete"
+    FAILED = "failed"
+    CRASHED = "crashed"
 
 
 @dataclass(frozen=True)
@@ -63,11 +82,21 @@ class TaskRequest:
 
 @dataclass
 class Attempt:
-    """One execution try inside a WorkRun. Retries are new attempts."""
+    """One execution try inside a WorkRun. Retries are new attempts.
+
+    The attempt owns its evidence: `deliverables` (this attempt's
+    declared outputs — v1/v2/v3 of a correction chain), `receipt` (the
+    kernel-authored log of *this* dispatch), `findings` (state checks
+    measured against this attempt's outputs at close). A WorkRun keeps
+    the full lineage — resume() must never clear it.
+    """
 
     attempt_id: str
     seq: int
-    status: TaskStatus = TaskStatus.RUNNING
+    status: AttemptStatus = AttemptStatus.RUNNING
+    deliverables: list["Deliverable"] = field(default_factory=list)
+    receipt: "ExecutionReceipt | None" = None
+    findings: list["StateCheck"] = field(default_factory=list)
 
 
 @dataclass
@@ -84,13 +113,53 @@ class WorkRun:
     workrun_id: str = field(default_factory=lambda: f"wr-{uuid.uuid4().hex[:12]}")
     _status: TaskStatus = TaskStatus.RECEIVED
     attempts: list[Attempt] = field(default_factory=list)
-    receipt: "ExecutionReceipt | None" = None
-    deliverables: list["Deliverable"] = field(default_factory=list)
     bundle: "EvidenceBundle | None" = None
+    # pre-attempt staging: only rows persisted before per-attempt
+    # lineage existed (or a direct assignment before start_attempt)
+    # land here; normal writes go through the current attempt
+    _staged_deliverables: list["Deliverable"] = field(default_factory=list)
+    _staged_receipt: "ExecutionReceipt | None" = None
 
     @property
     def status(self) -> TaskStatus:
         return self._status
+
+    @property
+    def current_attempt(self) -> Attempt | None:
+        return self.attempts[-1] if self.attempts else None
+
+    @property
+    def deliverables(self) -> list["Deliverable"]:
+        """Every declared output across all attempts — the run keeps
+        full lineage (v1/v2/v3 recountable). The candidate under
+        review is `current_attempt.deliverables`."""
+        return [
+            *self._staged_deliverables,
+            *[d for a in self.attempts for d in a.deliverables],
+        ]
+
+    @deliverables.setter
+    def deliverables(self, value) -> None:
+        att = self.current_attempt
+        if att is None:
+            self._staged_deliverables = list(value)
+        else:
+            att.deliverables = list(value)
+
+    @property
+    def receipt(self) -> "ExecutionReceipt | None":
+        """The current attempt's receipt — per-attempt evidence, never
+        overwritten across attempts."""
+        att = self.current_attempt
+        return att.receipt if att is not None else self._staged_receipt
+
+    @receipt.setter
+    def receipt(self, value) -> None:
+        att = self.current_attempt
+        if att is None:
+            self._staged_receipt = value
+        else:
+            att.receipt = value
 
     def start_attempt(self) -> Attempt:
         if self._status in TERMINAL_STATUSES:
@@ -215,6 +284,10 @@ class HumanDecision:
     decision_id: str = field(default_factory=lambda: f"hd-{uuid.uuid4().hex[:12]}")
     status: DecisionStatus = DecisionStatus.PENDING
     decided_by: str | None = None
+    # authenticated principal recorded by the API — the request body's
+    # self-declared name is kept as `decider_label` (display text,
+    # never the audit identity)
+    decider_label: str | None = None
     answer: str | None = None
     created_at: float = field(default_factory=time.time)
     decided_at: float | None = None
@@ -237,7 +310,9 @@ class HumanDecision:
                 return o
         return None
 
-    def decide(self, by: str, answer: str) -> "HumanDecision":
+    def decide(
+        self, by: str, answer: str, label: str | None = None
+    ) -> "HumanDecision":
         if self.status is not DecisionStatus.PENDING:
             raise InvalidTransition(
                 f"decision is {self.status.value} — only PENDING can be decided"
@@ -252,6 +327,7 @@ class HumanDecision:
             self,
             status=DecisionStatus.DECIDED,
             decided_by=by,
+            decider_label=label,
             answer=opt.id if opt is not None else answer,
             decided_at=time.time(),
         )

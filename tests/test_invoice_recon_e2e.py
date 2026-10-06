@@ -23,7 +23,11 @@ from ewcp.kernel.models import (
 from ewcp.kernel.outcome import OutcomeRegistry
 from ewcp.kernel.persistence import SqliteStore
 from ewcp.kernel.run import WorkRunEngine
-from ewcp.kernel.strategy import ExecutionStrategy, ExecutorRegistry
+from ewcp.kernel.strategy import (
+    ExecutionContext,
+    ExecutionStrategy,
+    ExecutorRegistry,
+)
 from ewcp.outcomes.invoice_recon.pipeline import InvoiceReconPipeline, _res
 from ewcp.outcomes.invoice_recon.spec import SPEC, build_checks
 from ewcp.runtime.deterministic import DeterministicExecutor
@@ -39,15 +43,12 @@ def _engine(tmp_path) -> WorkRunEngine:
     return WorkRunEngine(registry, outcomes=outcomes, store=store), registry
 
 
-def _grant_for(task: TaskRequest, pipeline: InvoiceReconPipeline):
-    return GrantIssuer().issue(
-        workrun_id=task.task_id,
-        scopes={
-            ("read", _res(pipeline.invoices_dir)),
-            ("read", _res(pipeline.books_file)),
-            ("write", _res(pipeline.out_dir)),
-        },
-        ttl_s=300,
+def _ctx(workrun_id: str, grant=None) -> ExecutionContext:
+    return ExecutionContext(
+        workrun_id=workrun_id,
+        attempt_id="att-1",
+        tenant_id="dvkt-mau",
+        grant=grant,
     )
 
 
@@ -68,7 +69,7 @@ def test_end_to_end_verified(tmp_path):
     executor = DeterministicExecutor(
         steps=pipeline.steps(),
         gateway=CapabilityGateway(),
-        grant=_grant_for(task, pipeline),
+        # no grant: the engine mints it per attempt from required_scopes
     )
     registry.register(ExecutionStrategy.DETERMINISTIC, executor)
 
@@ -117,10 +118,10 @@ def test_steps_denied_without_grant(tmp_path):
         work_dir=tmp_path / "out",
     )
     executor = DeterministicExecutor(
-        steps=pipeline.steps(), gateway=CapabilityGateway(), grant=None
+        steps=pipeline.steps(), gateway=CapabilityGateway()
     )
     with pytest.raises(CapabilityDenied):
-        executor.execute(task, lambda: None)
+        executor.execute(_ctx("wr-x", grant=None), task, lambda: None)
 
 
 def test_grant_bound_to_other_workrun_denied(tmp_path):
@@ -142,10 +143,9 @@ def test_grant_bound_to_other_workrun_denied(tmp_path):
     executor = DeterministicExecutor(
         steps=pipeline.steps(),
         gateway=CapabilityGateway(),
-        grant=other,
     )
     with pytest.raises(CapabilityDenied):
-        executor.execute(task, lambda: None)
+        executor.execute(_ctx("wr-mine", grant=other), task, lambda: None)
 
 
 def test_export_traceable_rows(tmp_path):
@@ -242,7 +242,6 @@ def test_sealed_evidence_includes_excluded_inputs(tmp_path):
         DeterministicExecutor(
             steps=pipeline.steps(),
             gateway=CapabilityGateway(),
-            grant=_grant_for(task, pipeline),
         ),
     )
     run = engine.run(task, ExecutionStrategy.DETERMINISTIC)
@@ -284,7 +283,6 @@ def test_excluded_rows_named_in_ingest_report(tmp_path):
         DeterministicExecutor(
             steps=pipeline.steps(),
             gateway=CapabilityGateway(),
-            grant=_grant_for(task, pipeline),
         ),
     )
     run = engine.run(task, ExecutionStrategy.DETERMINISTIC)

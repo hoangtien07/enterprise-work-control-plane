@@ -225,6 +225,11 @@ class OutcomeSpec:
     correction_prompt: str = "Upload file đã sửa rồi chạy lại"
     result_basename: str = ""
     reset_context_keys: tuple[str, ...] = ()
+    # crash policy at boot reconcile (kernel-council): "fail" (default)
+    # closes the run FAILED honestly — deterministic packs keep this;
+    # "interrupt" pauses the run INTERRUPTED so a later attempt can
+    # re-drive it (the general-agent slice needs resumability)
+    on_crash: str = "fail"
 
 
 class OutcomeRegistry:

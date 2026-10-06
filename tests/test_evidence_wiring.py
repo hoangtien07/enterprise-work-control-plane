@@ -20,7 +20,7 @@ from ewcp.kernel.run import ExecutionStrategy, ExecutorRegistry, WorkRunEngine
 
 
 class _Producing:
-    def execute(self, task, complete):
+    def execute(self, ctx, task, complete):
         complete(
             deliverables=[
                 Deliverable(
@@ -34,13 +34,13 @@ class _Producing:
 
 
 class _Failing:
-    def execute(self, task, complete):
+    def execute(self, ctx, task, complete):
         complete()
         return TaskStatus.FAILED
 
 
 class _Boom:
-    def execute(self, task, complete):
+    def execute(self, ctx, task, complete):
         raise RuntimeError("kaput")
 
 

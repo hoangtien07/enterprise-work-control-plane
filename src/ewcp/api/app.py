@@ -74,7 +74,7 @@ from ewcp.kernel.evidence import (
     StateCheck,
     VerificationManifest,
 )
-from ewcp.kernel.gateway import CapabilityGateway, GrantIssuer
+from ewcp.kernel.gateway import CapabilityGateway
 from ewcp.kernel.models import (
     DecisionOption,
     DecisionStatus,
@@ -129,7 +129,9 @@ logger = logging.getLogger(__name__)
 
 
 class DecisionIn(BaseModel):
-    decided_by: str
+    # self-declared display name only — the audit identity derives from
+    # the authenticated principal, never the body
+    decided_by: str | None = None
     answer: str  # approve | reject | request_changes, or an ask-back option
     decision_id: str | None = None  # answering a specific pending decision
 
@@ -368,7 +370,12 @@ def create_app(
         # the UI shows a terminal state instead of an infinite spinner.
         # Paused statuses resume via decisions/inputs — left untouched.
         for r in engine.reconcile_interrupted():
-            _record_run_resolution(r, "failed")
+            _record_run_resolution(
+                r,
+                "interrupted"
+                if r.status is TaskStatus.INTERRUPTED
+                else "failed",
+            )
         # scheduler loop: one immediate tick catches up runs missed
         # while the process was down (catch-up-once policy), then polls
         sched_task: asyncio.Task | None = None
@@ -442,6 +449,24 @@ def create_app(
         if tenant is None:
             raise HTTPException(401, "missing or invalid X-Api-Key")
         return tenant
+
+    def _actor(request: Request, declared: str | None) -> str:
+        """The deciding principal — derived from the authenticated
+        tenant key, never trusted from the request body. The body's
+        `decided_by` is kept as decider_label (display text) and logged
+        when it disagrees with the principal."""
+        tenant = _auth_tenant(request)
+        if tenant is not None:
+            principal = f"tenant:{tenant}"
+            if declared and declared != principal:
+                logger.info(
+                    "decision declared_by %r recorded as label — "
+                    "audit identity is %r",
+                    declared,
+                    principal,
+                )
+            return principal
+        return declared or "dev:anonymous"
 
     def _load_scoped(workrun_id: str, request: Request):
         """Load a run, hiding cross-tenant existence behind 404."""
@@ -555,6 +580,7 @@ def create_app(
         "verified": "Đã xác minh và niêm phong",
         "failed": "Lỗi",
         "cancelled": "Đã hủy",
+        "interrupted": "Bị gián đoạn (restart) — chờ chạy lại",
     }
 
     def _run_view(run) -> dict:
@@ -595,7 +621,46 @@ def create_app(
                     "uri": d.uri,
                     "name": Path(d.uri).name if d.uri else "",
                 }
-                for d in run.deliverables
+                # the outputs under review are the current attempt's —
+                # earlier attempts' versions stay reachable under
+                # `attempts` (lineage, never silently overwritten)
+                for d in (
+                    run.current_attempt.deliverables
+                    if run.current_attempt
+                    else run.deliverables
+                )
+            ],
+            # attempt lineage: v1/v2/v3 of a correction chain — each
+            # attempt carries its own status, outputs, receipt events
+            # and the findings measured against it
+            "attempts": [
+                {
+                    "seq": a.seq,
+                    "attempt_id": a.attempt_id,
+                    "status": a.status.value,
+                    "deliverables": [
+                        {
+                            "deliverable_id": d.deliverable_id,
+                            "kind": d.kind,
+                            "sha256": d.sha256,
+                            "uri": d.uri,
+                            "name": Path(d.uri).name if d.uri else "",
+                        }
+                        for d in a.deliverables
+                    ],
+                    "findings": [
+                        {
+                            "name": f.name,
+                            "result": f.result.value,
+                            "detail": f.detail,
+                        }
+                        for f in a.findings
+                    ],
+                    "receipt": (
+                        a.receipt.events if a.receipt is not None else []
+                    ),
+                }
+                for a in run.attempts
             ],
             "ingest_errors": [],
             "skipped": [],
@@ -613,6 +678,7 @@ def create_app(
             view["decision"] = {
                 "answer": decided.answer,
                 "decided_by": decided.decided_by,
+                "decider_label": decided.decider_label,
             }
         p = _summary_path(run.task.task_id)
         if p.is_file():
@@ -631,7 +697,9 @@ def create_app(
                 view["counts"] = counts
             except (OSError, json.JSONDecodeError):
                 pass
-        if run.status is TaskStatus.FAILED and run.receipt is not None:
+        if run.status in (TaskStatus.FAILED, TaskStatus.INTERRUPTED) and (
+            run.receipt is not None
+        ):
             throws = [
                 e for e in run.receipt.events if e.get("type") == "throw"
             ]
@@ -838,11 +906,11 @@ def create_app(
     def _engine_for(
         task: TaskRequest, pipeline
     ) -> WorkRunEngine:
-        steps = pipeline.steps()
         executor = DeterministicExecutor(
-            steps=steps,
+            steps=pipeline.steps(),
             gateway=CapabilityGateway(),
-            grant=_grant(task, steps),
+            # no caller-side grant: the kernel mints the attempt's grant
+            # at dispatch from the executor's declared required_scopes
         )
         # per-request registry + engine — mutating a shared registry
         # here lets a concurrent upload replace this request's executor
@@ -1087,24 +1155,14 @@ def create_app(
             return None
         # out_dir must equal the dir the deliverable uris point at —
         # deliverable_integrity re-hashes those exact files
-        run_id = (
-            Path(run.deliverables[0].uri).parent.name
-            if run.deliverables else None
+        current = (
+            run.current_attempt.deliverables if run.current_attempt else []
         )
+        run_id = Path(current[0].uri).parent.name if current else None
         pipeline = _pipeline_for(run.task, run_id=run_id)
         pipeline.ingest()
         pipeline.analyze()
         return pipeline
-
-    def _grant(task: TaskRequest, steps):
-        # grant scopes derive from the steps' declared capability
-        # requirements — the pack's own step list IS the scope set
-        scopes = {s.requires for s in steps if s.requires}
-        return GrantIssuer().issue(
-            workrun_id=task.task_id,
-            scopes=scopes,
-            ttl_s=3600,
-        )
 
     def _sweep_retention() -> None:
         """Demo/public instances have no operator to empty the volume —
@@ -1478,7 +1536,9 @@ def create_app(
             opt = pending.resolve_option(body.answer)
             try:
                 decided = pending.decide(
-                    by=body.decided_by, answer=body.answer
+                    by=_actor(request, body.decided_by),
+                    answer=body.answer,
+                    label=body.decided_by,
                 )
             except ValueError as exc:
                 raise HTTPException(422, str(exc))
@@ -1593,7 +1653,11 @@ def create_app(
                 workrun_id=workrun_id,
                 prompt="Duyệt kết quả outcome",
                 options=("approve", "reject", "request_changes"),
-            ).decide(by=body.decided_by, answer=body.answer)
+            ).decide(
+                by=_actor(request, body.decided_by),
+                answer=body.answer,
+                label=body.decided_by,
+            )
         except ValueError as exc:
             raise HTTPException(422, str(exc))
         store.save_decision(decision)
@@ -1634,7 +1698,11 @@ def create_app(
             spec.build_checks(
                 pipeline.canonicals(),
                 pipeline.result,
-                tuple(run.deliverables),
+                tuple(
+                    run.current_attempt.deliverables
+                    if run.current_attempt
+                    else ()
+                ),
                 CheckContext(
                     task_context=run.task.context,
                     input_paths={
@@ -2351,10 +2419,15 @@ def create_app(
         work boundary."""
         run = _load_scoped(workrun_id, request)
         want = outcomes.get(run.task.outcome_type).result_basename or None
+        # the result under review is the CURRENT attempt's — a stale
+        # earlier-attempt result must never be served post-correction
+        current = (
+            run.current_attempt.deliverables if run.current_attempt else []
+        )
         d = next(
             (
                 x
-                for x in run.deliverables
+                for x in current
                 if x.uri and Path(x.uri).name == want
             ),
             None,
@@ -2393,7 +2466,11 @@ def create_app(
                     "sha256": d.sha256,
                     "name": Path(d.uri).name if d.uri else "",
                 }
-                for d in run.deliverables
+                for d in (
+                    run.current_attempt.deliverables
+                    if run.current_attempt
+                    else ()
+                )
             ],
         }
 
@@ -2430,7 +2507,11 @@ def create_app(
                 "evidence.json",
                 json.dumps(ev, ensure_ascii=False, indent=2),
             )
-            for d in run.deliverables:
+            for d in (
+                run.current_attempt.deliverables
+                if run.current_attempt
+                else ()
+            ):
                 if not d.uri:
                     continue
                 p = Path(d.uri).resolve()
