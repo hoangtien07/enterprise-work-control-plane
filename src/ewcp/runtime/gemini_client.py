@@ -34,10 +34,14 @@ class GeminiClient:
             for m in messages
         ]
         body: dict = {"contents": contents}
+        gen_config: dict = {}
         if kwargs.get("json_mode"):
-            body["generationConfig"] = {
-                "responseMimeType": "application/json"
-            }
+            gen_config["responseMimeType"] = "application/json"
+        if kwargs.get("max_output_tokens"):
+            # the provider enforces the same bound the gateway priced
+            gen_config["maxOutputTokens"] = int(kwargs["max_output_tokens"])
+        if gen_config:
+            body["generationConfig"] = gen_config
         resp = httpx.post(
             _ENDPOINT.format(model=model),
             params={"key": self._key},

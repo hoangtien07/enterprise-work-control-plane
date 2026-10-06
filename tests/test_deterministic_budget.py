@@ -9,8 +9,15 @@ import pytest
 from ewcp.kernel.errors import BudgetExceeded, CapabilityDenied
 from ewcp.kernel.gateway import CapabilityGateway, CapabilityGrant
 from ewcp.kernel.models import TaskRequest, TaskStatus
+from ewcp.kernel.strategy import ExecutionContext
 from ewcp.runtime.deterministic import DeterministicExecutor
 from ewcp.runtime.llm_gateway import BudgetGuard, LLMGateway
+
+
+def _ctx(grant=None):
+    return ExecutionContext(
+        workrun_id="wr-1", attempt_id="att-1", tenant_id="t", grant=grant
+    )
 
 
 class _Step:
@@ -25,9 +32,9 @@ class _Step:
 
 def test_step_requiring_capability_denied_without_grant():
     step = _Step(requires=("write", "invoice/1"))
-    ex = DeterministicExecutor([step], CapabilityGateway(), grant=None)
+    ex = DeterministicExecutor([step], CapabilityGateway())
     with pytest.raises(CapabilityDenied):
-        ex.execute(TaskRequest(intent="x"), lambda: None)
+        ex.execute(_ctx(), TaskRequest(intent="x"), lambda: None)
 
 
 def test_grant_scoped_step_passes():
@@ -36,8 +43,8 @@ def test_grant_scoped_step_passes():
     grant = CapabilityGrant(
         scopes=frozenset({("write", "invoice/1")}), expires_at=time.time() + 60
     )
-    ex = DeterministicExecutor([step], CapabilityGateway(), grant=grant)
-    status = ex.execute(TaskRequest(intent="x"), lambda: None)
+    ex = DeterministicExecutor([step], CapabilityGateway())
+    status = ex.execute(_ctx(grant), TaskRequest(intent="x"), lambda: None)
     assert status is TaskStatus.CANDIDATE_COMPLETE and ran == ["step"]
 
 

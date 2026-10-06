@@ -55,7 +55,7 @@ def test_foundation_agent_unregistered_fails_loud():
 
 
 class _NoopExecutor:
-    def execute(self, task, complete):
+    def execute(self, ctx, task, complete):
         complete()
         return TaskStatus.CANDIDATE_COMPLETE
 

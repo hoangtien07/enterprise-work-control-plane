@@ -22,13 +22,13 @@ from ewcp.runtime.llm_gateway import SpendEntry
 
 
 class _Completing:
-    def execute(self, task, complete):
+    def execute(self, ctx, task, complete):
         complete()
         return TaskStatus.CANDIDATE_COMPLETE
 
 
 class _Boom:
-    def execute(self, task, complete):
+    def execute(self, ctx, task, complete):
         raise RuntimeError("executor exploded")
 
 

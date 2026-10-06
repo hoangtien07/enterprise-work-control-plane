@@ -101,7 +101,7 @@ def test_run_after_throw_not_closeable():
     """A run whose executor raised ends FAILED and can't be sealed."""
     seen = {}
 
-    def capture(task, complete):
+    def capture(ctx, task, complete):
         raise RuntimeError("nope")
 
     engine = _engine_with(type("E", (), {"execute": staticmethod(capture)})())
@@ -328,7 +328,7 @@ def test_task_request_has_tenant_partition_key():
 # --- fixtures -----------------------------------------------------------------
 
 class _Completing:
-    def execute(self, task, complete):
+    def execute(self, ctx, task, complete):
         complete()
         return TaskStatus.CANDIDATE_COMPLETE
 
@@ -338,12 +338,12 @@ class _Liar:
         self._status = status
         self._signal = signal
 
-    def execute(self, task, complete):
+    def execute(self, ctx, task, complete):
         if self._signal:
             complete()
         return self._status
 
 
 class _Boom:
-    def execute(self, task, complete):
+    def execute(self, ctx, task, complete):
         raise RuntimeError("executor exploded")

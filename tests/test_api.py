@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from ewcp.api.app import create_app
 from ewcp.kernel.models import (
+    AttemptStatus,
     TaskMode,
     TaskRequest,
     TaskStatus,
@@ -688,8 +689,13 @@ def test_decision_surfaced_on_run_view(keyed_client):
         json={"decided_by": "boss@cty.vn", "answer": "reject"},
     )
     got = keyed_client.get(f"/workruns/{wid}", headers=h).json()
-    assert got["decision"] == {"answer": "reject",
-                             "decided_by": "boss@cty.vn"}
+    # decided_by is the authenticated principal — the body's claimed
+    # name survives only as display label
+    assert got["decision"] == {
+        "answer": "reject",
+        "decided_by": "tenant:tenant-a",
+        "decider_label": "boss@cty.vn",
+    }
     # a second decision is still refused — the surfaced state is final
     assert keyed_client.post(
         f"/workruns/{wid}/decisions", headers=h,
@@ -753,7 +759,11 @@ def test_boot_reconciles_interrupted_runs(tmp_path):
         e for e in crashed.receipt.events if e.get("type") == "throw"
     ]
     assert throws[-1]["error"] == "interrupted by process restart"
-    assert all(a.status is TaskStatus.FAILED for a in crashed.attempts)
+    # the orphaned attempt is CRASHED — the run closes FAILED on the
+    # deterministic pack's default on_crash="fail" policy
+    assert all(
+        a.status is AttemptStatus.CRASHED for a in crashed.attempts
+    )
     after.close()
 
 

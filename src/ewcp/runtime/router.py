@@ -118,6 +118,9 @@ def _llm_route(
                 {"role": "user", "content": f"{system}\n\nYêu cầu: {intent}"}
             ],
             json_mode=True,
+            # the route answer is a small JSON object — the bound prices
+            # the gateway's worst-case reservation before the call
+            max_output_tokens=1024,
         )
         data = json.loads(resp.get("text") or "{}")
     except Exception:

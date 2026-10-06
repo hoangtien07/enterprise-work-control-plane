@@ -36,6 +36,7 @@ from .evidence import (
 )
 from .models import (
     Attempt,
+    AttemptStatus,
     DecisionStatus,
     Deliverable,
     HumanDecision,
@@ -67,6 +68,9 @@ CREATE TABLE IF NOT EXISTS attempts (
     seq INTEGER NOT NULL,
     attempt_id TEXT NOT NULL,
     status TEXT NOT NULL,
+    deliverables_json TEXT,
+    receipt_json TEXT,
+    findings_json TEXT,
     PRIMARY KEY (workrun_id, seq)
 );
 CREATE TABLE IF NOT EXISTS manifests (
@@ -94,7 +98,8 @@ CREATE TABLE IF NOT EXISTS decisions (
     answer TEXT,
     created_at REAL NOT NULL,
     decided_at REAL,
-    kind TEXT NOT NULL DEFAULT 'approval'
+    kind TEXT NOT NULL DEFAULT 'approval',
+    decider_label TEXT
 );
 CREATE TABLE IF NOT EXISTS idempotency_keys (
     tenant_id TEXT NOT NULL,
@@ -306,6 +311,25 @@ class SqliteStore:
                 "UPDATE workruns SET created_at=updated_at"
                 " WHERE created_at IS NULL"
             )
+        # migration: decisions.decider_label — the request body's
+        # self-declared approver name, kept as display text next to the
+        # authenticated principal in decided_by
+        if "decider_label" not in cols:
+            self._conn.execute(
+                "ALTER TABLE decisions ADD COLUMN decider_label TEXT"
+            )
+        # migration: per-attempt lineage — deliverables/receipt/findings
+        # moved from the workrun row onto each attempt (a resume must
+        # keep v1/v2/v3 recountable)
+        attempt_cols = {
+            r[1]
+            for r in self._conn.execute("PRAGMA table_info(attempts)")
+        }
+        for col in ("deliverables_json", "receipt_json", "findings_json"):
+            if col not in attempt_cols:
+                self._conn.execute(
+                    f"ALTER TABLE attempts ADD COLUMN {col} TEXT"
+                )
         self._lock = threading.Lock()
 
     def close(self) -> None:
@@ -350,10 +374,19 @@ class SqliteStore:
             "DELETE FROM attempts WHERE workrun_id=?", (run.workrun_id,)
         )
         self._conn.executemany(
-            "INSERT INTO attempts (workrun_id, seq, attempt_id, status)"
-            " VALUES (?,?,?,?)",
+            "INSERT INTO attempts (workrun_id, seq, attempt_id, status,"
+            " deliverables_json, receipt_json, findings_json)"
+            " VALUES (?,?,?,?,?,?,?)",
             [
-                (run.workrun_id, a.seq, a.attempt_id, a.status.value)
+                (
+                    run.workrun_id,
+                    a.seq,
+                    a.attempt_id,
+                    a.status.value,
+                    _deliverables_to_json(a.deliverables),
+                    _receipt_to_json(a.receipt),
+                    _checks_to_json(tuple(a.findings)),
+                )
                 for a in run.attempts
             ],
         )
@@ -370,17 +403,42 @@ class SqliteStore:
             task=_task_from_json(row[0]),
             workrun_id=workrun_id,
             _status=TaskStatus(row[1]),
-            receipt=_receipt_from_json(row[2]),
-            deliverables=_deliverables_from_json(row[3]),
         )
-        run.attempts.extend(
-            Attempt(attempt_id=a_id, seq=seq, status=TaskStatus(st))
-            for a_id, seq, st in self._conn.execute(
-                "SELECT attempt_id, seq, status FROM attempts"
+        attempt_rows = list(
+            self._conn.execute(
+                "SELECT attempt_id, seq, status, deliverables_json,"
+                " receipt_json, findings_json FROM attempts"
                 " WHERE workrun_id=? ORDER BY seq",
                 (workrun_id,),
             )
         )
+        run.attempts.extend(
+            Attempt(
+                attempt_id=a_id,
+                seq=seq,
+                status=AttemptStatus(st),
+                deliverables=_deliverables_from_json(dj),
+                receipt=_receipt_from_json(rj),
+                findings=list(_checks_from_json(fj or "[]")),
+            )
+            for a_id, seq, st, dj, rj, fj in attempt_rows
+        )
+        # legacy rows (pre-per-attempt-lineage) kept deliverables/receipt
+        # on the workrun row — fold them onto the last attempt (the
+        # candidate under review) only when that attempt's own column
+        # is NULL; a fresh attempt legitimately empty keeps its own []
+        legacy_dels = _deliverables_from_json(row[3])
+        legacy_rcpt = _receipt_from_json(row[2])
+        last = run.current_attempt
+        if last is None:
+            run._staged_deliverables = legacy_dels
+            run._staged_receipt = legacy_rcpt
+        else:
+            last_row = attempt_rows[-1]
+            if last_row[3] is None:
+                last.deliverables = legacy_dels
+            if last_row[4] is None:
+                last.receipt = legacy_rcpt
         return run
 
     def _load_each(self, workrun_ids: list[str]) -> list[WorkRun]:
@@ -616,8 +674,9 @@ class SqliteStore:
             self._conn.execute(
                 "INSERT OR REPLACE INTO decisions"
                 " (decision_id, workrun_id, prompt, options_json, status,"
-                "  decided_by, answer, created_at, decided_at, kind)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "  decided_by, answer, created_at, decided_at, kind,"
+                "  decider_label)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     d.decision_id,
                     d.workrun_id,
@@ -641,6 +700,7 @@ class SqliteStore:
                     d.created_at,
                     d.decided_at,
                     d.kind,
+                    d.decider_label,
                 ),
             )
 
@@ -656,13 +716,14 @@ class SqliteStore:
             created_at=row[7],
             decided_at=row[8],
             kind=row[9] or "approval",
+            decider_label=row[10] if len(row) > 10 else None,
         )
 
     def load_decision(self, decision_id: str) -> HumanDecision:
         row = self._conn.execute(
             "SELECT decision_id, workrun_id, prompt, options_json, status,"
-            " decided_by, answer, created_at, decided_at, kind FROM decisions"
-            " WHERE decision_id=?",
+            " decided_by, answer, created_at, decided_at, kind, decider_label"
+            " FROM decisions WHERE decision_id=?",
             (decision_id,),
         ).fetchone()
         if row is None:
@@ -674,7 +735,8 @@ class SqliteStore:
             self._row_to_decision(row)
             for row in self._conn.execute(
                 "SELECT decision_id, workrun_id, prompt, options_json, status,"
-                " decided_by, answer, created_at, decided_at, kind FROM decisions"
+                " decided_by, answer, created_at, decided_at, kind,"
+                " decider_label FROM decisions"
                 " WHERE workrun_id=? ORDER BY created_at",
                 (workrun_id,),
             )
@@ -685,7 +747,8 @@ class SqliteStore:
             self._row_to_decision(row)
             for row in self._conn.execute(
                 "SELECT decision_id, workrun_id, prompt, options_json, status,"
-                " decided_by, answer, created_at, decided_at, kind FROM decisions"
+                " decided_by, answer, created_at, decided_at, kind,"
+                " decider_label FROM decisions"
                 " WHERE workrun_id=? AND status=? ORDER BY created_at",
                 (workrun_id, DecisionStatus.PENDING.value),
             )

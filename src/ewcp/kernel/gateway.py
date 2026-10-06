@@ -43,11 +43,18 @@ def _canonical_resource(resource: str) -> str:
 
 @dataclass(frozen=True)
 class CapabilityGrant:
-    """Scoped authority lease issued to a WorkRun."""
+    """Scoped authority lease issued to a WorkRun attempt.
+
+    The identity is (workrun_id, attempt_id, tenant_id) — never
+    task_id: a TaskRequest is the user's ask, the WorkRun/attempt is
+    the kernel-side execution identity the lease actually authorizes.
+    """
 
     scopes: frozenset[tuple[str, str]]  # {(verb, resource_pattern)}
     expires_at: float  # unix seconds; expired grants deny
     workrun_id: str = ""
+    attempt_id: str = ""
+    tenant_id: str = ""
 
     def allows(self, verb: str, resource: str) -> bool:
         if time.time() >= self.expires_at:
@@ -76,6 +83,9 @@ class GrantIssuer:
         workrun_id: str,
         scopes: set[tuple[str, str]],
         ttl_s: float,
+        *,
+        attempt_id: str = "",
+        tenant_id: str = "",
     ) -> CapabilityGrant:
         if not workrun_id:
             raise ValueError("grants must bind a workrun_id")
@@ -91,6 +101,8 @@ class GrantIssuer:
             scopes=frozenset(scopes),
             expires_at=time.time() + ttl_s,
             workrun_id=workrun_id,
+            attempt_id=attempt_id,
+            tenant_id=tenant_id,
         )
 
 
@@ -106,24 +118,33 @@ class CapabilityGateway:
         verb: str,
         resource: str,
         workrun_id: str | None = None,
+        *,
+        attempt_id: str | None = None,
+        tenant_id: str | None = None,
     ) -> str:
         """Raise CapabilityDenied unless grant covers (verb, resource) for
-        this workrun. Fail-closed: missing grant, bad resource, bound-grant
-        mismatch, or any check error -> deny. Returns the canonical
-        resource on success."""
+        this identity. Fail-closed: missing grant, bad resource, bound-grant
+        mismatch on ANY bound field (workrun/attempt/tenant), or any check
+        error -> deny. Returns the canonical resource on success."""
         try:
             canon = _canonical_resource(resource)
             if grant is None:
                 raise CapabilityDenied(f"no grant for {verb} on {resource!r}")
-            if grant.workrun_id:
-                if workrun_id is None:
-                    raise CapabilityDenied(
-                        "bound grant used without workrun context"
-                    )
-                if grant.workrun_id != workrun_id:
-                    raise CapabilityDenied(
-                        f"grant bound to {grant.workrun_id}, not {workrun_id}"
-                    )
+            for bound, actual, what in (
+                (grant.workrun_id, workrun_id, "workrun"),
+                (grant.attempt_id, attempt_id, "attempt"),
+                (grant.tenant_id, tenant_id, "tenant"),
+            ):
+                if bound:
+                    if actual is None:
+                        raise CapabilityDenied(
+                            f"grant bound to a {what} used without "
+                            f"{what} context"
+                        )
+                    if bound != actual:
+                        raise CapabilityDenied(
+                            f"grant bound to {what} {bound}, not {actual}"
+                        )
             if not grant.allows(verb, canon):
                 raise CapabilityDenied(f"no capability: {verb} on {resource!r}")
             return canon
@@ -138,13 +159,23 @@ class CapabilityGateway:
         grant: CapabilityGrant | None,
         resource: str,
         workrun_id: str | None = None,
+        *,
+        attempt_id: str | None = None,
+        tenant_id: str | None = None,
     ) -> Iterator[None]:
         """Serialize a write on the resource's conflict key while enforcing
         the capability check inside the lock (M-I wiring: keyed writes,
         not a global mutex)."""
         canon = _canonical_resource(resource)
         with self._locks.lock_for(canon):
-            self.check(grant, "write", canon, workrun_id=workrun_id)
+            self.check(
+                grant,
+                "write",
+                canon,
+                workrun_id=workrun_id,
+                attempt_id=attempt_id,
+                tenant_id=tenant_id,
+            )
             yield
 
 
