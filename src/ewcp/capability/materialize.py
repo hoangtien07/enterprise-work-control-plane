@@ -32,6 +32,34 @@ def _doc_body(entry: CapabilityEntry) -> str:
         lines += ["", "**Outputs:** " + ", ".join(entry.outputs)]
     if entry.load_ref:
         lines += ["", f"**load_ref:** `{entry.load_ref}`"]
+    if entry.kind == "pack":
+        # M-EA2: packs are invocable capabilities — document the
+        # envelope contract inline so the model can call it without a
+        # second doc hop.
+        lines += [
+            "",
+            "**Invoke (governed sub-run):** ghi "
+            "`ewcp/outbox/<NNN>-invoke_capability.json`",
+            "```json",
+            json.dumps(
+                {
+                    "id": "<NNN>-invoke_capability",
+                    "type": "invoke_capability",
+                    "payload": {
+                        "capability": entry.name,
+                        "inputs": {
+                            n: "<path>|[paths]" for n in entry.inputs
+                        },
+                        "context": {},
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            "```",
+            "Inbox trả `{status,run_view,manifest_hash?,deliverable_refs}`"
+            " — status=pending nghĩa là sub-run chờ duyệt/nhập (escalate"
+            " qua ask_human); invoke lại cùng payload = poll, không dup.",
+        ]
     return "\n".join(lines) + "\n"
 
 
@@ -53,6 +81,7 @@ def materialize(
                 "cost_hint": entry.cost_hint,
                 "load_ref": entry.load_ref,
                 "source": entry.source,
+                "invocable": entry.kind == "pack",
                 "doc": f"capabilities/{entry.name}.md",
             }
         )

@@ -281,23 +281,26 @@ class TestSignals:
         assert pend[0].kind == "missing_input"
         assert "totals.csv" in pend[0].prompt
 
-    def test_invoke_capability_deferred(self, tmp_path):
+    def test_invoke_capability_unwired(self, tmp_path):
+        """M-EA2: without a wired invoker (kernel standalone — no app
+        dispatch), invoke reports invoke_unavailable fail-closed. The
+        wired path lives in tests/test_executor_invoke.py."""
+
         def invoke(ws: Path):
             _outbox_write(
                 ws,
                 "001-invoke_capability.json",
                 "invoke_capability",
-                {"capability": "browser"},
+                {"capability": "pack:x"},
             )
 
         port = FakePort(script=[invoke])
         store, engine, ws_base, _ = _mk(tmp_path, port)
         run = engine.run(_task(tmp_path), ExecutionStrategy.FOUNDATION_AGENT)
-        # invoke is deferred — the model sees an inbox error
         ws = ws_base / "users" / "ewcp-demo" / "threads" / f"ewcp-{run.workrun_id}" / "user-data"
         inbox = list((ws / "workspace" / "ewcp" / "inbox").glob("*.json"))
         assert inbox
-        assert json.loads(inbox[0].read_text())["error"] == "invoke_deferred"
+        assert json.loads(inbox[0].read_text())["error"] == "invoke_unavailable"
 
     def test_malformed_outbox_rejected(self, tmp_path):
         def bad(ws: Path):

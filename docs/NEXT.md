@@ -88,6 +88,24 @@ app fallback + `supply_inputs`/`decide()`/`_run_view` wiring.
 Còn lại trên fork (worker khác): `DeerFlowPortImpl` + `sandbox.use` config
 + fixture demo AC9. Gap đã ghi trong PR: không $-cap (invariant 7).
 
+Done 2026-10-06: M-EA2 governed invoke — `invoke_capability` mở thành
+execution thật. `foundation/invoke.py` (`CapabilityInvoker`): envelope →
+TaskRequest GOVERNED_OUTCOME → cùng path governed của /tasks in-process
+(`_invoke_run_governed` = `_sync_execute` + summary + post-run decisions,
+không HTTP); staged inputs từ workspace parent qua `ws.resolve` confine,
+honor `InputReq.slot_name`; dedup `sha256(cap+canonical payload)` per
+parent run (records kernel-owned trong `task.context["general"]
+["invocations"]` — poll/retry không dup, FAILED/CANCELLED/stale-RECEIVED
+→ respawn + `superseded` audit) + claim store-level
+`sha256(parent,cap,seq,payload)`. Inbox `{capability,status,run_view,
+manifest_hash?,deliverable_refs}` — pending (candidate/awaiting/decision)
+= escalation qua `ask_human`; deliverable refs stage bytes thật vào
+`workspace/invoke/<sub-wid>/`. `pack_checks_pass` unreserved: validator
+đo store (VERIFIED+manifest), evidence_hash = manifest_hash — trust rule
+giữ: seal sub-run không promote artifact parent (test: parent seal khi
+sub còn candidate → 422). Thiếu scope `(invoke,capability)` → deny
+fail-closed trước spawn/stage. Kill criterion pass — không leak.
+
 ## Quy tắc queue
 
 - Không đụng items DEFERRED trong atlas (`03_DECISION_ATLAS.md`) — chúng

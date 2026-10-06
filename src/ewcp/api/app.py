@@ -360,6 +360,7 @@ def create_app(
             register_pack_capabilities,
         )
         from ewcp.foundation.executor import FoundationAgentExecutor
+        from ewcp.foundation.invoke import CapabilityInvoker
         from ewcp.foundation.port import FoundationConfig
         from ewcp.sandbox.exec_wrapper import ensure_wrapper
 
@@ -381,6 +382,15 @@ def create_app(
             if foundation_cfg.workspace_base
             else work_dir / "_general_ws"
         )
+        # M-EA2 governed invoke: the invoker's run dispatch is wired
+        # below (after _post_run_decisions exists) — until then it is
+        # inert and reports invoke_unavailable, fail-closed.
+        foundation_invoker = CapabilityInvoker(
+            store=store,
+            outcomes=outcomes,
+            work_dir=work_dir,
+            idem_ttl_s=idempotency_ttl_s,
+        )
         foundation_executor = FoundationAgentExecutor(
             port=foundation_port,
             cfg=foundation_cfg,
@@ -389,6 +399,7 @@ def create_app(
             workspace_base=foundation_ws_base,
             input_root=work_dir,
             capabilities=capabilities,
+            invoker=foundation_invoker,
         )
 
     # LLM intent router (spec 002): egress = intent text only, every call
@@ -1231,6 +1242,21 @@ def create_app(
         if spec.ask_back is not None:
             for d in spec.ask_back(run, pipeline):
                 store.save_decision(d)
+
+    def _invoke_run_governed(task: TaskRequest, workrun_id: str) -> WorkRun:
+        """Sub-run dispatch for invoke_capability (M-EA2) — the SAME
+        governed path POST /tasks takes, minus HTTP: pipeline → engine
+        → summary → ask-back chain. Synchronous inside the parent's
+        post-turn drain; a throw propagates to the invoker, which
+        records the sub-run's terminal status honestly."""
+        run, pipeline = _sync_execute(task, workrun_id)
+        _write_summary(task.task_id, task.outcome_type, pipeline)
+        app.state.pipelines[run.workrun_id] = pipeline
+        _post_run_decisions(run, pipeline)
+        return run
+
+    if foundation_executor is not None:
+        foundation_invoker.run_governed = _invoke_run_governed
 
     def _fire_schedule(sched: Schedule) -> str:
         """Scheduler fire — build the governed TaskRequest a tenant's

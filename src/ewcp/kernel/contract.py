@@ -31,11 +31,9 @@ CRITERION_KINDS = frozenset(
         "totals_reconcile",
         "formula_check",
         "human_approval",
-        "pack_checks_pass",  # RESERVED v1 — rejected at intake and use
+        "pack_checks_pass",  # M-EA2: requires invoked sub-runs sealed
     }
 )
-
-RESERVED_KINDS = frozenset({"pack_checks_pass"})
 
 _FILE_OPEN_KINDS = frozenset({"xlsx", "csv", "zip", "md", "txt"})
 _PATH_BASES = frozenset({"outputs", "workspace", "uploads"})
@@ -142,6 +140,11 @@ def _validate_params(kind: str, params: Any) -> dict:
         }
     elif kind == "human_approval":
         keep = set()
+    elif kind == "pack_checks_pass":
+        _req_str(p, "capability")
+        if "workrun_id" in p:
+            _req_str(p, "workrun_id")
+        keep = {"capability", "workrun_id"}
     else:  # pragma: no cover — kind membership checked by caller
         keep = set()
     return {k: p[k] for k in keep if k in p}
@@ -258,8 +261,6 @@ class AcceptanceContract:
             kind = raw.get("kind")
             if kind not in CRITERION_KINDS:
                 raise _bad(f"criteria[{i}].kind unknown: {kind!r}")
-            if kind in RESERVED_KINDS:
-                raise _bad(f"criteria[{i}].kind {kind!r} is reserved v1")
             params = _validate_params(kind, raw.get("params"))
             required = raw.get("required", True)
             if not isinstance(required, bool):
@@ -327,6 +328,7 @@ _KIND_LABEL_VN = {
     "totals_reconcile": "tổng số liệu khớp",
     "formula_check": "công thức ô tính đúng",
     "human_approval": "con người duyệt",
+    "pack_checks_pass": "sub-run pack đã sealed",
 }
 
 
