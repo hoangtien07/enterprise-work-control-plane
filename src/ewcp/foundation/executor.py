@@ -198,10 +198,6 @@ class FoundationAgentExecutor:
                 f"foundation turn failed: {type(exc).__name__}: {exc}"
             ) from exc
         self._record_spend(wid, result)
-        if result.stop_reason.startswith("error"):
-            raise KernelError(
-                f"turn error: {result.final_text or result.stop_reason}"
-            )
 
         envelopes, rejects = ws.drain_outbox()
         if rejects:
@@ -259,6 +255,14 @@ class FoundationAgentExecutor:
                     continue
                 complete(deliverables=tuple(dels))
                 return TaskStatus.CANDIDATE_COMPLETE
+        # a turn may error AFTER the agent wrote actionable envelopes
+        # (e.g. a stripped clarification tool raises mid-turn) — a
+        # validated ask still wins over the error; only an error with
+        # nothing actionable fails.
+        if result.stop_reason.startswith("error") and not asked:
+            raise KernelError(
+                f"turn error: {result.final_text or result.stop_reason}"
+            )
         if asked:
             return TaskStatus.AWAITING_INPUT
         if phase == "plan":
