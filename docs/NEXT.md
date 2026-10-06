@@ -4,6 +4,11 @@ Session mới bắt đầu từ đây. Thứ tự ưu tiên; mỗi item kèm def
 done. Nguồn: council synthesis (`docs/reviews/council-2026-10/SYNTHESIS.md`)
 + roadmap (`docs/strategy/DEVELOPMENT_STRATEGY.md`).
 
+> **Exec-agent track (Q33–Q36, 2026-10-05):** lộ trình milestones
+> M-EA0..M-EA6 ở `docs/strategy/EXEC_AGENT_ROADMAP.md` — queue chính
+> cho general-lane work; items 17+ dưới đây chạy song song/nền,
+> rewrite đầy đủ ở M-EA6.
+
 ## Queue (thứ tự)
 
 ### Kernel hardening (trước mọi outcome work)
