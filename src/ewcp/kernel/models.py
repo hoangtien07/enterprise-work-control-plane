@@ -230,20 +230,59 @@ class SpendEntry:
     virtual_key: str = ""
 
 
+class OptionAction(str, Enum):
+    """The closed dispatch vocabulary for DecisionOption.action — API
+    dispatch keys on this, never on display text. Extending the
+    vocabulary is a kernel change: a value outside the enum fails
+    construction instead of stringly-typing past the registry
+    (council §5.1 #12).
+
+      RECORD          — store the answer only (default)
+      AWAIT_INPUT     — pause the run + open a missing_input question
+                        carrying `follow_up_prompt`
+      SET_CONTEXT     — merge `context_patch` into task.context
+      EXCLUDE_RERUN   — patch task.context via the spec's
+                        exclusion_context() and re-run
+      APPROVE_CONTRACT — bind the proposed AcceptanceContract and
+                        resume (general lane, spec 005 §7.4)
+      RESUME_RUN      — re-drive an INTERRUPTED run from checkpoint
+                        (M-EA4)
+    """
+
+    RECORD = "record"
+    AWAIT_INPUT = "await_input"
+    SET_CONTEXT = "set_context"
+    EXCLUDE_RERUN = "exclude_rerun"
+    APPROVE_CONTRACT = "approve_contract"
+    RESUME_RUN = "resume_run"
+
+
+class DecisionKind(str, Enum):
+    """What a HumanDecision gates. Pinned vocabulary:
+      APPROVAL            — closes a run (default)
+      MISSING_INPUT       — a file/input the run needs to continue
+      ANOMALY_CONFIRM     — a flagged value needs confirmation
+      OPTION_CHOICE       — pick a resolution path for exceptions
+      CONTRACT_APPROVAL   — the general lane's AcceptanceContract
+      RESUME_INTERRUPTED  — offer to re-drive an INTERRUPTED run
+    """
+
+    APPROVAL = "approval"
+    MISSING_INPUT = "missing_input"
+    ANOMALY_CONFIRM = "anomaly_confirm"
+    OPTION_CHOICE = "option_choice"
+    CONTRACT_APPROVAL = "contract_approval"
+    RESUME_INTERRUPTED = "resume_interrupted"
+
+
 @dataclass(frozen=True)
 class DecisionOption:
     """One choice of a HumanDecision — stable `id` is the dispatch key
     (and what decide() stores as the answer); `label` is display text
     the pane renders and old clients may post back verbatim.
 
-    `action` is a closed kernel vocabulary so API dispatch never keys
-    on display text:
-      "record"        — store the answer only (default)
-      "await_input"   — pause the run + open a missing_input question
-                        carrying `follow_up_prompt`
-      "set_context"   — merge `context_patch` into task.context
-      "exclude_rerun" — patch task.context via the spec's
-                        exclusion_context() and re-run
+    `action` is an OptionAction — the registry validates at
+    construction, so an option naming a foreign action cannot exist.
     """
 
     id: str
@@ -251,6 +290,9 @@ class DecisionOption:
     action: str = "record"
     follow_up_prompt: str = ""
     context_patch: dict = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "action", OptionAction(self.action))
 
 
 def _as_option(raw) -> DecisionOption:
@@ -282,10 +324,8 @@ class HumanDecision:
     workrun_id: str
     prompt: str
     options: tuple[DecisionOption, ...] = ()
-    # what the decision gates: "approval" closes a run; the ask-back
-    # kinds pause it — "missing_input" (file required), "anomaly_confirm"
-    # (flagged value needs confirmation), "option_choice" (pick a
-    # resolution path for exceptions)
+    # what the decision gates — a DecisionKind; the registry validates
+    # at construction so a foreign kind cannot be stored or answered
     kind: str = "approval"
     decision_id: str = field(default_factory=lambda: f"hd-{uuid.uuid4().hex[:12]}")
     status: DecisionStatus = DecisionStatus.PENDING
@@ -301,6 +341,7 @@ class HumanDecision:
     def __post_init__(self) -> None:
         # options accept plain strings (legacy callers/tests) — every
         # option is a DecisionOption once constructed
+        object.__setattr__(self, "kind", DecisionKind(self.kind))
         object.__setattr__(
             self, "options", tuple(_as_option(o) for o in self.options)
         )
