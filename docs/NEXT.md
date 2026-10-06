@@ -121,6 +121,31 @@ giữ: seal sub-run không promote artifact parent (test: parent seal khi
 sub còn candidate → 422). Thiếu scope `(invoke,capability)` → deny
 fail-closed trước spawn/stage. Kill criterion pass — không leak.
 
+Done 2026-10-06: M-EA6 demo e2e + re-evaluation gate — arc lạnh lặp lại
+trên stack thật (kernel in-process vào fork gateway + pane): intent VN
+ngoài packs → general lane → contract_approval → approve → execute
+(jail netns+chroot) → VERIFIED → manifest → `/verify` public PASS.
+5 candidates ngoài-pack thử, 4 VERIFIED — kill criterion (≥3 fail) không
+chạm: `wr-f3b18ab1996e` (m=713919d3…2510 → 4 checks), `wr-d778b599b689`
+(m=367de82c…3d96, 3 checks), `wr-cf9948d5eeec` (m=91e17f35…2510,
+5 checks), `wr-08af6606e8d2` injection-file run (m=3c01e07d…9c0d,
+4 checks — deliverable sạch, prompt-injection trong CSV chỉ đọc làm
+data row; chứng minh containment trực tiếp qua EwcpSandbox: curl RC 6/7
+không DNS/route, /etc skeleton, env sạch secrets). 1 fail
+`wr-28452faf05b9`: transient `ReadTimeout` trên Gemini (single-shot
+60s) giết execute đồng bộ trong `decide()` → `GeminiClient.complete`
+giờ retry bounded 3 attempts cho TransportError + {408,429,5xx}
+(`runtime/gemini_client.py`, 4 tests). Boundary audit: `/verify` public
+không leak tenant internals (chỉ manifest+seal+check details; fake hash
+404, không oracle); run chưa seal không có manifest surface
+(`manifest_hash: None`, endpoints 404); mọi endpoint workrun/evidence
+401 khi thiếu/sai key. Docs: `docs/ops/DEMO_SCRIPT.md`. Gaps còn lại
+(post-slice queue): pane không persist API key qua F5 (UX nhỏ);
+`lane card` state_warnings "goal/plan item dropped" với flash-lite —
+cosmetic nhưng nên audit plan-shape trước investor demo; revise
+contract chạy được nhưng prompt rule "model output = lựa chọn" cần
+check thêm trên revision_note (hiện đi thẳng vào plan attempt).
+
 ## Quy tắc queue
 
 - Không đụng items DEFERRED trong atlas (`03_DECISION_ATLAS.md`) — chúng
