@@ -226,7 +226,7 @@ class FoundationAgentExecutor:
         # call under it. No broker wired -> key is None and a governed
         # port denies before touching a provider (fail-closed).
         virtual_key = (
-            self._broker.open_session(wid)
+            self._broker.open_session(wid, tenant_id=ctx.tenant_id)
             if self._broker is not None
             else None
         )

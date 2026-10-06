@@ -406,6 +406,7 @@ def create_app(
         from ewcp.foundation.executor import FoundationAgentExecutor
         from ewcp.foundation.invoke import CapabilityInvoker
         from ewcp.foundation.port import FoundationConfig
+        from ewcp.policy.egress import DataEgressPolicy
         from ewcp.runtime.model_broker import ModelBroker, set_broker
         from ewcp.sandbox.exec_wrapper import ensure_wrapper
 
@@ -440,6 +441,9 @@ def create_app(
         # minting per-WorkRun virtual keys over the gateway. No provider
         # key -> no broker -> the adapter fails closed before any call.
         if llm_key:
+            # Q38/M-EA5: every governed call checks the tenant's
+            # data-egress classification before payload leaves the
+            # runtime — EWCP_TENANT_DATA_CLASS wires the map.
             foundation_broker = ModelBroker(
                 client=GeminiClient(api_key=llm_key),
                 price_per_mtok_usd=Decimal(
@@ -448,6 +452,7 @@ def create_app(
                 cap_usd=Decimal(str(foundation_cfg.budget_usd)),
                 max_output_tokens=foundation_cfg.max_output_tokens,
                 store=store,
+                egress_policy=DataEgressPolicy.from_env(os.environ),
             )
         foundation_executor = FoundationAgentExecutor(
             port=foundation_port,
