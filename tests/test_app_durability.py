@@ -114,6 +114,41 @@ class TestBootReconcileGeneral:
             assert [a["seq"] for a in attempts] == [1, 2, 3]
             assert attempts[1]["status"] == "crashed"
 
+    def test_resume_run_prompt_carries_checkpoint_and_note(
+        self, tmp_path
+    ):
+        """Dead-wire fix: resume_interrupted → resume_run must give the
+        fresh attempt's first prompt the resume context — the note and
+        the checkpoint it re-reads — not a bare turn."""
+        port = CrashPort(
+            script=[_propose, _state_and_done, _do_work], die_on={1}
+        )
+        client, _ = _client(tmp_path, port=port)
+        body = _post_task(client).json()
+        wid = body["workrun_id"]
+        did = _pendings(body)[0]["decision_id"]
+        with pytest.raises(BaseException):
+            _decide(client, wid, "approve_contract", decision_id=did)
+
+        _, app2 = _client(tmp_path, port=port)
+        with TestClient(app2) as c2:
+            view = c2.get(f"/workruns/{wid}").json()
+            q = next(
+                q
+                for q in view["pending_questions"]
+                if q["kind"] == "resume_interrupted"
+            )
+            r = _decide(
+                c2, wid, "resume_run", decision_id=q["decision_id"]
+            )
+            assert r.status_code == 200, r.text
+            msg = port.calls[-1]["message"]
+            # the operator-facing note behind the resume decision
+            assert "process restart" in msg
+            # and the checkpoint the attempt resumes from (attempt 3's
+            # snapshot of the pre-crash state.json)
+            assert "checkpoints/3.json" in msg
+
     def test_pack_run_still_fails_on_boot_no_resume_question(
         self, tmp_path
     ):

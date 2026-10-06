@@ -11,6 +11,7 @@ satisfied from the store, not self-report.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -108,15 +109,36 @@ def _exec_invoke(ws: Path):
     )
 
 
-def _post_task(client):
-    return client.post(
+def _wait_run(client, wid, *, timeout=15.0, headers=None):
+    """General intake is async — poll the run view past `running` to
+    the settled post-attempt state a real client would poll for."""
+    deadline = time.monotonic() + timeout
+    view = None
+    while time.monotonic() < deadline:
+        resp = client.get(f"/workruns/{wid}", headers=headers)
+        view = resp.json()
+        if view["status"] != "running":
+            return resp
+        time.sleep(0.05)
+    raise AssertionError(
+        f"run {wid} still running after {timeout}s: {view}"
+    )
+
+
+def _post_task(client, headers=None):
+    r = client.post(
         "/tasks",
         data={
             "tenant_id": "demo",
             "intent": "tổng hợp tài liệu bất kỳ lên báo cáo",
         },
         files=[("files", ("seed.txt", b"seed\n"))],
+        headers=headers,
     )
+    body = r.json()
+    if body.get("status") == "running":
+        return _wait_run(client, body["workrun_id"], headers=headers)
+    return r
 
 
 def _decide(client, wid, answer, decision_id=None):
@@ -212,12 +234,7 @@ def test_invoke_denies_unauthenticated_tenant(tmp_path):
     )
     client = TestClient(app)
     h = {"X-Api-Key": "k-demo"}
-    body = client.post(
-        "/tasks",
-        data={"intent": "tổng hợp tài liệu bất kỳ lên báo cáo"},
-        files=[("files", ("seed.txt", b"seed\n"))],
-        headers=h,
-    ).json()
+    body = _post_task(client, headers=h).json()
     wid = body["workrun_id"]
     did = body["pending_questions"][0]["decision_id"]
     client.post(

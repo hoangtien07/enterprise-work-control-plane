@@ -413,11 +413,24 @@ class SqliteStore:
         )
 
     def load_run(self, workrun_id: str) -> WorkRun:
-        row = self._conn.execute(
-            "SELECT task_json, status, receipt_json, deliverables_json,"
-            " created_at FROM workruns WHERE workrun_id=?",
-            (workrun_id,),
-        ).fetchone()
+        # both SELECTs inside the write lock: the async general intake
+        # makes a background save_run concurrent with request-thread
+        # reads, and an unlocked cursor can be truncated mid-iteration
+        # by the writer's commit -> phantom missing rows
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT task_json, status, receipt_json, deliverables_json,"
+                " created_at FROM workruns WHERE workrun_id=?",
+                (workrun_id,),
+            ).fetchone()
+            attempt_rows = list(
+                self._conn.execute(
+                    "SELECT attempt_id, seq, status, deliverables_json,"
+                    " receipt_json, findings_json FROM attempts"
+                    " WHERE workrun_id=? ORDER BY seq",
+                    (workrun_id,),
+                )
+            )
         if row is None:
             raise KernelError(f"unknown workrun {workrun_id!r}")
         run = WorkRun(
@@ -427,14 +440,6 @@ class SqliteStore:
             # real first-persist time — the run's birth survives reload,
             # so run-level deadlines anchored to it survive restarts
             created_at=row[4],
-        )
-        attempt_rows = list(
-            self._conn.execute(
-                "SELECT attempt_id, seq, status, deliverables_json,"
-                " receipt_json, findings_json FROM attempts"
-                " WHERE workrun_id=? ORDER BY seq",
-                (workrun_id,),
-            )
         )
         run.attempts.extend(
             Attempt(
@@ -479,8 +484,8 @@ class SqliteStore:
 
     def list_runs(self, tenant_id: str) -> list[WorkRun]:
         """Tenant-partitioned listing — cross-tenant reads don't exist."""
-        return self._load_each(
-            [
+        with self._lock:
+            ids = [
                 wr
                 for (wr,) in self._conn.execute(
                     "SELECT workrun_id FROM workruns WHERE tenant_id=?"
@@ -488,15 +493,15 @@ class SqliteStore:
                     (tenant_id,),
                 )
             ]
-        )
+        return self._load_each(ids)
 
     def list_runs_by_thread(
         self, tenant_id: str, thread_id: str
     ) -> list[WorkRun]:
         """Runs sharing a task thread (task.context.thread_id) — the
         request-agent UI groups a conversation of runs by it."""
-        return self._load_each(
-            [
+        with self._lock:
+            ids = [
                 wr
                 for (wr,) in self._conn.execute(
                     "SELECT workrun_id FROM workruns WHERE tenant_id=?"
@@ -505,7 +510,7 @@ class SqliteStore:
                     (tenant_id, thread_id),
                 )
             ]
-        )
+        return self._load_each(ids)
 
     # --- Idempotency keys (POST /tasks dedupe) ---
 
@@ -602,10 +607,11 @@ class SqliteStore:
             )
 
     def load_bundle(self, workrun_id: str) -> EvidenceBundle:
-        row = self._conn.execute(
-            "SELECT bundle_json FROM bundles WHERE workrun_id=?",
-            (workrun_id,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT bundle_json FROM bundles WHERE workrun_id=?",
+                (workrun_id,),
+            ).fetchone()
         if row is None:
             raise KernelError(f"no bundle for workrun {workrun_id!r}")
         return _bundle_from_json(row[0])
@@ -629,11 +635,12 @@ class SqliteStore:
             )
 
     def load_manifest(self, workrun_id: str) -> VerificationManifest:
-        row = self._conn.execute(
-            "SELECT checks_json, manifest_hash, seal, deliverables_json"
-            " FROM manifests WHERE workrun_id=?",
-            (workrun_id,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT checks_json, manifest_hash, seal, deliverables_json"
+                " FROM manifests WHERE workrun_id=?",
+                (workrun_id,),
+            ).fetchone()
         if row is None:
             raise KernelError(f"no manifest for workrun {workrun_id!r}")
         return VerificationManifest(
@@ -650,11 +657,12 @@ class SqliteStore:
         """Public permalink lookup — the hash is the capability, so this
         read is intentionally NOT tenant-partitioned (anyone holding the
         hash can already verify the sealed bytes it commits to)."""
-        row = self._conn.execute(
-            "SELECT workrun_id, checks_json, manifest_hash, seal,"
-            " deliverables_json FROM manifests WHERE manifest_hash=?",
-            (manifest_hash,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT workrun_id, checks_json, manifest_hash, seal,"
+                " deliverables_json FROM manifests WHERE manifest_hash=?",
+                (manifest_hash,),
+            ).fetchone()
         if row is None:
             raise KernelError(f"unknown manifest hash {manifest_hash!r}")
         return VerificationManifest(
@@ -684,6 +692,12 @@ class SqliteStore:
             )
 
     def load_ledger(self, workrun_id: str) -> list[SpendEntry]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT workrun_id, model, tokens, usd, at, virtual_key"
+                " FROM ledger WHERE workrun_id=? ORDER BY id",
+                (workrun_id,),
+            ).fetchall()
         return [
             SpendEntry(
                 workrun_id=wr,
@@ -693,11 +707,7 @@ class SqliteStore:
                 at=at,
                 virtual_key=virtual_key,
             )
-            for wr, model, tokens, usd, at, virtual_key in self._conn.execute(
-                "SELECT workrun_id, model, tokens, usd, at, virtual_key"
-                " FROM ledger WHERE workrun_id=? ORDER BY id",
-                (workrun_id,),
-            )
+            for wr, model, tokens, usd, at, virtual_key in rows
         ]
 
     # --- HumanDecision ---
@@ -753,39 +763,38 @@ class SqliteStore:
         )
 
     def load_decision(self, decision_id: str) -> HumanDecision:
-        row = self._conn.execute(
-            "SELECT decision_id, workrun_id, prompt, options_json, status,"
-            " decided_by, answer, created_at, decided_at, kind, decider_label"
-            " FROM decisions WHERE decision_id=?",
-            (decision_id,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT decision_id, workrun_id, prompt, options_json, status,"
+                " decided_by, answer, created_at, decided_at, kind,"
+                " decider_label FROM decisions WHERE decision_id=?",
+                (decision_id,),
+            ).fetchone()
         if row is None:
             raise KernelError(f"unknown decision {decision_id!r}")
         return self._row_to_decision(row)
 
     def list_decisions(self, workrun_id: str) -> list[HumanDecision]:
-        return [
-            self._row_to_decision(row)
-            for row in self._conn.execute(
+        with self._lock:
+            rows = self._conn.execute(
                 "SELECT decision_id, workrun_id, prompt, options_json, status,"
                 " decided_by, answer, created_at, decided_at, kind,"
                 " decider_label FROM decisions"
                 " WHERE workrun_id=? ORDER BY created_at",
                 (workrun_id,),
-            )
-        ]
+            ).fetchall()
+        return [self._row_to_decision(row) for row in rows]
 
     def list_pending_decisions(self, workrun_id: str) -> list[HumanDecision]:
-        return [
-            self._row_to_decision(row)
-            for row in self._conn.execute(
+        with self._lock:
+            rows = self._conn.execute(
                 "SELECT decision_id, workrun_id, prompt, options_json, status,"
                 " decided_by, answer, created_at, decided_at, kind,"
                 " decider_label FROM decisions"
                 " WHERE workrun_id=? AND status=? ORDER BY created_at",
                 (workrun_id, DecisionStatus.PENDING.value),
-            )
-        ]
+            ).fetchall()
+        return [self._row_to_decision(row) for row in rows]
 
     # --- Acceptance contracts (spec 005) ---
     #
@@ -821,17 +830,19 @@ class SqliteStore:
         from .contract import AcceptanceContract
 
         if version is None:
-            row = self._conn.execute(
-                "SELECT payload_json FROM acceptance_contracts"
-                " WHERE workrun_id=? ORDER BY version DESC LIMIT 1",
-                (workrun_id,),
-            ).fetchone()
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT payload_json FROM acceptance_contracts"
+                    " WHERE workrun_id=? ORDER BY version DESC LIMIT 1",
+                    (workrun_id,),
+                ).fetchone()
         else:
-            row = self._conn.execute(
-                "SELECT payload_json FROM acceptance_contracts"
-                " WHERE workrun_id=? AND version=?",
-                (workrun_id, version),
-            ).fetchone()
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT payload_json FROM acceptance_contracts"
+                    " WHERE workrun_id=? AND version=?",
+                    (workrun_id, version),
+                ).fetchone()
         if row is None:
             return None
         return AcceptanceContract.from_dict(json.loads(row[0]))
@@ -841,12 +852,13 @@ class SqliteStore:
         satisfy at seal time."""
         from .contract import AcceptanceContract
 
-        row = self._conn.execute(
-            "SELECT payload_json FROM acceptance_contracts"
-            " WHERE workrun_id=? AND approved_by IS NOT NULL"
-            " ORDER BY version DESC LIMIT 1",
-            (workrun_id,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM acceptance_contracts"
+                " WHERE workrun_id=? AND approved_by IS NOT NULL"
+                " ORDER BY version DESC LIMIT 1",
+                (workrun_id,),
+            ).fetchone()
         if row is None:
             return None
         return AcceptanceContract.from_dict(json.loads(row[0]))
@@ -1191,11 +1203,12 @@ class SqliteStore:
             )
 
     def load_schedule(self, schedule_id: str) -> Schedule:
-        row = self._conn.execute(
-            f"SELECT {self._SCHEDULE_COLS} FROM schedules"
-            " WHERE schedule_id=?",
-            (schedule_id,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT {self._SCHEDULE_COLS} FROM schedules"
+                " WHERE schedule_id=?",
+                (schedule_id,),
+            ).fetchone()
         if row is None:
             raise KernelError(f"unknown schedule {schedule_id!r}")
         return self._schedule_from_row(row)

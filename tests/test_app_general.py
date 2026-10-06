@@ -9,6 +9,8 @@ findings are the contract checks bound to the contract hash.
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -90,11 +92,38 @@ def _client(tmp_path, port=None):
     return TestClient(app), app
 
 
-def _post_task(client, files=None):
+def _wait_run(client, wid, *, skip=("running",), timeout=15.0):
+    """Poll the run view past `running` — the general lane drives its
+    attempts on a background thread, so the settled post-attempt state
+    is only visible by polling (same contract a real client lives by)."""
+    deadline = time.monotonic() + timeout
+    view = None
+    while time.monotonic() < deadline:
+        resp = client.get(f"/workruns/{wid}")
+        view = resp.json()
+        if view["status"] not in skip:
+            return resp
+        time.sleep(0.05)
+    raise AssertionError(
+        f"run {wid} never left {skip}: {view and view['status']}"
+    )
+
+
+def _post_task_raw(client, files=None):
     data = {"tenant_id": "demo", "intent": "xử lý các file đính kèm tùy ý"}
     if files is None:
         files = [("files", ("in.csv", b"a,b\n1,2\n"))]
     return client.post("/tasks", data=data, files=files)
+
+
+def _post_task(client, files=None):
+    r = _post_task_raw(client, files)
+    body = r.json()
+    # async intake returns the RUNNING stub — callers wanting the
+    # post-turn state (contract pendings, attempts, uploads) poll
+    if body.get("outcome_type") == "general" and body.get("status") == "running":
+        return _wait_run(client, body["workrun_id"])
+    return r
 
 
 def _pendings(view):
@@ -368,3 +397,116 @@ class TestSpendView:
         assert spend["cap_usd"] > 0
         # and the turn was keyed — the port got the run's virtual key
         assert port.calls[0]["virtual_key"]
+
+
+class HangPort(FakePort):
+    """Port whose turn blocks until released — stands in for the real
+    adapter's ~73s first turn. `entered` proves the drive actually
+    reached the port while the request was already answered."""
+
+    def __init__(self, script=None, hold_s=15.0):
+        super().__init__(script)
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.hold_s = hold_s
+
+    def turn(self, **kw):
+        self.entered.set()
+        assert self.release.wait(timeout=self.hold_s), (
+            "test forgot to release the port"
+        )
+        return super().turn(**kw)
+
+
+class TestAsyncIntake:
+    """POST /tasks on the general lane no longer blocks on the turn —
+    the sync intake held the request for the whole first attempt and
+    tripped proxy timeouts. Intake persists the run RUNNING, spawns the
+    background driver, and answers; clients poll the run view."""
+
+    def test_post_returns_while_turn_hangs(self, tmp_path):
+        port = HangPort()
+        client, _ = _client(tmp_path, port=port)
+        t0 = time.monotonic()
+        r = _post_task_raw(client)
+        elapsed = time.monotonic() - t0
+        try:
+            assert r.status_code == 200
+            body = r.json()
+            assert body["outcome_type"] == "general"
+            assert body["status"] == "running", body
+            assert body["workrun_id"]
+            # sync dispatch would have waited out the port's hold —
+            # a sub-second return proves the response never touched
+            # the turn
+            assert elapsed < 1.0, elapsed
+            # the background drive did start — the run is genuinely
+            # progressing, not parked
+            assert port.entered.wait(timeout=5)
+            view = client.get(f"/workruns/{body['workrun_id']}").json()
+            assert view["status"] == "running", view
+        finally:
+            port.release.set()
+        # released → the turn drains → run view poll shows the verdict
+        body = _wait_run(client, body["workrun_id"]).json()
+        assert body["status"] == "awaiting_input", body
+        assert _pendings(body)[0]["kind"] == "contract_approval"
+
+    def test_failed_drive_surfaces_on_view(self, tmp_path):
+        """A backgrounded dispatch that dies still lands honestly:
+        the engine persists FAILED and the run view shows it."""
+
+        class DeadPort(FakePort):
+            def turn(self, **kw):
+                raise RuntimeError("adapter gone")
+
+        client, _ = _client(tmp_path, port=DeadPort())
+        r = _post_task_raw(client)
+        assert r.status_code == 200
+        body = r.json()
+        if body["status"] == "running":  # race: it may fail pre-read
+            body = _wait_run(client, body["workrun_id"]).json()
+        assert body["status"] == "failed", body
+
+
+class TestResumeContext:
+    """Dead-wire fix: `general.resume_note` was written by decide()
+    but the executor never read it, and prompts.resume_prompt() had
+    no caller — a resumed attempt's first prompt must carry why it
+    was re-driven."""
+
+    def test_answered_pending_note_reaches_prompt(self, tmp_path):
+        def ask_option(ws: Path):
+            _outbox(
+                ws,
+                "001-ask_human.json",
+                "ask_human",
+                {
+                    "kind": "option_choice",
+                    "prompt": "chọn hướng xử lý",
+                    "options": [
+                        {"id": "keep", "label": "giữ"},
+                        {"id": "drop", "label": "bỏ"},
+                    ],
+                },
+            )
+
+        port = FakePort(script=[_propose, ask_option, _do_work])
+        client, _ = _client(tmp_path, port=port)
+        body = _post_task(client).json()
+        wid = body["workrun_id"]
+        did = _pendings(body)[0]["decision_id"]
+        body = _decide(
+            client, wid, "approve_contract", decision_id=did
+        ).json()
+        assert body["status"] == "awaiting_input", body
+        q = next(
+            p for p in _pendings(body) if p["kind"] == "option_choice"
+        )
+        body = _decide(
+            client, wid, "keep", decision_id=q["decision_id"]
+        ).json()
+        # the answer resumed the run into turn 3 (declare_done)
+        assert body["status"] == "candidate_complete", body
+        msg = port.calls[-1]["message"]
+        assert "chọn hướng xử lý -> keep" in msg

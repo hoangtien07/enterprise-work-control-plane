@@ -46,7 +46,12 @@ from ewcp.kernel.models import (
 from ewcp.kernel.strategy import ExecutionContext
 
 from .port import FoundationConfig, FoundationPort
-from .prompts import execute_prompt, plan_prompt, state_projection
+from .prompts import (
+    execute_prompt,
+    plan_prompt,
+    resume_block,
+    state_projection,
+)
 
 if False:  # pragma: no cover — typing only
     from ewcp.capability.registry import CapabilityRegistry
@@ -76,6 +81,20 @@ _CONTRACT_APPROVAL_OPTIONS = (
         follow_up_prompt="Mô tả tiêu chí muốn sửa/thêm/bớt:",
     ),
 )
+
+
+def _latest_checkpoint(ws) -> "str | None":
+    """Workspace-relative path of the newest attempt checkpoint — the
+    snapshot a re-driven attempt re-reads. None when none exists."""
+    best: "tuple[int, str] | None" = None
+    for p in ws.checkpoints_dir.glob("*.json"):
+        try:
+            seq = int(p.stem)
+        except ValueError:
+            continue
+        if best is None or seq > best[0]:
+            best = (seq, p.name)
+    return f"ewcp/checkpoints/{best[1]}" if best else None
 
 
 class FoundationAgentExecutor:
@@ -179,6 +198,11 @@ class FoundationAgentExecutor:
             gen["state_warnings"] = gen["state_warnings"][-10:]
 
         revision_note = gen.pop("revision_note", None)
+        # resume markers are consumed on read — the note/kind a
+        # re-drive planted in context belongs to THIS attempt's
+        # prompt only, never re-sent on later resumes
+        resume_note = gen.pop("resume_note", None)
+        resume_kind = gen.pop("resume_kind", None)
         prompt = (
             plan_prompt(
                 task,
@@ -189,6 +213,12 @@ class FoundationAgentExecutor:
             if phase == "plan"
             else execute_prompt(task, state=state, contract=contract_approved)
         )
+        if resume_note is not None or resume_kind is not None:
+            prompt += "\n\n" + resume_block(
+                resume_kind or "continuation",
+                note=resume_note,
+                checkpoint=_latest_checkpoint(ws),
+            )
         (ws.ewcp / "plan_prompt.md").write_text(prompt)
 
         # invariant 7: the run's LLM virtual key is minted kernel-side
