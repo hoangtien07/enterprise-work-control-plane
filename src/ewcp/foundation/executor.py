@@ -45,6 +45,9 @@ from ewcp.kernel.models import (
 )
 from ewcp.kernel.strategy import ExecutionContext
 
+from ewcp.sandbox.jail import probe_jail
+from ewcp.sandbox.netns import probe_unshare_netns
+
 from .port import FoundationConfig, FoundationPort
 from .prompts import (
     execute_prompt,
@@ -97,6 +100,24 @@ def _latest_checkpoint(ws) -> "str | None":
     return f"ewcp/checkpoints/{best[1]}" if best else None
 
 
+def _sandbox_flags(cfg: FoundationConfig) -> dict:
+    """Run-view honesty flags (spec §4): which containment actually
+    engaged — the probes are process-cached, so this matches what the
+    provider decided at sandbox creation. deny_all keeps the v1 flag
+    values (``netns``/``soft``); allowlist and the fs jail report their
+    own states."""
+    hard = probe_unshare_netns()
+    net = "netns" if hard else "soft"
+    if cfg.net_mode != "deny_all":
+        net = f"{cfg.net_mode}-{net}"
+    fs = (
+        "jail"
+        if hard and cfg.fs_jail and probe_jail()
+        else "none"
+    )
+    return {"sandbox_net": net, "sandbox_fs": fs}
+
+
 class FoundationAgentExecutor:
     def __init__(
         self,
@@ -132,7 +153,6 @@ class FoundationAgentExecutor:
         task: TaskRequest,
         complete: Callable[[tuple], None],
     ) -> TaskStatus:
-        from ewcp.sandbox.netns import probe_unshare_netns
         from ewcp.workspace.primitive import Workspace
 
         wid = ctx.workrun_id
@@ -164,10 +184,9 @@ class FoundationAgentExecutor:
 
             catalog_index = materialize(ws, self._caps, wid)
         ws.checkpoint(ctx.seq)
-        gen.setdefault(
-            "sandbox_net",
-            "netns" if probe_unshare_netns() else "soft",
-        )
+        sandbox_flags = _sandbox_flags(self._cfg)
+        gen.setdefault("sandbox_net", sandbox_flags["sandbox_net"])
+        gen["sandbox_fs"] = sandbox_flags["sandbox_fs"]
         gen["attempt"] = ctx.seq
 
         # gate the turn on the kernel-minted grant — fail-closed

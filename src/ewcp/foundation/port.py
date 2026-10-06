@@ -69,8 +69,11 @@ class FoundationConfig:
     max_attempts: int = 8
     turn_timeout_s: float = 600.0
     run_budget_s: float = 3600.0
-    net_mode: str = "deny_all"  # "deny_all" | "allowlist" (v1: deny_all only)
-    net_allowlist: tuple[str, ...] = ()
+    net_mode: str = "deny_all"  # "deny_all" | "allowlist"
+    net_allowlist: tuple[str, ...] = ()  # host | host:port entries
+    # M-EA5-A: fs jail (userns+mountns+chroot via ewcp-jail.sh). Probe-
+    # driven; "0"/"off" forces the v1 cwd-pin surface (kill switch).
+    fs_jail: bool = True
     cmd_timeout_s: float = 120.0
     rlimits: dict = field(
         default_factory=lambda: {
@@ -127,6 +130,17 @@ class FoundationConfig:
             net_mode=os.environ.get(
                 "EWCP_FOUNDATION_NET_MODE", "deny_all"
             ),
+            net_allowlist=tuple(
+                h.strip().lower()
+                for h in os.environ.get(
+                    "EWCP_FOUNDATION_NET_ALLOWLIST", ""
+                ).split(",")
+                if h.strip()
+            ),
+            fs_jail=os.environ.get(
+                "EWCP_FOUNDATION_FS_JAIL", "1"
+            ).strip().lower()
+            not in ("0", "false", "off", "no"),
             cmd_timeout_s=float(
                 os.environ.get("EWCP_FOUNDATION_CMD_TIMEOUT_S", "120")
             ),

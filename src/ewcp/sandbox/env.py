@@ -58,12 +58,24 @@ def build_ewcp_sandbox_env(
     *,
     extra: dict[str, str] | None = None,
     soft_proxy_port: int | None = None,
+    egress_port: int | None = None,
+    egress_sock: str | None = None,
+    fwd_port: int | None = None,
+    bin_dir: Path | None = None,
+    jail=None,
 ) -> dict[str, str]:
     """Whitelist env for a sandboxed command.
 
     ``HOME``/``TMPDIR`` pin into the workspace so relative writes and
     ``cd ~`` land inside it — cheap mitigation for the missing fs jail
     (NOT a security boundary; see spec §4 residual note).
+
+    ``soft_proxy_port`` is the deny-all soft-mode proxy (loopback TCP,
+    ``NO_PROXY`` preserved). ``egress_port`` is the allowlist bridge —
+    the in-netns forwarder the jail script spawns; no ``NO_PROXY`` is
+    set there: a bypass list would let allowlisted targets skip the
+    gate. ``jail`` (a ``JailSpec``) emits the EWCP_JAIL_* vars
+    ``ewcp-jail.sh`` reads before chroot.
     """
     workspace = Path(workspace)
     env = {
@@ -93,6 +105,29 @@ def build_ewcp_sandbox_env(
                 "no_proxy": "localhost,127.0.0.1",
             }
         )
+    elif egress_port is not None:
+        proxy = f"http://127.0.0.1:{egress_port}"
+        env.update(
+            {
+                "HTTP_PROXY": proxy,
+                "HTTPS_PROXY": proxy,
+                "http_proxy": proxy,
+                "https_proxy": proxy,
+            }
+        )
+    if jail is not None or bin_dir is not None:
+        env["EWCP_JAIL_BIN"] = str(jail.bin_dir if jail else bin_dir)
+    if jail is not None:
+        env["EWCP_JAIL_ROOT"] = str(jail.root)
+        env["EWCP_JAIL_ETC"] = str(jail.etc_dir)
+        env["EWCP_JAIL_BINDS"] = ":".join(
+            f"{lp}@{cp}" for lp, cp in jail.binds
+        )
+        if jail.egress_sock and egress_sock is None:
+            egress_sock, fwd_port = jail.egress_sock, jail.fwd_port
+    if egress_sock:
+        env["EWCP_EGRESS_SOCK"] = str(egress_sock)
+        env["EWCP_FWD_PORT"] = str(fwd_port)
     kept, _ = filter_extra_env(extra)
     env.update(kept)
     return env

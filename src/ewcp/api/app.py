@@ -420,17 +420,26 @@ def create_app(
 
         if foundation_cfg is None:
             foundation_cfg = FoundationConfig.from_env()
-        if foundation_cfg.net_mode != "deny_all":
-            raise NotImplementedError(
-                f"net_mode {foundation_cfg.net_mode!r} reserved — "
-                "v1 enforces deny_all only"
+        if foundation_cfg.net_mode not in ("deny_all", "allowlist"):
+            raise ValueError(
+                f"net_mode {foundation_cfg.net_mode!r} must be "
+                "deny_all|allowlist"
             )
         capabilities = CapabilityRegistry()
         register_builtin_tools(capabilities)
         register_pack_capabilities(capabilities, outcomes)
-        # wrapper lives outside every workspace — the agent cannot
-        # write it (spec §4.1)
+        # wrapper + jail scripts live outside every workspace — the
+        # agent cannot write them (spec §4.1)
+        from ewcp.sandbox.jail import (
+            ensure_egress_forwarder,
+            ensure_jail,
+            ensure_jail_etc,
+        )
+
         ensure_wrapper(work_dir / "_sandbox_bin")
+        ensure_jail(work_dir / "_sandbox_bin")
+        ensure_jail_etc(work_dir / "_sandbox_bin")
+        ensure_egress_forwarder(work_dir / "_sandbox_bin")
         foundation_ws_base = (
             Path(foundation_cfg.workspace_base)
             if foundation_cfg.workspace_base
@@ -802,6 +811,9 @@ def create_app(
             "sandbox_net": (
                 run.task.context.get("general") or {}
             ).get("sandbox_net"),
+            "sandbox_fs": (
+                run.task.context.get("general") or {}
+            ).get("sandbox_fs"),
             # M-EA3: $ visibility — ledger-derived spend for the pane
             "spend": _spend_view(run),
             "pending_questions": [
