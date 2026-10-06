@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from ewcp.api.app import create_app
 from ewcp.kernel.models import (
     AttemptStatus,
+    Deliverable,
     TaskMode,
     TaskRequest,
     TaskStatus,
@@ -361,6 +362,31 @@ def test_deliverable_download(client):
     assert client.get(
         f"/workruns/{body['workrun_id']}/deliverables/nope"
     ).status_code == 404
+
+
+def test_deliverable_download_bounded_to_task_dir(client, tmp_path):
+    """The download boundary is the run's own task dir, not the shared
+    work_dir root — a declared URI resolving into another task's files
+    (cross-task/cross-tenant read) must be refused."""
+    victim_dir = tmp_path / "work" / "task-victim"
+    victim_dir.mkdir(parents=True)
+    secret = victim_dir / "secret.txt"
+    secret.write_text("cross-task data")
+
+    store = SqliteStore(tmp_path / "store" / "runs.db")
+    run = WorkRun(
+        task=TaskRequest(intent="x", tenant_id="t1",
+                         task_id="task-attacker"),
+        workrun_id="wr-attack1",
+    )
+    run.deliverables = [
+        Deliverable(deliverable_id="evil1", sha256="0" * 64,
+                    kind="report", uri=str(secret))
+    ]
+    store.save_run(run)
+
+    resp = client.get("/workruns/wr-attack1/deliverables/evil1")
+    assert resp.status_code == 403
 
 
 def test_approve_after_fresh_app_rebuilds_pipeline(tmp_path):

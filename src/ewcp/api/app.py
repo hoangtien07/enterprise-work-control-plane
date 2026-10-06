@@ -1508,7 +1508,7 @@ def create_app(
             raise HTTPException(404, f"unknown deliverable {deliverable_id}")
         p = Path(d.uri).resolve()
         try:
-            p.relative_to(work_dir.resolve())
+            p.relative_to((work_dir / run.task.task_id).resolve())
         except ValueError:
             raise HTTPException(403, "deliverable outside work boundary")
         if not p.is_file():
