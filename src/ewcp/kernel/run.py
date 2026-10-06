@@ -39,7 +39,7 @@ from .models import (
     TaskStatus,
     WorkRun,
 )
-from .outcome import OutcomeRegistry
+from .outcome import GENERAL_OUTCOME_TYPE, OutcomeRegistry
 from .persistence import SqliteStore
 from .strategy import (
     ExecutionContext,
@@ -185,7 +185,9 @@ class WorkRunEngine:
         idempotency claim must name the run before dispatch); when absent
         the run mints its own as before."""
         if task.mode is TaskMode.GOVERNED_OUTCOME:
-            self._require_outcome(task.outcome_type)  # boundary check (M-A)
+            # boundary check (M-A) — workrun_id may be a pre-allocated
+            # caller id or None (the run mints its own below)
+            self._require_outcome(task.outcome_type, workrun_id)
         run = (
             WorkRun(task=task)
             if workrun_id is None
@@ -218,7 +220,9 @@ class WorkRunEngine:
                 f"cannot verify run in status {run.status.value}"
             )
         if run.task.mode is TaskMode.GOVERNED_OUTCOME:
-            spec = self._require_outcome(run.task.outcome_type)
+            spec = self._require_outcome(
+                run.task.outcome_type, run.workrun_id
+            )
             missing = set(spec.required_checks) - {c.name for c in checks}
             if missing:
                 raise VerificationFailed(
@@ -255,9 +259,11 @@ class WorkRunEngine:
         """spec.on_crash for the run's outcome — 'fail' (default: the run
         closes FAILED honestly) or 'interrupt' (the run pauses
         INTERRUPTED, resumable by a fresh attempt)."""
-        if run.task.outcome_type and self._outcomes is not None:
+        if run.task.outcome_type:
             try:
-                return self._outcomes.get(run.task.outcome_type).on_crash
+                return self._require_outcome(
+                    run.task.outcome_type, run.workrun_id
+                ).on_crash
             except KernelError:
                 pass
         return "fail"
@@ -331,7 +337,17 @@ class WorkRunEngine:
         if run.bundle is not None:
             self._store.save_bundle(run.bundle, run.workrun_id)
 
-    def _require_outcome(self, outcome_type: str | None):
+    def _require_outcome(
+        self, outcome_type: str | None, workrun_id: str | None = None
+    ):
+        if outcome_type == GENERAL_OUTCOME_TYPE:
+            # the general lane's spec is synthesized, never registered —
+            # rebuilt per call so required_checks reflects the latest
+            # approved contract (workrun_id None at the run() boundary
+            # is fine: no contract can be approved before the run exists)
+            from ewcp.foundation.spec import build_general_spec
+
+            return build_general_spec(self._store, workrun_id)
         if self._outcomes is None:
             raise UnregisteredOutcome(
                 "no OutcomeRegistry configured — governed outcomes cannot run"

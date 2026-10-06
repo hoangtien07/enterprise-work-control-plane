@@ -48,6 +48,14 @@ Số liệu trong `docs/brain/01,02` cite các file này; đọc trực tiếp t
 | ADR 0001 executor-kind/LLM_STEP | `agent-runtime-lab@dev:docs/adr/0001-executor-kind-llm-step.md` |
 | STRATEGY.md (cũ, đã superseded bởi thesis v1) | `agent-runtime-lab@dev:docs/strategy/STRATEGY.md` |
 | conformance harness | `agent-runtime-lab@dev:scripts/run_conformance.py` |
+
+## Spec/ADR trong repo này (main)
+
+| File | Path |
+|---|---|
+| Spec 005 foundation-agent slice (M-EA1 contract) | `docs/specs/005-foundation-agent-slice.md` |
+| ADR 0004 FOUNDATION_AGENT executor + general lane | `docs/adr/0004-foundation-agent-executor.md` |
+| Test wire spec §10.1 | `tests/test_{contract,checks_engine,taskstate,outbox,workspace,executor_general,app_general,general_spec,sandbox_env,registry_guard}.py` |
 | lab code precedent (`blob_store.py`, `api/app.py`) | `agent-runtime-lab@dev:src/ocp/` |
 
 ## Quy tắc duy trì
