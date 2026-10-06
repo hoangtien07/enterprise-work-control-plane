@@ -28,7 +28,7 @@ code ghi kèm file + ký hiệu thật; claim ngoài repo gắn nhãn
 | D8 | AcceptanceContract | Agent đề xuất qua `outbox` envelope → kernel validate schema cứng → `HumanDecision(kind="contract_approval")` → human approve → kernel bind `contract_hash` → execute. Kernel validator verify (không honor-system). |
 | D9 | Manifest binding | Contract file harvest thành deliverable `kind="contract"` + binding check `acceptance_contract_bound` có `evidence_hash=contract_hash` → `manifest_hash` cover cả hai. Schema manifest không đổi. |
 | D10 | Grants | Lane general mint grant cố định `{(exec|write, workspace), (read, *), (invoke, capability)}` bound `workrun_id` (sửa luôn lỗi grant gắn `task.task_id` council đã flag — lane mới grant đúng run id). |
-| D11 | Pack invoke | `invoke_capability` envelope định nghĩa đủ schema nhưng **disabled trong v1** — kernel trả typed error `invoke_deferred`; agent gợi ý user chạy governed lane. Sub-run governed nested = slice 2. |
+| D11 | Pack invoke | `invoke_capability` envelope định nghĩa đủ schema nhưng **disabled trong v1** — kernel trả typed error `invoke_deferred`; agent gợi ý user chạy governed lane. Sub-run governed nested = slice 2. **Done M-EA2**: sub-run governed spawn in-process qua `CapabilityInvoker` (`foundation/invoke.py`), dedup sha256 payload, inbox `{status,run_view,manifest_hash?,deliverable_refs}`. |
 
 ## 1. Demo task (golden path — task KHÔNG có pack)
 
@@ -256,6 +256,13 @@ Kernel drain FIFO tại cuối mỗi turn (`foundation/outbox.py`):
   action="await_input" cho missing_input; record-only cho xác nhận).
 - `invoke_capability`: v1 trả `inbox/<id>.json = {"error": "invoke_deferred",
   "suggest": "pack <name> tồn tại — chạy governed lane"}` (D11).
+  **M-EA2**: execution thật — spawn governed sub-run in-process (TaskRequest
+  GOVERNED_OUTCOME, staged inputs từ workspace parent, idem-key
+  sha256(parent,cap,seq,payload)); inbox nhận `{capability,status,run_view,
+  manifest_hash?,deliverable_refs}` — pending (candidate/awaiting) = chờ
+  người duyệt/nhập trên sub-run, escalate qua `ask_human`; invoke lại cùng
+  payload = poll, không dup. Thiếu scope `(invoke,capability)` → deny
+  fail-closed.
 - Mọi request file sau khi xử lý move sang `ewcp/outbox/done/` (không xóa —
   audit trail trong workspace snapshot).
 
@@ -624,7 +631,7 @@ Mỗi kind → validator `(params, ctx: ContractEvalContext) -> StateCheck`;
 | `totals_reconcile` | `{file, sheet?, column, group_by?, expected_file?, expected_column?, expected?: number, tolerance}` | sum/aggregate column theo group, so với expected file/number trong tolerance |
 | `formula_check` | `{file, sheet, cell, expect_op, expect_value, tolerance?}` | openpyxl đọc cached value ở cell + so `expect_op` (eq/gt/lt/gte/lte/approx) |
 | `human_approval` | `{}` | satisfied khi decision approve trên run tồn tại (checked ở close-path, §8) |
-| `pack_checks_pass` | `{capability}` | **RESERVED v1** — registry raise nếu dùng |
+| `pack_checks_pass` | `{capability, workrun_id?}` | ~~RESERVED v1~~ **M-EA2**: sub-run(s) mà run này invoke capability đó phải sealed (store VERIFIED + manifest); evidence_hash = manifest_hash |
 
 Params chung qua canonicalize: mọi `path/file` → `ws.resolve` confine
 (outputs hoặc uploads) — reject `..`/absolute ngoài workspace
@@ -704,8 +711,8 @@ chiếu decide() approve semantics hiện hữu: nếu close() đã check
 - MCP servers/tools trong general lane (`tool_search` deferred path tắt —
   không MCP để defer); kernel `mcp/server.py` giữ nguyên cho intake lane.
 - Planner service riêng — planning nằm trong cùng agent loop + TaskState.
-- `invoke_capability` execution (schema định nghĩa, trả `invoke_deferred`)
-  + `pack_checks_pass` criterion — slice 2 (nested governed sub-run).
+- ~~`invoke_capability` execution + `pack_checks_pass` criterion — slice 2~~
+  **shipped M-EA2** (nested governed sub-run, `foundation/invoke.py`).
 - `allowlist` net mode (egress proxy + unix-socket vào netns), AIO/docker
   sandbox provider, provisioner.
 - Checkpoint-resume sau process crash (`reconcile_interrupted` vẫn FAILED
@@ -806,7 +813,7 @@ GrantIssuer().issue(                      # kernel/gateway.py — mint duy nhấ
         ("exec",   "workspace"),         # subprocess trong workspace
         ("write",  "workspace"),
         ("read",   "*"),                # wildcard chỉ hợp lệ cho read verbs
-        ("invoke", "capability"),       # executor-side no-op v1
+        ("invoke", "capability"),       # M-EA2: gates the invoke envelope
     },
 )
 ```
@@ -831,7 +838,7 @@ không phá grammar vì `_canonical_resource` chỉ cấu trúc hóa resource.
 | AcceptanceContract model mới | Không (ontology mới nhưng không phải root/seam trong list) — ghi trong PR + EVIDENCE_MAP link |
 
 Cập nhật `docs/NEXT.md` (tick slice-1 item + follow-ups: grant-task_id
-bug lane cũ, workspace cleanup job, invoke_deferred → real, allowlist
+bug lane cũ, workspace cleanup job, ~~invoke_deferred → real~~ (done M-EA2), allowlist
 net mode) + `docs/EVIDENCE_MAP.md` link spec này + council verdict.
 
 ## 12. Acceptance criteria

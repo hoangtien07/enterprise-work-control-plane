@@ -35,11 +35,18 @@ Envelope `type` hợp lệ:
   row_count{path,sheet?,min|max|eq},
   totals_reconcile{file,column,expected|expected_file,tolerance},
   formula_check{file,sheet,cell,expect_op,expect_value,tolerance?},
-  human_approval{}
+  human_approval{},
+  pack_checks_pass{capability,workrun_id?} — yêu cầu sub-run pack đã sealed
 - `ask_human` — hỏi người dùng:
   `{"kind":"missing_input"|"option_choice"|"anomaly_confirm","prompt",...}`
-- `invoke_capability` — xin dùng capability ngoài whitelist (v1 sẽ trả
-  `invoke_deferred`; hãy dùng tool đã có).
+- `invoke_capability` — gọi pack governed (kind=pack trong catalog):
+  `{"capability":"pack:<outcome_type>","inputs":{"<slot>":"<path>"|[paths]},
+   "context":{...}}`. Path trỏ file trong uploads/ outputs/ workspace/.
+  Kernel spawn sub-run governed (pipeline + duyệt của riêng nó) và trả
+  inbox `{status,run_view,manifest_hash?,deliverable_refs}` —
+  status="pending" nghĩa là sub-run chờ người duyệt/nhập: escalate qua
+  `ask_human`. Invoke LẠI cùng payload = poll trạng thái, không tạo
+  run mới (dedup). Đổi payload mới là invoke mới.
 - `declare_done` — báo xong:
   `{"deliverables":[{"path":"outputs/<file>","kind","label"}]}`
 

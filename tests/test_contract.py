@@ -116,8 +116,25 @@ class TestFromPayload:
                 proposed_by="agent",
             )
 
-    def test_rejects_reserved_pack_checks_pass(self):
-        # registry raise nếu dùng — spec §7.2: RESERVED v1
+    def test_pack_checks_pass_requires_capability(self):
+        # M-EA2 un-reserved: the kind validates like any other —
+        # `capability` is the required param (validator coverage lives
+        # in tests/test_executor_invoke.py)
+        ok = AcceptanceContract.from_payload(
+            "w",
+            {
+                "criteria": [
+                    {
+                        "id": "c1",
+                        "kind": "pack_checks_pass",
+                        "params": {"capability": "mini_check"},
+                    }
+                ]
+            },
+            version=1,
+            proposed_by="agent",
+        )
+        assert ok.criteria[0].params == {"capability": "mini_check"}
         with pytest.raises(KernelError):
             AcceptanceContract.from_payload(
                 "w",

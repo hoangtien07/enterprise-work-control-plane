@@ -476,17 +476,23 @@ class TestEvaluate:
         assert results[0].result is CheckResult.FAIL
         assert results[0].name == "acceptance_contract_bound"
 
-    def test_pack_checks_pass_raises(self, tmp_path):
+    def test_pack_checks_pass_fails_without_records(self, tmp_path):
+        # M-EA2: un-reserved validator — a run with no invocation
+        # records fails the criterion (fail-closed, never passes)
         ws = _ws(tmp_path)
         c = _contract(
             [
                 AcceptanceCriterion(
-                    id="p", kind="pack_checks_pass", params={}
+                    id="p",
+                    kind="pack_checks_pass",
+                    params={"capability": "mini_check"},
                 )
             ]
         )
-        with pytest.raises(KernelError):
-            evaluate(c, _ctx(ws))
+        checks = evaluate(c, _ctx(ws))
+        got = next(x for x in checks if x.name == "p")
+        assert got.result is CheckResult.FAIL
+        assert "run+store" in got.detail
 
     def test_optional_fail_not_in_required_names(self, tmp_path):
         # required=False criterion → eval result is informational; the

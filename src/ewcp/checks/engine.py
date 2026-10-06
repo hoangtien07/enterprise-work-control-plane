@@ -31,7 +31,7 @@ from openpyxl import load_workbook
 from ewcp.kernel.contract import AcceptanceContract
 from ewcp.kernel.errors import KernelError
 from ewcp.kernel.evidence import CheckResult, StateCheck
-from ewcp.kernel.models import DecisionStatus, WorkRun
+from ewcp.kernel.models import DecisionStatus, TaskStatus, WorkRun
 
 _Verdict = tuple[CheckResult, str, str | None]
 
@@ -310,8 +310,75 @@ def _v_human_approval(params: dict, ctx: ContractEvalContext) -> _Verdict:
     return CheckResult.FAIL, "no approved human decision", None
 
 
-def _v_reserved(params: dict, ctx: ContractEvalContext) -> _Verdict:
-    raise KernelError("pack_checks_pass is reserved in v1")
+def _v_pack_checks_pass(params: dict, ctx: ContractEvalContext) -> _Verdict:
+    """M-EA2: the sub-run(s) this run invoked for `capability` must be
+    sealed. Measures the STORE's end-state (run status + manifest),
+    never the run's self-report — a candidate/failed/missing sub-run
+    all FAIL. `params.workrun_id` pins one named sub-run.
+
+    Reads task.context["general"]["invocations"] — kernel-written
+    records (the agent can only reach the file protocol, never task
+    context), so the map of *which* governed runs this run spawned is
+    unforgeable evidence.
+    """
+    if ctx.store is None or ctx.run is None:
+        return (
+            CheckResult.FAIL,
+            "pack_checks_pass needs run+store context",
+            None,
+        )
+    gen = ctx.run.task.context.get("general") or {}
+    invocations = gen.get("invocations") or {}
+    cap = str(params["capability"])
+    outcome_type = cap[5:] if cap.startswith("pack:") else cap
+    wanted = params.get("workrun_id")
+    matched = [
+        r
+        for r in invocations.values()
+        if isinstance(r, dict)
+        and r.get("outcome_type") == outcome_type
+        and (not wanted or r.get("workrun_id") == wanted)
+    ]
+    if not matched:
+        return (
+            CheckResult.FAIL,
+            f"no sub-run invoked for capability {cap!r}",
+            None,
+        )
+    bad: list[str] = []
+    hashes: list[str] = []
+    for rec in matched:
+        wid = rec["workrun_id"]
+        try:
+            sub = ctx.store.load_run(wid)
+        except KernelError:
+            bad.append(f"{wid}: run không tồn tại")
+            continue
+        if sub.status is not TaskStatus.VERIFIED:
+            bad.append(f"{wid}: {sub.status.value}")
+            continue
+        try:
+            manifest = ctx.store.load_manifest(wid)
+            hashes.append(manifest.manifest_hash)
+        except KernelError:
+            bad.append(f"{wid}: verified nhưng manifest thiếu")
+    if bad:
+        return (
+            CheckResult.FAIL,
+            "sub-run chưa sealed: " + "; ".join(bad[:4]),
+            None,
+        )
+    evidence = (
+        hashes[0]
+        if len(hashes) == 1
+        else hashlib.sha256(",".join(hashes).encode()).hexdigest()
+    )
+    return (
+        CheckResult.PASS,
+        f"{len(matched)} sub-run sealed: "
+        + ", ".join(h[:12] for h in hashes),
+        evidence,
+    )
 
 
 VALIDATORS: dict[str, Callable[[dict, ContractEvalContext], _Verdict]] = {
@@ -321,7 +388,7 @@ VALIDATORS: dict[str, Callable[[dict, ContractEvalContext], _Verdict]] = {
     "totals_reconcile": _v_totals_reconcile,
     "formula_check": _v_formula_check,
     "human_approval": _v_human_approval,
-    "pack_checks_pass": _v_reserved,
+    "pack_checks_pass": _v_pack_checks_pass,
 }
 
 
@@ -357,8 +424,6 @@ def evaluate(
         try:
             result, detail, evidence = fn(crit.params, ctx)
         except KernelError as exc:
-            if crit.kind == "pack_checks_pass":
-                raise  # reserved kinds fail loudly, not as a check FAIL
             result, detail, evidence = CheckResult.FAIL, str(exc), None
         except Exception as exc:  # fail closed — never propagate
             result, detail, evidence = (

@@ -89,6 +89,7 @@ class FoundationAgentExecutor:
         workspace_base: Path,
         input_root: Path,
         capabilities: "CapabilityRegistry | None" = None,
+        invoker=None,  # CapabilityInvoker — None = invoke unavailable
     ) -> None:
         self._port = port
         self._cfg = cfg
@@ -97,6 +98,7 @@ class FoundationAgentExecutor:
         self._ws_base = Path(workspace_base)
         self._input_root = Path(input_root)
         self._caps = capabilities
+        self._invoker = invoker
 
     def required_scopes(self, task: TaskRequest) -> set[tuple[str, str]]:
         return set(GENERAL_SCOPES)
@@ -212,21 +214,11 @@ class FoundationAgentExecutor:
             elif env.type == "ask_human":
                 asked |= self._handle_ask_human(env, ws, wid)
             elif env.type == "invoke_capability":
-                name = (
-                    env.payload.get("capability")
-                    or env.payload.get("name")
-                    or "?"
-                )
-                ws.write_inbox(
-                    env.id,
-                    {
-                        "error": "invoke_deferred",
-                        "suggest": (
-                            f"capability {name!r} chưa wire v1 — "
-                            "dùng tool trong ewcp/catalog.json"
-                        ),
-                    },
-                )
+                # M-EA2: spawn a governed sub-run in-process. Never an
+                # `asked` — pending state rides in the inbox payload;
+                # the agent escalates via ask_human when it needs the
+                # human to act on the sub-run's own decisions.
+                self._handle_invoke(env, ws, ctx, task)
             elif env.type == "declare_done":
                 declared = env.payload.get("deliverables")
                 if not isinstance(declared, list) or not declared:
@@ -365,6 +357,43 @@ class FoundationAgentExecutor:
             return True
         ws.write_inbox(env.id, {"error": f"unknown ask_human kind {kind!r}"})
         return False
+
+    def _handle_invoke(self, env, ws, ctx, task) -> None:
+        """invoke_capability → governed sub-run (spec 005 D11, M-EA2).
+
+        The grant check is first and fail-closed: without the minted
+        (invoke, capability) scope nothing is spawned and nothing is
+        staged. The invoker owns payload validation, input staging from
+        the parent workspace, the idempotent spawn, and the inbox
+        payload ({capability, status, run_view, manifest_hash?,
+        deliverable_refs}); this method only gates and relays.
+        """
+        try:
+            self._gateway.check(
+                ctx.grant,
+                "invoke",
+                "capability",
+                workrun_id=ctx.workrun_id,
+                attempt_id=ctx.attempt_id,
+                tenant_id=ctx.tenant_id,
+            )
+        except KernelError as exc:
+            ws.write_inbox(env.id, {"error": f"invoke denied: {exc}"})
+            return
+        if self._invoker is None:
+            ws.write_inbox(env.id, {"error": "invoke_unavailable"})
+            return
+        try:
+            resp = self._invoker.handle(
+                task=task,
+                workrun_id=ctx.workrun_id,
+                attempt_seq=ctx.seq,
+                payload=env.payload,
+                ws=ws,
+            )
+        except Exception as exc:  # defence — handlers return dicts
+            resp = {"error": f"invoke failed: {type(exc).__name__}: {exc}"}
+        ws.write_inbox(env.id, resp)
 
     # -- decisions --------------------------------------------------
 
