@@ -11,14 +11,32 @@ import os
 import stat
 from pathlib import Path
 
-# dash's builtin ulimit applies only one limit per call — split lines
-# (same semantics as the spec's single combined bash line).
+# Portability (CI 2026-10): `-v` (address space) and `-u` (nproc) are
+# bash/ksh extensions — dash (`/bin/sh` on Debian/Ubuntu) lacks them,
+# and an unset operand there could crash the wrapper before `cd`.
+# Fix: re-exec bash when present so the full limit set applies, else
+# probe each flag — an unset or unsupported limit WARNS to stderr,
+# never silently skipping containment and never killing the turn.
 EXEC_WRAPPER = """#!/bin/sh
-ulimit -t "$EWCP_CPU_S"
-ulimit -v "$EWCP_AS_KB"
-ulimit -f "$EWCP_FSIZE_BLK"
-ulimit -u "$EWCP_NPROC"
-ulimit -n "$EWCP_NOFILE"
+# Prefer bash when present — its ulimit covers every flag below.
+if [ -z "$_EWCP_WRAPPED" ] && command -v bash >/dev/null 2>&1; then
+    _EWCP_WRAPPED=1 exec bash "$0" "$@"
+fi
+_ewcp_rlimit() {
+    # Apply one rlimit; warn (not silent) when it cannot be applied.
+    if [ -z "$2" ]; then
+        echo "ewcp-exec: WARN rlimit var unset for 'ulimit $1' — limit not applied" >&2
+        return 0
+    fi
+    if ! ulimit "$1" "$2" 2>/dev/null; then
+        echo "ewcp-exec: WARN 'ulimit $1 $2' failed — limit not applied" >&2
+    fi
+}
+_ewcp_rlimit -t "$EWCP_CPU_S"
+_ewcp_rlimit -v "$EWCP_AS_KB"
+_ewcp_rlimit -f "$EWCP_FSIZE_BLK"
+_ewcp_rlimit -u "$EWCP_NPROC"
+_ewcp_rlimit -n "$EWCP_NOFILE"
 cd "$EWCP_WORKSPACE" || exit 125
 exec /bin/sh -c "$1"
 """

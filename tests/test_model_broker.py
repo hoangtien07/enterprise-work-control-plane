@@ -60,10 +60,10 @@ def _broker(
 class TestSessions:
     def test_mints_opaque_key_idempotent_per_run(self):
         broker, _ = _broker()
-        k1 = broker.open_session("wr-1")
+        k1 = broker.open_session("wr-1", tenant_id="demo")
         assert isinstance(k1, str) and k1 and k1 != "wr-1"
-        assert broker.open_session("wr-1") == k1  # same run, same key
-        assert broker.open_session("wr-2") != k1  # different run, new key
+        assert broker.open_session("wr-1", tenant_id="demo") == k1  # same run, same key
+        assert broker.open_session("wr-2", tenant_id="demo") != k1  # different run, new key
 
     def test_unknown_key_denied(self):
         broker, _ = _broker()
@@ -77,7 +77,7 @@ class TestSessions:
 
     def test_key_bound_to_its_run(self):
         broker, _ = _broker()
-        key = broker.open_session("wr-1")
+        key = broker.open_session("wr-1", tenant_id="demo")
         with pytest.raises(KernelError):
             broker.complete(
                 virtual_key=key,
@@ -93,7 +93,7 @@ class TestGovernedComplete:
     ):
         store = SqliteStore(tmp_path / "s.db")
         broker, client = _broker(store=store)
-        key = broker.open_session("wr-1")
+        key = broker.open_session("wr-1", tenant_id="demo")
         resp = broker.complete(
             virtual_key=key,
             workrun_id="wr-1",
@@ -118,7 +118,7 @@ class TestGovernedComplete:
 
     def test_caller_bound_wins_over_broker_default(self, tmp_path):
         broker, client = _broker()
-        key = broker.open_session("wr-1")
+        key = broker.open_session("wr-1", tenant_id="demo")
         broker.complete(
             virtual_key=key,
             workrun_id="wr-1",
@@ -135,7 +135,7 @@ class TestGovernedComplete:
         broker, client = _broker(
             store=store, cap="0.0001", price_mtok="0.4", max_out=512
         )
-        key = broker.open_session("wr-1")
+        key = broker.open_session("wr-1", tenant_id="demo")
         with pytest.raises(BudgetExceeded):
             broker.complete(
                 virtual_key=key,
@@ -156,7 +156,7 @@ class TestGovernedComplete:
             tokens=100,
             max_out=1,
         )
-        key = broker.open_session("wr-1")
+        key = broker.open_session("wr-1", tenant_id="demo")
         broker.complete(
             virtual_key=key,
             workrun_id="wr-1",
@@ -189,7 +189,7 @@ class TestGovernedComplete:
         broker, client = _broker(
             store=store, cap="0.05005", price_mtok="0.4", max_out=512
         )
-        key = broker.open_session("wr-1")
+        key = broker.open_session("wr-1", tenant_id="demo")
         # the reloaded $0.05 leaves $0.00005 headroom — one metered
         # 100-token call ($0.00004) fits; the next call's reservation
         # (est 1 + 100 out = 101 tok ≈ $0.0000404) overflows -> denied
@@ -213,7 +213,7 @@ class TestGovernedComplete:
 
     def test_close_session_invalidates_key(self):
         broker, _ = _broker()
-        key = broker.open_session("wr-1")
+        key = broker.open_session("wr-1", tenant_id="demo")
         broker.close_session("wr-1")
         with pytest.raises(KernelError):
             broker.complete(
@@ -223,7 +223,7 @@ class TestGovernedComplete:
                 messages=[{"role": "user", "content": "hi"}],
             )
         # a fresh session mints a new key — the old one stays dead
-        assert broker.open_session("wr-1") != key
+        assert broker.open_session("wr-1", tenant_id="demo") != key
 
 
 class TestRegistry:

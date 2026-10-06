@@ -979,7 +979,9 @@ def test_verify_aggregate_cap(tmp_path, store_dir):
 
 
 def test_retention_sweep_frees_pipeline(tmp_path, store_dir):
-    """Swept runs must not keep parsed inputs cached in app.state."""
+    """Swept runs must not keep parsed inputs cached in app.state.
+    M-EA5: the sweep is status-gated — a candidate_complete run paused
+    on questions is alive and kept; only a dead row is collected."""
     app = create_app(
         store_dir=store_dir,
         work_dir=tmp_path / "work_ret",
@@ -989,6 +991,19 @@ def test_retention_sweep_frees_pipeline(tmp_path, store_dir):
     resp = _post_task(c, intent="đối soát hóa đơn", files=_uploads())
     wid = resp.json()["workrun_id"]
     assert app.state.pipelines.get(wid) is not None
+    # live run survives the sweep — its pipeline stays cached
+    _post_task(c, intent="đối soát hóa đơn", files=_uploads())
+    assert app.state.pipelines.get(wid) is not None
+    # simulate the run finishing: dead status makes it sweepable
+    import sqlite3
+
+    conn = sqlite3.connect(store_dir / "runs.db")
+    conn.execute(
+        "UPDATE workruns SET status='verified' WHERE workrun_id=?",
+        (wid,),
+    )
+    conn.commit()
+    conn.close()
     _post_task(c, intent="đối soát hóa đơn", files=_uploads())
     assert app.state.pipelines.get(wid) is None
 

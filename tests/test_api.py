@@ -698,7 +698,10 @@ def test_ingest_errors_surfaced(keyed_client):
 
 
 def test_retention_sweep_on_run(tmp_path):
-    """retention_days=0 → every prior run is swept on the next POST."""
+    """retention_days=0 → every DEAD prior run is swept on the next
+    POST. M-EA5: the sweep is status-gated — a freshly posted run sits
+    at candidate_complete awaiting questions (alive) and is never
+    swept; the row must be dead before retention can collect it."""
     app = create_app(
         store_dir=tmp_path / "store",
         work_dir=tmp_path / "work",
@@ -707,6 +710,16 @@ def test_retention_sweep_on_run(tmp_path):
     )
     c = TestClient(app)
     wid1 = _post_run_keyed(c, "k-a").json()["workrun_id"]
+    # simulate the run finishing: dead status makes it sweepable
+    import sqlite3 as _sq
+
+    conn = _sq.connect(tmp_path / "store" / "runs.db")
+    conn.execute(
+        "UPDATE workruns SET status='verified' WHERE workrun_id=?",
+        (wid1,),
+    )
+    conn.commit()
+    conn.close()
     _post_run_keyed(c, "k-a")
     h = {"X-Api-Key": "k-a"}
     assert c.get(f"/workruns/{wid1}", headers=h).status_code == 404
@@ -717,6 +730,13 @@ def test_retention_sweep_on_run(tmp_path):
     )
     c2 = TestClient(app2)
     wid2 = _post_run_keyed(c2, "k-a").json()["workrun_id"]
+    conn = _sq.connect(tmp_path / "s2" / "runs.db")
+    conn.execute(
+        "UPDATE workruns SET status='verified' WHERE workrun_id=?",
+        (wid2,),
+    )
+    conn.commit()
+    conn.close()
     _post_run_keyed(c2, "k-a")
     assert c2.get(f"/workruns/{wid2}", headers=h).status_code == 200
 

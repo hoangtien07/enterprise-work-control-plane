@@ -57,11 +57,13 @@ class WorkRunEngine:
         seal_key: bytes | None = None,
         grant_issuer: GrantIssuer | None = None,
         grant_ttl_s: float = 3600,
+        seal_key_id: str | None = None,
     ) -> None:
         self._registry = registry
         self._outcomes = outcomes
         self._store = store
         self._seal_key = seal_key
+        self._seal_key_id = seal_key_id
         self._issuer = grant_issuer or GrantIssuer()
         self._grant_ttl_s = grant_ttl_s
         self._runs: list[WorkRun] = []
@@ -242,6 +244,7 @@ class WorkRunEngine:
             # deliverable from an earlier attempt never leaks in
             deliverables=tuple(attempt.deliverables if attempt else ()),
             seal_key=self._seal_key,
+            seal_key_id=self._seal_key_id,
         )
         if attempt is not None:
             # the checks measured against this attempt's outputs become

@@ -45,6 +45,7 @@ def get_broker() -> "ModelBroker | None":
 class _Session:
     workrun_id: str
     guard: BudgetGuard
+    tenant_id: str | None = None
 
 
 class ModelGovernanceError(KernelError):
@@ -66,6 +67,7 @@ class ModelBroker:
         cap_usd: Decimal,
         max_output_tokens: int,
         store=None,
+        egress_policy=None,
     ) -> None:
         self._gw = LLMGateway(
             client=client,
@@ -75,6 +77,14 @@ class ModelBroker:
         self._cap = Decimal(cap_usd)
         self._max_output_tokens = int(max_output_tokens)
         self._store = store
+        # Q38/M-EA5: per-tenant data-egress gate checked on every
+        # governed call BEFORE the provider client is invoked. None
+        # -> default policy (unlisted tenants refuse, fail-closed).
+        if egress_policy is None:
+            from ewcp.policy.egress import DataEgressPolicy
+
+            egress_policy = DataEgressPolicy()
+        self._egress = egress_policy
         self._lock = threading.Lock()
         self._by_key: dict[str, _Session] = {}
         self._key_by_run: dict[str, str] = {}
@@ -83,9 +93,14 @@ class ModelBroker:
     def cap_usd(self) -> Decimal:
         return self._cap
 
-    def open_session(self, workrun_id: str) -> str:
+    def open_session(
+        self, workrun_id: str, tenant_id: str | None = None
+    ) -> str:
         """Mint (or return) the run's virtual key. Stable for the run's
-        lifetime — a fresh key only after close_session or restart."""
+        lifetime — a fresh key only after close_session or restart.
+        ``tenant_id`` binds the session's data-egress classification:
+        every governed call under this key checks it before payload
+        leaves the runtime (Q38)."""
         with self._lock:
             key = self._key_by_run.get(workrun_id)
             if key is not None:
@@ -101,7 +116,7 @@ class ModelBroker:
                 cap_usd=self._cap,
                 spent_usd=spent,
             )
-            self._by_key[key] = _Session(workrun_id, guard)
+            self._by_key[key] = _Session(workrun_id, guard, tenant_id)
             self._key_by_run[workrun_id] = key
             return key
 
@@ -139,9 +154,14 @@ class ModelBroker:
         max_output_tokens: int | None = None,
         **kwargs,
     ) -> dict:
-        """Governed completion: key -> guard -> gateway -> client."""
+        """Governed completion: key -> egress check -> guard ->
+        gateway -> client."""
         with self._lock:
             session = self._resolve(virtual_key, workrun_id)
+        # Q38: tenant classified sensitive -> the whole turn payload
+        # (messages + tool outputs) must not leave the runtime — deny
+        # before the gateway/client ever sees it
+        self._egress.check(session.tenant_id)
         bound = (
             max_output_tokens
             if max_output_tokens is not None

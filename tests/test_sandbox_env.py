@@ -127,6 +127,9 @@ class TestWrapper:
         assert lines[1] == "120"
 
     def test_wrapper_rejects_missing_workspace(self, tmp_path):
+        """Missing workspace → 125 on any /bin/sh — the rlimit lines
+        must not kill the process first (dash has no -v/-u and an
+        unset operand used to crash the wrapper before `cd`)."""
         wrapper = ensure_wrapper(tmp_path / "bin")
         env = {"EWCP_WORKSPACE": str(tmp_path / "nope")}
         out = subprocess.run(
@@ -136,6 +139,53 @@ class TestWrapper:
             timeout=30,
         )
         assert out.returncode == 125
+
+    def test_wrapper_warns_on_unset_rlimits(self, tmp_path):
+        """Every rlimit var unset → one WARN per var on stderr; the
+        command still runs — degraded containment is loud, never
+        silently skipped."""
+        wrapper = ensure_wrapper(tmp_path / "bin")
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        out = subprocess.run(
+            ["/bin/sh", str(wrapper), "echo ok"],
+            capture_output=True,
+            text=True,
+            env={"EWCP_WORKSPACE": str(ws)},
+            timeout=30,
+        )
+        assert out.returncode == 0 and out.stdout.strip() == "ok"
+        assert out.stderr.count("WARN") == 5  # all five rlimit vars
+
+    def test_wrapper_failed_limit_warns_not_silent(self, tmp_path):
+        """A limit the shell cannot apply warns; it must not silently
+        skip containment, nor crash (dash: -v/-u unsupported; bash:
+        all apply — either way the command runs, never -9)."""
+        wrapper = ensure_wrapper(tmp_path / "bin")
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        env = {
+            "EWCP_WORKSPACE": str(ws),
+            "EWCP_CPU_S": "60",
+            "EWCP_AS_KB": "100000",
+            "EWCP_FSIZE_BLK": "100",
+            "EWCP_NPROC": "64",
+            "EWCP_NOFILE": "64",
+        }
+        out = subprocess.run(
+            ["/bin/sh", str(wrapper), "echo ok"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+        assert out.returncode == 0
+        assert out.stdout.strip() == "ok"
+        # dash's raw "Illegal option" text must not leak through —
+        # failures surface only as the wrapper's WARN lines
+        assert "Illegal option" not in out.stderr
+        for line in out.stderr.splitlines():
+            assert "WARN" in line
 
 
 class TestNetns:

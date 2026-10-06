@@ -163,6 +163,7 @@ def _manifest_view(m: VerificationManifest) -> dict:
         "workrun_id": m.workrun_id,
         "manifest_hash": m.manifest_hash,
         "seal": m.seal,
+        "key_id": m.key_id,
         "deliverables": [dict(d) for d in m.deliverables],
         "checks": [
             {
@@ -251,6 +252,7 @@ def create_app(
     clarify_ttl_s: float | None = None,
     abandoned_ttl_s: float | None = None,
     scheduler_poll_s: float | None = None,
+    retention_sweep_s: float | None = None,
     require_auth: bool | None = None,
     email_tokens: dict[str, str] | None = None,
     email_senders: dict[str, tuple[str, ...] | list[str]] | None = None,
@@ -299,6 +301,13 @@ def create_app(
         scheduler_poll_s = float(
             os.environ.get("EWCP_SCHEDULER_POLL_S", "30")
         )
+    if retention_sweep_s is None:
+        # periodic retention sweep cadence inside the lifespan loop
+        # (M-EA5); <=0 disables the periodic pass — the request-time
+        # sweeps on POST /tasks|/outcomes|/email still apply
+        retention_sweep_s = float(
+            os.environ.get("EWCP_RETENTION_SWEEP_S", "3600")
+        )
 
     # Email intake (P2a): fail-closed — no EWCP_EMAIL_TOKENS means the
     # endpoint does not exist (404); a tenant with no EWCP_EMAIL_SENDERS
@@ -339,6 +348,38 @@ def create_app(
             "require_auth is set but EWCP_SEAL_KEY is missing"
         )
     seal_key = seal_key_raw.encode() if seal_key_raw else None
+    # rotation bookkeeping (M-EA5): EWCP_SEAL_KEY_ID names the current
+    # signing key on new manifests; EWCP_SEAL_KEY_PREVIOUS keeps retired
+    # keys in a verify-only ring — "kid=secret,kid2=secret2". See
+    # docs/ops/SEAL_KEY_ROTATION.md.
+    seal_key_id = os.environ.get("EWCP_SEAL_KEY_ID", "").strip() or None
+    seal_ring: list[tuple[str | None, bytes]] = (
+        [(seal_key_id, seal_key)] if seal_key is not None else []
+    )
+    for entry in os.environ.get("EWCP_SEAL_KEY_PREVIOUS", "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        kid, sep, key = entry.partition("=")
+        if not sep:
+            raise RuntimeError(
+                "EWCP_SEAL_KEY_PREVIOUS entries must be 'key_id=secret'"
+            )
+        seal_ring.append((kid.strip() or None, key.strip().encode()))
+
+    def _seal_ok(manifest_hash: str, seal: str | None) -> bool | None:
+        """Recompute the HMAC over every configured key — true when any
+        matches (the rotation window keeps retired keys usable);
+        None when no key is configured at all."""
+        if not seal_ring:
+            return None
+        return any(
+            hmac.compare_digest(
+                compute_seal(manifest_hash or "", k) or "",
+                seal or "",
+            )
+            for _, k in seal_ring
+        )
 
     outcomes = OutcomeRegistry()
     outcomes.register(SPEC)
@@ -351,7 +392,7 @@ def create_app(
         outcomes.register(_spec)
     engine = WorkRunEngine(
         ExecutorRegistry(), outcomes=outcomes, store=store,
-        seal_key=seal_key,
+        seal_key=seal_key, seal_key_id=seal_key_id,
     )
 
     # Foundation lane (spec 005): an unmapped intent falls back to the
@@ -373,6 +414,7 @@ def create_app(
         from ewcp.foundation.executor import FoundationAgentExecutor
         from ewcp.foundation.invoke import CapabilityInvoker
         from ewcp.foundation.port import FoundationConfig
+        from ewcp.policy.egress import DataEgressPolicy
         from ewcp.runtime.model_broker import ModelBroker, set_broker
         from ewcp.sandbox.exec_wrapper import ensure_wrapper
 
@@ -407,6 +449,9 @@ def create_app(
         # minting per-WorkRun virtual keys over the gateway. No provider
         # key -> no broker -> the adapter fails closed before any call.
         if llm_key:
+            # Q38/M-EA5: every governed call checks the tenant's
+            # data-egress classification before payload leaves the
+            # runtime — EWCP_TENANT_DATA_CLASS wires the map.
             foundation_broker = ModelBroker(
                 client=GeminiClient(api_key=llm_key),
                 price_per_mtok_usd=Decimal(
@@ -415,6 +460,7 @@ def create_app(
                 cap_usd=Decimal(str(foundation_cfg.budget_usd)),
                 max_output_tokens=foundation_cfg.max_output_tokens,
                 store=store,
+                egress_policy=DataEgressPolicy.from_env(os.environ),
             )
         foundation_executor = FoundationAgentExecutor(
             port=foundation_port,
@@ -469,22 +515,42 @@ def create_app(
             if r.status is TaskStatus.INTERRUPTED:
                 _post_resume_decision(r.workrun_id)
         # scheduler loop: one immediate tick catches up runs missed
-        # while the process was down (catch-up-once policy), then polls
+        # while the process was down (catch-up-once policy), then polls.
+        # The same loop drives the periodic retention sweep (M-EA5):
+        # when schedules are disabled the sweep still runs at its own
+        # cadence — retention is hygiene, not a scheduler feature.
         sched_task: asyncio.Task | None = None
-        if scheduler_poll_s > 0:
+        poll = (
+            scheduler_poll_s
+            if scheduler_poll_s > 0
+            else retention_sweep_s
+        )
+        if poll > 0:
             stop = asyncio.Event()
+            last_sweep = 0.0
 
             async def _sched_loop() -> None:
+                nonlocal last_sweep
                 while not stop.is_set():
-                    try:
-                        # sync sqlite + pipeline work stays off the
-                        # event loop, same as request-dispatched runs
-                        await run_in_threadpool(scheduler.tick)
-                    except Exception:
-                        logger.exception("scheduler tick failed")
+                    if scheduler_poll_s > 0:
+                        try:
+                            # sync sqlite + pipeline work stays off the
+                            # event loop, same as request-dispatched runs
+                            await run_in_threadpool(scheduler.tick)
+                        except Exception:
+                            logger.exception("scheduler tick failed")
+                    if (
+                        retention_sweep_s > 0
+                        and time.time() - last_sweep >= retention_sweep_s
+                    ):
+                        try:
+                            await run_in_threadpool(_sweep_retention)
+                        except Exception:
+                            logger.exception("retention sweep failed")
+                        last_sweep = time.time()
                     try:
                         await asyncio.wait_for(
-                            stop.wait(), timeout=scheduler_poll_s
+                            stop.wait(), timeout=poll
                         )
                     except TimeoutError:
                         pass
@@ -1453,23 +1519,68 @@ def create_app(
         pipeline.analyze()
         return pipeline
 
+    def _thread_dir(tenant: str, wid: str) -> Path | None:
+        """The run's canonical thread workspace dir (its user-data
+        root's parent) — None when the general lane isn't wired."""
+        if foundation_ws_base is None:
+            return None
+        from ewcp.workspace.primitive import Workspace
+
+        return Workspace.for_run(
+            foundation_ws_base, tenant, wid, "_"
+        ).root.parent
+
+    def _sweep_thread_dirs(cutoff: float) -> None:
+        """Orphan/stale thread workspace dirs — the separate job
+        spec 005 §3.1 NOTE calls for. A dir is deletable when its mtime
+        is past cutoff AND its run row is gone or dead; a live run's
+        dir is never touched however old it looks."""
+        if foundation_ws_base is None:
+            return
+        for d in foundation_ws_base.glob("users/*/threads/ewcp-*"):
+            if not d.is_dir():
+                continue
+            try:
+                if d.stat().st_mtime >= cutoff:
+                    continue
+            except OSError:
+                continue
+            try:
+                run = store.load_run(d.name[len("ewcp-"):])
+            except Exception:
+                run = None  # row gone — orphan
+            if run is not None and (
+                run.status.value not in store._SWEEPABLE_STATUSES
+            ):
+                continue
+            try:
+                shutil.rmtree(d)
+            except OSError:
+                continue
+
     def _sweep_retention() -> None:
         """Demo/public instances have no operator to empty the volume —
-        sweep runs past retention so uploads can never fill the disk.
-        Artifacts first, rows second: a removal failure keeps the run
-        deletable on the next sweep instead of orphaning its files."""
+        sweep DEAD runs past retention so uploads can never fill the
+        disk (M-EA5: status-gated — a live run paused on a human
+        question is never swept). Artifacts first, rows second: a
+        removal failure keeps the run deletable on the next sweep
+        instead of orphaning its files."""
         if retention_days < 0:
             return
         cutoff = time.time() - retention_days * 86400
-        for wid, tid in store.stale_runs(cutoff):
+        for wid, tid, tenant in store.sweepable_runs(cutoff):
             try:
                 shutil.rmtree(work_dir / tid)
             except FileNotFoundError:
                 pass
             except OSError:
                 continue
+            tdir = _thread_dir(tenant, wid)
+            if tdir is not None:
+                shutil.rmtree(tdir, ignore_errors=True)
             store.delete_run(wid)
             app.state.pipelines.pop(wid, None)
+        _sweep_thread_dirs(cutoff)
         store.sweep_idempotency_keys(time.time() - idempotency_ttl_s)
 
     @app.get("/outcomes")
@@ -2146,6 +2257,9 @@ def create_app(
         # files first, rows second — if removal fails the run still
         # exists so the delete can be retried (no silent orphans)
         shutil.rmtree(work_dir / run.task.task_id)
+        tdir = _thread_dir(run.task.tenant_id, workrun_id)
+        if tdir is not None:
+            shutil.rmtree(tdir, ignore_errors=True)
         store.delete_run(workrun_id)
         app.state.pipelines.pop(workrun_id, None)
         return Response(status_code=204)
@@ -3056,15 +3170,9 @@ def create_app(
             raise HTTPException(
                 404, f"unknown manifest hash {manifest_hash}"
             )
-        seal_ok: bool | None = None
-        if seal_key is not None:
-            seal_ok = hmac.compare_digest(
-                compute_seal(m.manifest_hash or "", seal_key) or "",
-                m.seal or "",
-            )
         return {
             "manifest": _manifest_view(m),
-            "seal_ok": seal_ok,
+            "seal_ok": _seal_ok(m.manifest_hash, m.seal),
             "workrun_id": m.workrun_id,
         }
 
@@ -3184,18 +3292,12 @@ def create_app(
             hashlib.sha256(canonical).hexdigest()
             == man.get("manifest_hash")
         )
-        # authenticity: the seal is an HMAC over the hash — only this
-        # service's seal key can mint one. When a key is configured a
+        # authenticity: the seal is an HMAC over the hash — only a
+        # configured seal key can mint one (the rotation ring keeps
+        # retired keys usable until removed). When a key is configured a
         # manifest without a valid seal fails closed; without a key
         # (dev) authenticity is unprovable and reported as such
-        seal_ok: bool | None = None
-        if seal_key is not None:
-            expected_seal = compute_seal(
-                man.get("manifest_hash") or "", seal_key
-            )
-            seal_ok = hmac.compare_digest(
-                expected_seal or "", man.get("seal") or ""
-            )
+        seal_ok = _seal_ok(man.get("manifest_hash"), man.get("seal"))
         ok = (
             manifest_ok
             and seal_ok is not False
