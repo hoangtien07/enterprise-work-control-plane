@@ -222,6 +222,9 @@ class SpendEntry:
     tokens: int
     usd: Decimal
     at: float = field(default_factory=time.time)
+    # M-EA3: the WorkRun-scoped virtual key the charge was made under —
+    # empty for entries that predate keyed sessions or bypass the broker
+    virtual_key: str = ""
 
 
 @dataclass(frozen=True)

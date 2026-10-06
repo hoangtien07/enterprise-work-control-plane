@@ -47,7 +47,7 @@ class FakePort:
         self.script = list(script or [])  # list of callables(ws, call)
         self.uploaded: list[Path] = []
 
-    def turn(self, *, thread_id, user_id, message, workspace, model, timeout_s):
+    def turn(self, *, thread_id, user_id, message, workspace, model, timeout_s, virtual_key=None):
         self.calls.append(
             {
                 "thread_id": thread_id,
@@ -56,6 +56,7 @@ class FakePort:
                 "workspace": Path(workspace),
                 "model": model,
                 "timeout_s": timeout_s,
+                "virtual_key": virtual_key,
             }
         )
         call = len(self.calls) - 1
@@ -108,7 +109,7 @@ def _declare_done(ws: Path, deliverables=None):
     )
 
 
-def _mk(tmp_path, port, cfg=None, store=None, caps=None):
+def _mk(tmp_path, port, cfg=None, store=None, caps=None, broker=None):
     store = store or SqliteStore(tmp_path / "s.db")
     work_dir = tmp_path / "work"
     work_dir.mkdir(exist_ok=True)
@@ -121,6 +122,7 @@ def _mk(tmp_path, port, cfg=None, store=None, caps=None):
         workspace_base=ws_base,
         input_root=work_dir,
         capabilities=caps,
+        model_broker=broker,
     )
     registry = ExecutorRegistry()
     registry.register(ExecutionStrategy.FOUNDATION_AGENT, executor)
@@ -453,6 +455,77 @@ class TestLimits:
         assert ("exec", "workspace") in scopes
         assert ("invoke", "capability") in scopes
         assert ("read", "*") in scopes
+
+
+class TestModelGovernance:
+    """M-EA3: the executor mints the run's LLM virtual key before every
+    turn and hands it to the port; when a broker is wired the broker
+    owns spend accounting (no double ledger entry from the turn-level
+    token counter)."""
+
+    def _broker(self, store):
+        from decimal import Decimal
+
+        from ewcp.runtime.model_broker import ModelBroker
+
+        class _Client:
+            def __init__(self):
+                self.calls = []
+
+            def complete(self, model, messages, **kwargs):
+                self.calls.append(kwargs)
+                return {"text": "ok", "usage": {"total_tokens": 1}}
+
+        client = _Client()
+        return ModelBroker(
+            client=client,
+            price_per_mtok_usd=Decimal("0.4"),
+            cap_usd=Decimal("1"),
+            max_output_tokens=16,
+            store=store,
+        ), client
+
+    def test_virtual_key_minted_and_passed_to_turn(self, tmp_path):
+        port = FakePort()
+        store = SqliteStore(tmp_path / "s.db")
+        broker, _ = self._broker(store)
+        store, engine, ws_base, _ = _mk(
+            tmp_path, port, store=store, broker=broker
+        )
+        run = engine.run(_task(tmp_path), ExecutionStrategy.FOUNDATION_AGENT)
+        key = port.calls[0]["virtual_key"]
+        assert isinstance(key, str) and key
+        # the run's key is stable across turns / resumes
+        c = store.load_contract(run.workrun_id)
+        store.save_contract(
+            AcceptanceContract(
+                workrun_id=c.workrun_id,
+                version=c.version,
+                criteria=c.criteria,
+                proposed_by=c.proposed_by,
+                approved_by="hd-1",
+                contract_hash=c.contract_hash,
+            )
+        )
+        engine.resume(run, ExecutionStrategy.FOUNDATION_AGENT)
+        assert port.calls[1]["virtual_key"] == key
+
+    def test_no_broker_passes_none(self, tmp_path):
+        port = FakePort()
+        store, engine, *_ = _mk(tmp_path, port)
+        engine.run(_task(tmp_path), ExecutionStrategy.FOUNDATION_AGENT)
+        assert port.calls[0]["virtual_key"] is None
+
+    def test_broker_wired_skips_turn_level_spend(self, tmp_path):
+        """With a broker, ledger entries are keyed + priced by the
+        gateway path only — a port that never calls it records nothing
+        (and a real port's calls land once, under the virtual key)."""
+        port = FakePort()
+        store = SqliteStore(tmp_path / "s.db")
+        broker, _ = self._broker(store)
+        store, engine, *_ = _mk(tmp_path, port, store=store, broker=broker)
+        run = engine.run(_task(tmp_path), ExecutionStrategy.FOUNDATION_AGENT)
+        assert store.load_ledger(run.workrun_id) == []
 
 
 class TestResume:

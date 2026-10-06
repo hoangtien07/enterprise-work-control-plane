@@ -60,7 +60,11 @@ class BudgetGuard:
         self.reserved_usd = max(Decimal("0"), self.reserved_usd - usd)
 
     def charge(
-        self, usd: Decimal, model: str = "", tokens: int = 0
+        self,
+        usd: Decimal,
+        model: str = "",
+        tokens: int = 0,
+        virtual_key: str = "",
     ) -> SpendEntry:
         if usd < 0:
             raise ValueError("cannot charge a negative amount")
@@ -70,7 +74,11 @@ class BudgetGuard:
             )
         self.spent_usd += usd
         entry = SpendEntry(
-            workrun_id=self.workrun_id, model=model, tokens=tokens, usd=usd
+            workrun_id=self.workrun_id,
+            model=model,
+            tokens=tokens,
+            usd=usd,
+            virtual_key=virtual_key,
         )
         self.ledger.append(entry)
         return entry
@@ -111,6 +119,7 @@ class LLMGateway:
 
     def complete(self, guard: BudgetGuard, model: str,
                  messages: list[dict], max_output_tokens: int | None = None,
+                 virtual_key: str = "",
                  **kwargs: object) -> dict:
         """precheck -> reserve worst-case -> call -> meter -> release.
 
@@ -141,7 +150,12 @@ class LLMGateway:
                     "charge accounting (fail-closed)"
                 )
             usd = Decimal(tokens) * self._price / Decimal("1000")
-            entry = guard.charge(usd, model=model, tokens=int(tokens))
+            entry = guard.charge(
+                usd,
+                model=model,
+                tokens=int(tokens),
+                virtual_key=virtual_key,
+            )
             if self._store is not None:
                 self._store.save_spend(entry)
             return resp

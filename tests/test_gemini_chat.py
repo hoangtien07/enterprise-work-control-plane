@@ -1,0 +1,332 @@
+"""GeminiClient chat surface — tools + thought-signature replay (M-EA3).
+
+The general lane needs full chat semantics over the same generateContent
+REST endpoint: functionCall/functionResponse parts, system instruction,
+tool config, and the thoughtSignature echo Gemini 3.x requires on
+replayed tool calls (same contract langchain_google_genai implements —
+including the DUMMY signature patched into active-loop calls that were
+synthesized without one). Serialization is pinned offline against a
+fake transport; no live API needed.
+"""
+
+from __future__ import annotations
+
+import base64
+
+import httpx
+import pytest
+
+from ewcp.runtime.gemini_client import GeminiClient
+
+B64_SIG = base64.b64encode(b"sig-bytes").decode("ascii")
+
+
+def _client(monkeypatch, response: dict):
+    captured: dict = {}
+
+    class _Resp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return response
+
+    def fake_post(url, *, params, json, timeout):
+        captured["url"] = url
+        captured["params"] = params
+        captured["json"] = json
+        captured["timeout"] = timeout
+        return _Resp()
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    return GeminiClient(api_key="K"), captured
+
+
+def _canned(parts, usage=None, finish="STOP"):
+    return {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": parts},
+                "finishReason": finish,
+            }
+        ],
+        "usageMetadata": (
+            usage
+            if usage is not None
+            else {
+                "promptTokenCount": 10,
+                "candidatesTokenCount": 5,
+                "totalTokenCount": 15,
+            }
+        ),
+    }
+
+
+class TestRequestShape:
+    def test_chat_tools_and_roles(self, monkeypatch):
+        client, cap = _client(monkeypatch, _canned([{"text": "ok"}]))
+        client.complete(
+            model="gemini-3.1-flash-lite",
+            messages=[
+                {"role": "system", "content": "sys prompt"},
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "plan"}],
+                    "tool_calls": [
+                        {
+                            "id": "call_0",
+                            "name": "read_file",
+                            "args": {"path": "x.txt"},
+                            "thought_signature": B64_SIG,
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_0",
+                    "name": "read_file",
+                    "content": "file body",
+                },
+                {"role": "user", "content": "go on"},
+            ],
+            tools=[
+                {
+                    "name": "read_file",
+                    "description": "đọc file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "$schema": "http://x",  # stripped — not a Gemini Schema key
+                    },
+                }
+            ],
+            tool_choice="any",
+            max_output_tokens=64,
+            stop=["END"],
+        )
+        body = cap["json"]
+        assert cap["params"] == {"key": "K"}
+        assert body["systemInstruction"]["parts"][0]["text"] == "sys prompt"
+        contents = body["contents"]
+        assert contents[0] == {
+            "role": "user",
+            "parts": [{"text": "hi"}],
+        }
+        model_turn = contents[1]
+        assert model_turn["role"] == "model"
+        assert {
+            "functionCall": {"name": "read_file", "args": {"path": "x.txt"}},
+            "thoughtSignature": B64_SIG,
+        } in model_turn["parts"]
+        assert {"text": "plan"} in model_turn["parts"]
+        assert contents[2] == {
+            "role": "user",
+            "parts": [
+                {
+                    "functionResponse": {
+                        "name": "read_file",
+                        "response": {"output": "file body"},
+                    }
+                }
+            ],
+        }
+        assert contents[3] == {"role": "user", "parts": [{"text": "go on"}]}
+        assert body["tools"] == [
+            {
+                "functionDeclarations": [
+                    {
+                        "name": "read_file",
+                        "description": "đọc file",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"path": {"type": "string"}},
+                        },
+                    }
+                ]
+            }
+        ]
+        assert body["toolConfig"]["functionCallingConfig"]["mode"] == "ANY"
+        assert body["generationConfig"]["maxOutputTokens"] == 64
+        assert body["generationConfig"]["stopSequences"] == ["END"]
+
+    def test_tool_response_dict_passthrough(self, monkeypatch):
+        """JSON-parseable tool content travels as a dict response — the
+        same shape langchain_google_genai emits."""
+        client, cap = _client(monkeypatch, _canned([{"text": "ok"}]))
+        client.complete(
+            model="gemini-3.1-flash-lite",
+            messages=[
+                {
+                    "role": "tool",
+                    "tool_call_id": "c1",
+                    "name": "t",
+                    "content": '{"rows": 3}',
+                }
+            ],
+        )
+        assert cap["json"]["contents"][0]["parts"][0]["functionResponse"][
+            "response"
+        ] == {"rows": 3}
+
+    def test_missing_signature_patched_with_dummy(self, monkeypatch):
+        """A replayed functionCall inside the active loop without a
+        signature gets the dummy — Gemini 3.x rejects unsigned calls."""
+        client, cap = _client(monkeypatch, _canned([{"text": "ok"}]))
+        client.complete(
+            model="gemini-3.1-flash-lite",
+            messages=[
+                {"role": "user", "content": "work"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "c1", "name": "t", "args": {}},
+                        {"id": "c2", "name": "t2", "args": {}},
+                    ],
+                },
+            ],
+        )
+        fc_parts = [
+            p
+            for p in cap["json"]["contents"][1]["parts"]
+            if "functionCall" in p
+        ]
+        # only the FIRST fc part of the model turn needs the patch
+        assert fc_parts[0]["thoughtSignature"]
+        assert "thoughtSignature" not in fc_parts[1]
+
+    def test_signature_not_patched_outside_active_loop(self, monkeypatch):
+        """History before the current loop keeps what it had — the
+        dummy only covers the active turn's calls."""
+        client, cap = _client(monkeypatch, _canned([{"text": "ok"}]))
+        client.complete(
+            model="gemini-3.1-flash-lite",
+            messages=[
+                {"role": "user", "content": "first"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "c1", "name": "t", "args": {}}],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "c1",
+                    "name": "t",
+                    "content": "r",
+                },
+                {"role": "user", "content": "second"},
+            ],
+        )
+        model_parts = cap["json"]["contents"][1]["parts"]
+        assert "thoughtSignature" not in model_parts[0]
+
+    def test_named_tool_choice_maps_allowed_names(self, monkeypatch):
+        client, cap = _client(monkeypatch, _canned([{"text": "ok"}]))
+        client.complete(
+            model="m",
+            messages=[{"role": "user", "content": "x"}],
+            tools=[{"name": "a", "description": "", "parameters": {}}],
+            tool_choice={"type": "function", "function": {"name": "a"}},
+        )
+        fcc = cap["json"]["toolConfig"]["functionCallingConfig"]
+        assert fcc["mode"] == "ANY"
+        assert fcc["allowedFunctionNames"] == ["a"]
+
+    def test_thinking_blocks_echo_as_thought_parts(self, monkeypatch):
+        client, cap = _client(monkeypatch, _canned([{"text": "ok"}]))
+        client.complete(
+            model="m",
+            messages=[
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "thinking",
+                            "thinking": "suy nghĩ",
+                            "signature": B64_SIG,
+                        },
+                        {"type": "text", "text": "answer"},
+                    ],
+                },
+            ],
+        )
+        parts = cap["json"]["contents"][0]["parts"]
+        assert {
+            "text": "suy nghĩ",
+            "thought": True,
+            "thoughtSignature": B64_SIG,
+        } in parts
+        assert {"text": "answer"} in parts
+
+
+class TestResponseShape:
+    def test_normalizes_blocks_tool_calls_usage(self, monkeypatch):
+        client, _ = _client(
+            monkeypatch,
+            _canned(
+                [
+                    {"text": "mình sẽ đọc file"},
+                    {
+                        "functionCall": {"name": "read_file", "args": {"p": 1}},
+                        "thoughtSignature": B64_SIG,
+                    },
+                    {"text": "suy nghĩ", "thought": True, "thoughtSignature": B64_SIG},
+                ],
+                usage={
+                    "promptTokenCount": 12,
+                    "candidatesTokenCount": 8,
+                    "totalTokenCount": 20,
+                },
+            ),
+        )
+        resp = client.complete(
+            model="m", messages=[{"role": "user", "content": "hi"}]
+        )
+        assert resp["text"] == "mình sẽ đọc file"
+        assert resp["tool_calls"] == [
+            {
+                "id": "call_0",
+                "name": "read_file",
+                "args": {"p": 1},
+                "thought_signature": B64_SIG,
+            }
+        ]
+        assert {
+            "type": "thinking",
+            "thinking": "suy nghĩ",
+            "signature": B64_SIG,
+        } in resp["blocks"]
+        assert {"type": "text", "text": "mình sẽ đọc file"} in resp["blocks"]
+        assert resp["usage"] == {
+            "prompt_tokens": 12,
+            "completion_tokens": 8,
+            "total_tokens": 20,
+        }
+        assert resp["finish_reason"] == "STOP"
+
+    def test_missing_usage_surfaces_none(self, monkeypatch):
+        """No usageMetadata -> total_tokens None — the gateway's
+        deny-on-missing-usage rule decides, never a blind charge."""
+        client, _ = _client(
+            monkeypatch, _canned([{"text": "x"}], usage={})
+        )
+        resp = client.complete(
+            model="m", messages=[{"role": "user", "content": "hi"}]
+        )
+        assert resp["usage"]["total_tokens"] is None
+
+    def test_text_only_call_keeps_router_shape(self, monkeypatch):
+        """The router's simple call still works unchanged."""
+        client, cap = _client(monkeypatch, _canned([{"text": "route"}]))
+        resp = client.complete(
+            model="gemini-3.5-flash",
+            messages=[{"role": "user", "content": "phân loại"}],
+            json_mode=True,
+            max_output_tokens=1024,
+        )
+        assert resp["text"] == "route"
+        body = cap["json"]
+        assert body["generationConfig"]["responseMimeType"] == (
+            "application/json"
+        )

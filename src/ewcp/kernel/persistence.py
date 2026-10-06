@@ -86,7 +86,8 @@ CREATE TABLE IF NOT EXISTS ledger (
     model TEXT NOT NULL,
     tokens INTEGER NOT NULL,
     usd TEXT NOT NULL,
-    at REAL NOT NULL
+    at REAL NOT NULL,
+    virtual_key TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS decisions (
     decision_id TEXT PRIMARY KEY,
@@ -340,6 +341,16 @@ class SqliteStore:
                 self._conn.execute(
                     f"ALTER TABLE attempts ADD COLUMN {col} TEXT"
                 )
+        # migration: ledger.virtual_key — M-EA3 keyed spend; rows that
+        # predate per-WorkRun virtual keys carry the empty default
+        ledger_cols = {
+            r[1] for r in self._conn.execute("PRAGMA table_info(ledger)")
+        }
+        if "virtual_key" not in ledger_cols:
+            self._conn.execute(
+                "ALTER TABLE ledger"
+                " ADD COLUMN virtual_key TEXT NOT NULL DEFAULT ''"
+            )
         self._lock = threading.Lock()
 
     def close(self) -> None:
@@ -656,9 +667,17 @@ class SqliteStore:
     def save_spend(self, entry: SpendEntry) -> None:
         with self._lock, self._conn:
             self._conn.execute(
-                "INSERT INTO ledger (workrun_id, model, tokens, usd, at)"
-                " VALUES (?,?,?,?,?)",
-                (entry.workrun_id, entry.model, entry.tokens, str(entry.usd), entry.at),
+                "INSERT INTO ledger"
+                " (workrun_id, model, tokens, usd, at, virtual_key)"
+                " VALUES (?,?,?,?,?,?)",
+                (
+                    entry.workrun_id,
+                    entry.model,
+                    entry.tokens,
+                    str(entry.usd),
+                    entry.at,
+                    entry.virtual_key,
+                ),
             )
 
     def load_ledger(self, workrun_id: str) -> list[SpendEntry]:
@@ -669,10 +688,11 @@ class SqliteStore:
                 tokens=tokens,
                 usd=Decimal(usd),
                 at=at,
+                virtual_key=virtual_key,
             )
-            for wr, model, tokens, usd, at in self._conn.execute(
-                "SELECT workrun_id, model, tokens, usd, at FROM ledger"
-                " WHERE workrun_id=? ORDER BY id",
+            for wr, model, tokens, usd, at, virtual_key in self._conn.execute(
+                "SELECT workrun_id, model, tokens, usd, at, virtual_key"
+                " FROM ledger WHERE workrun_id=? ORDER BY id",
                 (workrun_id,),
             )
         ]

@@ -109,6 +109,27 @@ def test_ledger_recoverable(tmp_path):
     assert ledger[0].tokens == 100
 
 
+def test_ledger_virtual_key_roundtrip(tmp_path):
+    """M-EA3: spend charged under a WorkRun virtual key keeps the key in
+    the ledger — the audit trail binds a call to its minted session."""
+    store = _store(tmp_path)
+    store.save_spend(
+        SpendEntry(
+            workrun_id="wr-1",
+            model="m",
+            tokens=10,
+            usd=Decimal("0.001"),
+            virtual_key="vk-abc",
+        )
+    )
+    store.save_spend(
+        SpendEntry(workrun_id="wr-1", model="m", tokens=5, usd=Decimal("0"))
+    )
+    ledger = store.load_ledger("wr-1")
+    assert ledger[0].virtual_key == "vk-abc"
+    assert ledger[1].virtual_key == ""  # legacy rows default empty
+
+
 def test_tenant_partition(tmp_path):
     store = _store(tmp_path)
     engine = _engine(store)
