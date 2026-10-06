@@ -306,6 +306,12 @@ class SqliteStore:
             self._conn.execute(
                 "ALTER TABLE manifests ADD COLUMN deliverables_json TEXT"
             )
+        # migration: manifests.key_id — which seal key produced the HMAC
+        # (rotation bookkeeping; advisory only, NULL for older seals)
+        if "key_id" not in manifest_cols:
+            self._conn.execute(
+                "ALTER TABLE manifests ADD COLUMN key_id TEXT"
+            )
         # migration: workruns.created_at — first-persist time, the bucket
         # key for metrics windows (updated_at tracks activity instead).
         # Existing rows backfill from updated_at.
@@ -623,22 +629,23 @@ class SqliteStore:
             self._conn.execute(
                 "INSERT OR REPLACE INTO manifests"
                 " (workrun_id, checks_json, manifest_hash, seal,"
-                "  deliverables_json)"
-                " VALUES (?,?,?,?,?)",
+                "  deliverables_json, key_id)"
+                " VALUES (?,?,?,?,?,?)",
                 (
                     manifest.workrun_id,
                     _checks_to_json(manifest.checks),
                     manifest.manifest_hash,
                     manifest.seal,
                     json.dumps(list(manifest.deliverables)),
+                    manifest.key_id,
                 ),
             )
 
     def load_manifest(self, workrun_id: str) -> VerificationManifest:
         with self._lock:
             row = self._conn.execute(
-                "SELECT checks_json, manifest_hash, seal, deliverables_json"
-                " FROM manifests WHERE workrun_id=?",
+                "SELECT checks_json, manifest_hash, seal, deliverables_json,"
+                " key_id FROM manifests WHERE workrun_id=?",
                 (workrun_id,),
             ).fetchone()
         if row is None:
@@ -648,6 +655,7 @@ class SqliteStore:
             checks=_checks_from_json(row[0]),
             manifest_hash=row[1],
             seal=row[2],
+            key_id=row[4],
             deliverables=tuple(json.loads(row[3] or "[]")),
         )
 
@@ -660,7 +668,8 @@ class SqliteStore:
         with self._lock:
             row = self._conn.execute(
                 "SELECT workrun_id, checks_json, manifest_hash, seal,"
-                " deliverables_json FROM manifests WHERE manifest_hash=?",
+                " deliverables_json, key_id FROM manifests"
+                " WHERE manifest_hash=?",
                 (manifest_hash,),
             ).fetchone()
         if row is None:
@@ -670,6 +679,7 @@ class SqliteStore:
             checks=_checks_from_json(row[1]),
             manifest_hash=row[2],
             seal=row[3],
+            key_id=row[5],
             deliverables=tuple(json.loads(row[4] or "[]")),
         )
 

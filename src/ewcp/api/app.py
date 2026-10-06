@@ -163,6 +163,7 @@ def _manifest_view(m: VerificationManifest) -> dict:
         "workrun_id": m.workrun_id,
         "manifest_hash": m.manifest_hash,
         "seal": m.seal,
+        "key_id": m.key_id,
         "deliverables": [dict(d) for d in m.deliverables],
         "checks": [
             {
@@ -339,6 +340,38 @@ def create_app(
             "require_auth is set but EWCP_SEAL_KEY is missing"
         )
     seal_key = seal_key_raw.encode() if seal_key_raw else None
+    # rotation bookkeeping (M-EA5): EWCP_SEAL_KEY_ID names the current
+    # signing key on new manifests; EWCP_SEAL_KEY_PREVIOUS keeps retired
+    # keys in a verify-only ring — "kid=secret,kid2=secret2". See
+    # docs/ops/SEAL_KEY_ROTATION.md.
+    seal_key_id = os.environ.get("EWCP_SEAL_KEY_ID", "").strip() or None
+    seal_ring: list[tuple[str | None, bytes]] = (
+        [(seal_key_id, seal_key)] if seal_key is not None else []
+    )
+    for entry in os.environ.get("EWCP_SEAL_KEY_PREVIOUS", "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        kid, sep, key = entry.partition("=")
+        if not sep:
+            raise RuntimeError(
+                "EWCP_SEAL_KEY_PREVIOUS entries must be 'key_id=secret'"
+            )
+        seal_ring.append((kid.strip() or None, key.strip().encode()))
+
+    def _seal_ok(manifest_hash: str, seal: str | None) -> bool | None:
+        """Recompute the HMAC over every configured key — true when any
+        matches (the rotation window keeps retired keys usable);
+        None when no key is configured at all."""
+        if not seal_ring:
+            return None
+        return any(
+            hmac.compare_digest(
+                compute_seal(manifest_hash or "", k) or "",
+                seal or "",
+            )
+            for _, k in seal_ring
+        )
 
     outcomes = OutcomeRegistry()
     outcomes.register(SPEC)
@@ -351,7 +384,7 @@ def create_app(
         outcomes.register(_spec)
     engine = WorkRunEngine(
         ExecutorRegistry(), outcomes=outcomes, store=store,
-        seal_key=seal_key,
+        seal_key=seal_key, seal_key_id=seal_key_id,
     )
 
     # Foundation lane (spec 005): an unmapped intent falls back to the
@@ -3056,15 +3089,9 @@ def create_app(
             raise HTTPException(
                 404, f"unknown manifest hash {manifest_hash}"
             )
-        seal_ok: bool | None = None
-        if seal_key is not None:
-            seal_ok = hmac.compare_digest(
-                compute_seal(m.manifest_hash or "", seal_key) or "",
-                m.seal or "",
-            )
         return {
             "manifest": _manifest_view(m),
-            "seal_ok": seal_ok,
+            "seal_ok": _seal_ok(m.manifest_hash, m.seal),
             "workrun_id": m.workrun_id,
         }
 
@@ -3184,18 +3211,12 @@ def create_app(
             hashlib.sha256(canonical).hexdigest()
             == man.get("manifest_hash")
         )
-        # authenticity: the seal is an HMAC over the hash — only this
-        # service's seal key can mint one. When a key is configured a
+        # authenticity: the seal is an HMAC over the hash — only a
+        # configured seal key can mint one (the rotation ring keeps
+        # retired keys usable until removed). When a key is configured a
         # manifest without a valid seal fails closed; without a key
         # (dev) authenticity is unprovable and reported as such
-        seal_ok: bool | None = None
-        if seal_key is not None:
-            expected_seal = compute_seal(
-                man.get("manifest_hash") or "", seal_key
-            )
-            seal_ok = hmac.compare_digest(
-                expected_seal or "", man.get("seal") or ""
-            )
+        seal_ok = _seal_ok(man.get("manifest_hash"), man.get("seal"))
         ok = (
             manifest_ok
             and seal_ok is not False

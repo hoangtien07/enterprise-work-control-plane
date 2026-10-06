@@ -67,6 +67,12 @@ class VerificationManifest:
     checks: tuple[StateCheck, ...]
     manifest_hash: str
     seal: str | None = None
+    # which seal key produced `seal` — rotation bookkeeping only
+    # (M-EA5): advisory header metadata, deliberately NOT covered by
+    # manifest_hash and NOT bound into the seal input, so manifests
+    # sealed before key ids existed verify identically. See
+    # docs/ops/SEAL_KEY_ROTATION.md.
+    key_id: str | None = None
     # declared output digests (deliverable_id/kind/sha256) — the manifest
     # is the binding record for what the run produced, so these are part
     # of manifest_hash: substituting an artifact in an evidence export
@@ -80,6 +86,7 @@ class VerificationManifest:
         checks: list[StateCheck],
         deliverables: tuple = (),
         seal_key: bytes | None = None,
+        seal_key_id: str | None = None,
     ) -> "VerificationManifest":
         """Build the manifest; raise VerificationFailed if empty or any check
         failed — a verified claim requires measured evidence, and a failing
@@ -119,6 +126,8 @@ class VerificationManifest:
             checks=tuple(checks),
             manifest_hash=m_hash,
             seal=compute_seal(m_hash, seal_key),
+            # an unsigned manifest cannot claim a signing key
+            key_id=seal_key_id if seal_key is not None else None,
             deliverables=tuple(dels),
         )
 
