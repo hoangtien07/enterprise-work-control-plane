@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import re
 import zipfile
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -34,6 +35,12 @@ from ewcp.kernel.evidence import CheckResult, StateCheck
 from ewcp.kernel.models import DecisionStatus, TaskStatus, WorkRun
 
 _Verdict = tuple[CheckResult, str, str | None]
+
+# Intake stages uploads under ordinal slot names `NNNN-<name>`
+# (api/app.py `_collect_uploads`); a contract names the file, not the
+# slot index — `uploads/x.csv` resolves to `uploads/0000-x.csv` (W1 t5:
+# a contract's file_exists on the bare name used to wedge the seal).
+_ORDINAL_PREFIX = re.compile(r"^\d+-")
 
 
 @dataclass(frozen=True)
@@ -62,7 +69,26 @@ def _resolve(params: dict, ctx: ContractEvalContext) -> Path:
     # tolerate "outputs/x" spelling under the outputs base
     if isinstance(rel, str) and rel.startswith("outputs/"):
         rel = rel[len("outputs/"):]
-    return ctx.workspace.resolve(rel, under=under)
+    p = ctx.workspace.resolve(rel, under=under)
+    if base == "uploads" and not p.exists() and p.parent.is_dir():
+        # exact name missed — fall back to the unique ordinal-prefixed
+        # sibling (`NNNN-<name>`); several matches are ambiguous and
+        # fail closed, never a silent pick
+        matches = sorted(
+            q
+            for q in p.parent.iterdir()
+            if q.is_file()
+            and _ORDINAL_PREFIX.match(q.name)
+            and q.name.split("-", 1)[1] == p.name
+        )
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise KernelError(
+                f"ambiguous uploads path {rel!r}: "
+                f"{len(matches)} prefixed matches"
+            )
+    return p
 
 
 def _rows(path: Path, sheet: str | None) -> list[list[Any]]:

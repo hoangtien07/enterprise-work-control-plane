@@ -255,7 +255,11 @@ class GeminiClient:
             try:
                 resp = httpx.post(
                     _ENDPOINT.format(model=model),
-                    params={"key": self._key},
+                    # the key rides a header, never `?key=` on the URL —
+                    # httpx error messages (and request logging) embed
+                    # the URL, so a query-param key lands in every
+                    # traceback (W1 §3.5: API key leaked into run logs)
+                    headers={"x-goog-api-key": self._key},
                     json=body,
                     timeout=self._timeout,
                 )

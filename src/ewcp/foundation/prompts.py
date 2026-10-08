@@ -56,7 +56,12 @@ KHÔNG ghi đè `ewcp/contract.json` hay `ewcp/catalog.json` — kernel sở h�
 
 def state_projection(state: "TaskState", max_lines: int = 60) -> str:
     """Compact TaskState render for the next turn's prompt."""
-    if state.goal is None and not state.plan and not state.facts:
+    if (
+        state.goal is None
+        and not state.plan
+        and not state.facts
+        and not state.warnings
+    ):
         return ""
     lines: list[str] = []
     if state.goal:
@@ -81,6 +86,15 @@ def state_projection(state: "TaskState", max_lines: int = 60) -> str:
         lines.append(f"  Câu hỏi mở: {q}")
     for b in state.blockers[:5]:
         lines.append(f"  ⚠ Blocker: {b}")
+    if state.warnings:
+        # W1 §3.3: dropped/malformed state.json fields must echo back —
+        # a silent drop leaves the agent re-writing the same bad shape
+        lines.append(
+            "⚠ state.json: kernel đã bỏ qua các field sai dạng "
+            "(sửa lại cho đúng schema):"
+        )
+        for w in state.warnings[:5]:
+            lines.append(f"  - {w}")
     return "\n".join(lines[:max_lines])
 
 

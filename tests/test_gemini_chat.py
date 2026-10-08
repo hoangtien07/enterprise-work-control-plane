@@ -31,9 +31,10 @@ def _client(monkeypatch, response: dict):
         def json(self):
             return response
 
-    def fake_post(url, *, params, json, timeout):
+    def fake_post(url, *, json, timeout, params=None, headers=None):
         captured["url"] = url
         captured["params"] = params
+        captured["headers"] = headers
         captured["json"] = json
         captured["timeout"] = timeout
         return _Resp()
@@ -106,7 +107,10 @@ class TestRequestShape:
             stop=["END"],
         )
         body = cap["json"]
-        assert cap["params"] == {"key": "K"}
+        # the key rides the x-goog-api-key header — never the URL, so a
+        # logged request line / httpx error can never leak it
+        assert cap["headers"]["x-goog-api-key"] == "K"
+        assert "key" not in (cap["params"] or {})
         assert body["systemInstruction"]["parts"][0]["text"] == "sys prompt"
         contents = body["contents"]
         assert contents[0] == {
@@ -286,7 +290,7 @@ class TestTransientRetry:
             def __init__(self, status):
                 self.status_code = status
 
-        def fake_post(url, *, params, json, timeout):
+        def fake_post(url, *, json, timeout, params=None, headers=None):
             calls["n"] += 1
             failure = failures.pop(0) if failures else None
             if failure == "timeout":
@@ -338,6 +342,57 @@ class TestTransientRetry:
                 model="m", messages=[{"role": "user", "content": "hi"}]
             )
         assert calls["n"] == 1  # 4xx (non-429) never retried
+
+
+class TestKeyNeverLeaks:
+    """W1 §3.5: an HTTP error must not put the API key into logs —
+    httpx error messages embed the request URL, so the key must ride
+    a header, never a `?key=` query param."""
+
+    def _raising_post(self, monkeypatch, captured):
+        def fake_post(url, *, json, timeout, params=None, headers=None):
+            # build the request the way httpx would — the URL it prints
+            # in error messages is exactly this
+            req = httpx.Request(
+                "POST", url, params=params, headers=headers
+            )
+            captured["request"] = req
+            resp = httpx.Response(503, request=req)
+            raise httpx.HTTPStatusError(
+                "boom", request=req, response=resp
+            )
+
+        monkeypatch.setattr(httpx, "post", fake_post)
+        monkeypatch.setattr(
+            "ewcp.runtime.gemini_client.time.sleep", lambda s: None
+        )
+
+    def test_url_carries_no_key(self, monkeypatch):
+        captured: dict = {}
+        self._raising_post(monkeypatch, captured)
+        with pytest.raises(httpx.HTTPStatusError):
+            GeminiClient(api_key="SECRETKEY123").complete(
+                model="m", messages=[{"role": "user", "content": "hi"}]
+            )
+        assert "SECRETKEY123" not in str(captured["request"].url)
+        assert "key" not in (captured["request"].url.params or {})
+        assert (
+            captured["request"].headers.get("x-goog-api-key")
+            == "SECRETKEY123"
+        )
+
+    def test_error_message_carries_no_key(self, monkeypatch):
+        captured: dict = {}
+        self._raising_post(monkeypatch, captured)
+        try:
+            GeminiClient(api_key="SECRETKEY123").complete(
+                model="m", messages=[{"role": "user", "content": "hi"}]
+            )
+        except httpx.HTTPStatusError as exc:
+            assert "SECRETKEY123" not in str(exc)
+            assert "SECRETKEY123" not in str(exc.request.url)
+        else:  # pragma: no cover - test must raise
+            raise AssertionError("expected HTTPStatusError")
 
 
 class TestResponseShape:
