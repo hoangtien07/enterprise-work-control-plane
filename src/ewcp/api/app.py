@@ -8,6 +8,7 @@ Endpoints:
   GET    /workruns/{id}/deliverables/{did}  download a produced artifact
   POST   /workruns/{id}/decisions    human approval -> close -> manifest
   GET    /metrics/summary            P1.5 telemetry: involvement x in-lane
+  GET    /metrics/cost-per-accepted-outcome  North-Star $/accepted (§11/§16)
   GET    /workruns/{id}/manifest     sealed manifest once VERIFIED
   GET    /workruns/{id}/evidence     evidence export (manifest + digests)
   GET    /workruns/{id}/evidence.zip evidence + deliverables as one zip
@@ -1904,6 +1905,112 @@ def create_app(
                 if involvement is not None and in_lane is not None
                 else None
             ),
+        }
+
+    @app.get("/metrics/cost-per-accepted-outcome")
+    def cost_per_accepted_outcome(
+        request: Request,
+        days: int = Query(30, ge=1, le=365),
+        tenant_id: str | None = None,
+    ):
+        """North-Star $/accepted-outcome (spec §11/§16; glossary
+        "$/verified-outcome") — every $ the tenant burns inside the
+        window amortized over the runs that sealed VERIFIED in it.
+
+        - accepted_outcomes: distinct runs with an 'outcome' metric
+          event (resolution='accepted') in the window — emitted once
+          per seal by save_run_accepted (event ts = accepted_at).
+        - total_usd: every ledger entry with at >= since across ALL
+          the tenant's runs — failed/cancelled/abandoned spend is real
+          cost and stays in the numerator (that's what "cost per
+          accepted" amortizes).
+        - productive_usd: the subset of total_usd spent by accepted
+          runs — same window rule, so productive_usd <= total_usd
+          always. unproductive_usd = the rest (failed/open work).
+        - cost_per_accepted_outcome = total_usd / accepted_outcomes;
+          productive_cost_per_accepted = productive_usd / accepted.
+
+        Edge (documented): a run created before the window and sealed
+        inside it counts its acceptance but only its in-window spend —
+        windowed cost, not lifetime cost. Tenant-scoped like every
+        other read; pinned by tests/test_cost_per_accepted_outcome.py.
+        """
+        tenant = _auth_tenant(request) or tenant_id
+        if not tenant:
+            raise HTTPException(
+                422, "tenant_id required when no api keys are configured"
+            )
+        now = time.time()
+        since = now - days * 86400
+
+        accepted: dict[str, dict] = {}
+        for e in store.list_metric_events(
+            tenant, kind="outcome", since_ts=since
+        ):
+            # read-side dedup on top of the write-side guarantee — the
+            # denominator is a set of runs, not a count of rows
+            if e["resolution"] == "accepted" and e["workrun_id"]:
+                accepted.setdefault(e["workrun_id"], e)
+
+        total_usd = Decimal(0)
+        per_run: dict[str, Decimal] = {}
+        by_type: dict[str, dict] = {}
+
+        def _bucket(outcome_type):
+            return by_type.setdefault(
+                outcome_type or "(none)",
+                {
+                    "accepted": 0,
+                    "productive_usd": Decimal(0),
+                    "total_usd": Decimal(0),
+                },
+            )
+
+        for row in store.spend_since(tenant, since):
+            usd = Decimal(row["usd"])
+            total_usd += usd
+            per_run[row["workrun_id"]] = (
+                per_run.get(row["workrun_id"], Decimal(0)) + usd
+            )
+            _bucket(row["outcome_type"])["total_usd"] += usd
+
+        productive_usd = Decimal(0)
+        for wid, e in accepted.items():
+            run_usd = per_run.get(wid, Decimal(0))
+            productive_usd += run_usd
+            b = _bucket(e["outcome"])
+            b["accepted"] += 1
+            b["productive_usd"] += run_usd
+
+        n = len(accepted)
+        return {
+            "tenant_id": tenant,
+            "window_days": days,
+            "generated_at": now,
+            "since_ts": since,
+            "accepted_outcomes": n,
+            "total_usd": float(total_usd),
+            "productive_usd": float(productive_usd),
+            "unproductive_usd": float(total_usd - productive_usd),
+            "cost_per_accepted_outcome": (
+                float(total_usd / n) if n else None
+            ),
+            "productive_cost_per_accepted": (
+                float(productive_usd / n) if n else None
+            ),
+            "by_outcome_type": {
+                t: {
+                    "accepted": b["accepted"],
+                    "productive_usd": float(b["productive_usd"]),
+                    "total_usd": float(b["total_usd"]),
+                    "cost_per_accepted_outcome": (
+                        float(b["total_usd"] / b["accepted"])
+                        if b["accepted"]
+                        else None
+                    ),
+                }
+                for t, b in sorted(by_type.items())
+            },
         }
 
     @app.get("/workruns/{workrun_id}/deliverables/{deliverable_id}")

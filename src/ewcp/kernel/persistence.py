@@ -368,6 +368,48 @@ class SqliteStore:
         with self._lock, self._conn:
             self._save_run_rows(run)
 
+    def save_run_accepted(
+        self, run: WorkRun, detail: dict | None = None
+    ) -> None:
+        """Seal commit: the run's VERIFIED row and its accepted-outcome
+        metric event land in ONE transaction — the North-Star
+        denominator can never drift from the status it counts (a crash
+        between separate commits would leave a sealed run the metric
+        stream missed, or an acceptance row on an unsealed run).
+        Idempotent on workrun_id: a replayed seal write (resume,
+        double-persist) never double-counts. Spend fields are summed
+        from the ledger inside the same tx — the ledger is the $ truth
+        (invariant 7), never caller-supplied numbers."""
+        with self._lock, self._conn:
+            self._save_run_rows(run)
+            exists = self._conn.execute(
+                "SELECT 1 FROM metric_events"
+                " WHERE tenant_id=? AND kind='outcome'"
+                " AND resolution='accepted' AND workrun_id=?",
+                (run.task.tenant_id, run.workrun_id),
+            ).fetchone()
+            if exists is not None:
+                return
+            ledger_rows = self._conn.execute(
+                "SELECT usd, tokens FROM ledger WHERE workrun_id=?",
+                (run.workrun_id,),
+            ).fetchall()
+            self._insert_metric_event(
+                run.task.tenant_id,
+                "outcome",
+                outcome=run.task.outcome_type,
+                workrun_id=run.workrun_id,
+                resolution="accepted",
+                detail={
+                    "usd": float(
+                        sum(Decimal(u) for u, _ in ledger_rows)
+                    ),
+                    "tokens": sum(t for _, t in ledger_rows),
+                    "calls": len(ledger_rows),
+                    **(detail or {}),
+                },
+            )
+
     def _save_run_rows(self, run: WorkRun) -> None:
         """save_run without the lock/tx wrapper — for callers already
         inside `with self._lock, self._conn` composing one transaction."""
@@ -886,6 +928,12 @@ class SqliteStore:
     #        "run"     — run resolution: "sealed_approved" | "rejected"
     #                   | "resubmit" | "failed" ("abandoned" is an
     #                   age-derived state, also read-computed).
+    #        "outcome" — North-Star denominator (spec §11/§16):
+    #                   resolution "accepted" = run sealed VERIFIED,
+    #                   written by save_run_accepted in the seal's own
+    #                   transaction (idempotent per workrun_id). ts is
+    #                   accepted_at; detail carries ledger-derived
+    #                   {usd, tokens, calls, lane}.
     # Rows carry hashes/ids only — intent text never lands here (PII).
 
     def _insert_metric_event(
@@ -1123,6 +1171,34 @@ class SqliteStore:
                 " ORDER BY created_at",
                 (tenant_id, since_ts),
             ).fetchall()
+
+    def spend_since(
+        self, tenant_id: str, since_ts: float
+    ) -> list[dict]:
+        """Ledger rows for the tenant's runs with entry time inside the
+        window — the $ numerator for /metrics/cost-per-accepted-outcome.
+        The ledger has no tenant column; the workruns join scopes the
+        partition (and drops spend of deleted runs, since delete_run
+        removes both sides). `usd` stays a Decimal string — callers
+        sum in Decimal; money never goes through REAL."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT l.workrun_id, w.task_json, l.usd, l.tokens, l.at"
+                " FROM ledger l"
+                " JOIN workruns w ON w.workrun_id = l.workrun_id"
+                " WHERE w.tenant_id=? AND l.at>=? ORDER BY l.at",
+                (tenant_id, since_ts),
+            ).fetchall()
+        return [
+            {
+                "workrun_id": wid,
+                "outcome_type": json.loads(task_json).get("outcome_type"),
+                "usd": usd,
+                "tokens": tokens,
+                "at": at,
+            }
+            for wid, task_json, usd, tokens, at in rows
+        ]
 
     def delete_run(self, workrun_id: str) -> None:
         """Remove a run and every dependent row (retention/delete).
