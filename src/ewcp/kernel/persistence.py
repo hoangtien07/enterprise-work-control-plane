@@ -421,6 +421,9 @@ class SqliteStore:
                 " WHERE kind='outcome' AND resolution='accepted'"
                 " AND detail_json LIKE '%\"calls\"%'"
             )
+            # sqlite3 defers a write txn until commit — without this the
+            # lock is held until close() and the rename rolls back.
+            self._conn.commit()
         self._lock = threading.Lock()
 
     def close(self) -> None:
@@ -491,7 +494,6 @@ class SqliteStore:
         *,
         actor: str,
         via: str,
-        note: str | None = None,
     ) -> dict:
         """Acceptance event — a VERIFIED run's outcome accepted by a
         user or an automated policy. Emits resolution='accepted' (ts =
@@ -515,8 +517,6 @@ class SqliteStore:
                 return {"accepted_at": row[0], "replay": True}
             ts = time.time()
             detail = {"actor": actor, "via": via}
-            if note:
-                detail["note"] = note
             self._insert_metric_event(
                 run.task.tenant_id,
                 "outcome",
