@@ -329,6 +329,48 @@ class FoundationAgentExecutor:
         # validated ask still wins over the error; only an error with
         # nothing actionable fails.
         if result.stop_reason.startswith("error") and not asked:
+            text_reply = (result.final_text or "").strip()
+            if phase == "execute" and text_reply:
+                # W1 §3.1: the agent ended its turn in prose instead of
+                # writing a declare_done envelope — treat the text as a
+                # soft completion signal (transport lenience). A declared
+                # blocker still asks the human; otherwise harvest every
+                # outputs/ file it produced and go CANDIDATE — the seal
+                # gate (measured checks) still decides correctness.
+                fresh = ws.read_state()  # state written THIS turn counts
+                if fresh.blockers:
+                    self._save(
+                        HumanDecision(
+                            workrun_id=wid,
+                            kind="missing_input",
+                            prompt="Cần bổ sung: "
+                            + "; ".join(fresh.blockers[:3]),
+                            options=("provided",),
+                        )
+                    )
+                    return TaskStatus.AWAITING_INPUT
+                declared = [
+                    {
+                        "path": str(p.relative_to(ws.outputs)),
+                        "kind": "auto",
+                    }
+                    for p in sorted(ws.outputs.rglob("*"))
+                    if p.is_file()
+                ]
+                try:
+                    out_dir = (
+                        self._input_root / task.task_id / "out" / wid
+                    )
+                    dels = ws.harvest_outputs(
+                        declared, out_dir, seq=ctx.seq
+                    )
+                except KernelError:
+                    dels = []
+                gen["completion_signal"] = "text_reply"
+                gen["turn_error"] = result.stop_reason
+                gen["completion_note"] = text_reply[:400]
+                complete(deliverables=tuple(dels))
+                return TaskStatus.CANDIDATE_COMPLETE
             raise KernelError(
                 f"turn error: {result.final_text or result.stop_reason}"
             )

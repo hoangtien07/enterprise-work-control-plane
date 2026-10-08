@@ -117,6 +117,74 @@ class TestFileExists:
         # fail closed if a crafted contract sneaks past
         assert c.result is CheckResult.FAIL
 
+    def test_uploads_prefixed_intake_name_resolves(self, tmp_path):
+        """W1 t5: intake stages uploads as `NNNN-<name>` but a contract
+        proposes `file_exists(uploads/<name>)` — resolution must match
+        the ordinal-prefixed slot name, not wedge the seal gate."""
+        ws = _ws(tmp_path)
+        (ws.uploads / "0000-ghi_chu_hop.txt").write_text("nội dung họp")
+        c = _evaluate_one(
+            ws,
+            _crit(
+                "c1",
+                "file_exists",
+                {"path": "ghi_chu_hop.txt", "base": "uploads"},
+            ),
+        )
+        assert c.result is CheckResult.PASS, c.detail
+
+    def test_uploads_exact_match_wins_over_prefixed(self, tmp_path):
+        """A file stored under the exact contract name always wins —
+        the prefix fallback never shadows it."""
+        ws = _ws(tmp_path)
+        (ws.uploads / "f.txt").write_text("exact")
+        (ws.uploads / "0000-f.txt").write_text("prefixed copy")
+        c = _evaluate_one(
+            ws,
+            _crit(
+                "c1", "file_exists", {"path": "f.txt", "base": "uploads"}
+            ),
+        )
+        assert c.result is CheckResult.PASS
+        import hashlib
+
+        assert c.evidence_hash == hashlib.sha256(b"exact").hexdigest()
+
+    def test_uploads_ambiguous_prefixed_names_fail(self, tmp_path):
+        """Two prefixed slots carrying the same basename are ambiguous —
+        fail-closed with a readable reason, never a silent pick."""
+        ws = _ws(tmp_path)
+        (ws.uploads / "0000-x.csv").write_text("a")
+        (ws.uploads / "0002-x.csv").write_text("b")
+        c = _evaluate_one(
+            ws,
+            _crit(
+                "c1", "file_exists", {"path": "x.csv", "base": "uploads"}
+            ),
+        )
+        assert c.result is CheckResult.FAIL and "ambiguous" in c.detail
+
+    def test_prefix_fallback_not_applied_to_outputs(self, tmp_path):
+        """outputs/ is agent-declared, never ordinal-prefixed — the
+        fallback must not rescue a name the agent didn't write."""
+        ws = _ws(tmp_path)
+        (ws.outputs / "0000-out.txt").write_text("x")
+        c = _evaluate_one(ws, _crit("c1", "file_exists", {"path": "out.txt"}))
+        assert c.result is CheckResult.FAIL
+
+    def test_uploads_missing_still_fails(self, tmp_path):
+        ws = _ws(tmp_path)
+        (ws.uploads / "0000-other.txt").write_text("x")
+        c = _evaluate_one(
+            ws,
+            _crit(
+                "c1",
+                "file_exists",
+                {"path": "ghost.txt", "base": "uploads"},
+            ),
+        )
+        assert c.result is CheckResult.FAIL
+
 
 class TestFileOpens:
     def test_xlsx_pass(self, tmp_path):

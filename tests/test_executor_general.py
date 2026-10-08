@@ -22,6 +22,8 @@ from ewcp.foundation.port import FoundationConfig, TurnResult
 from ewcp.kernel.contract import AcceptanceContract, AcceptanceCriterion
 from ewcp.kernel.errors import KernelError
 from ewcp.kernel.gateway import CapabilityGateway, GrantIssuer
+from ewcp.foundation.spec import build_general_spec
+from ewcp.kernel.errors import VerificationFailed
 from ewcp.kernel.models import (
     DecisionStatus,
     SpendEntry,
@@ -29,7 +31,7 @@ from ewcp.kernel.models import (
     TaskRequest,
     TaskStatus,
 )
-from ewcp.kernel.outcome import OutcomeRegistry, OutcomeSpec
+from ewcp.kernel.outcome import CheckContext, OutcomeRegistry, OutcomeSpec
 from ewcp.kernel.persistence import SqliteStore
 from ewcp.kernel.run import WorkRunEngine
 from ewcp.kernel.strategy import (
@@ -72,6 +74,22 @@ class FakePort:
 
     def abort(self, *, thread_id):
         pass
+
+
+class _ScriptedPort(FakePort):
+    """FakePort that can return a scripted TurnResult per call index —
+    results[i] is returned for turn call i (None = default 'ok')."""
+
+    def __init__(self, script=None, results=None):
+        super().__init__(script)
+        self._results = list(results or [])
+
+    def turn(self, **kw):
+        call = len(self.calls)
+        res = super().turn(**kw)
+        if call < len(self._results) and self._results[call] is not None:
+            return self._results[call]
+        return res
 
 
 def _outbox_write(ws: Path, name: str, payload_type: str, payload: dict):
@@ -255,6 +273,153 @@ class TestExecutePhase:
         )
         assert cpath.exists()
         assert json.loads(cpath.read_text())["approved_by"] == "hd-1"
+
+    def test_error_turn_with_text_reply_degrades_to_candidate(
+        self, tmp_path
+    ):
+        """W1 §3.1 (t2 failed 2/2): the agent ended its turn in prose
+        instead of writing a declare_done envelope — the turn error
+        must not kill a run whose work landed in outputs/. The text is
+        a soft completion signal; the seal gate still decides."""
+
+        def do_work(ws: Path):
+            (ws / "outputs").mkdir(parents=True, exist_ok=True)
+            (ws / "outputs" / "tong_cong.md").write_text("tổng: 244700000")
+
+        port = _ScriptedPort(
+            script=[_propose, do_work],
+            results=[
+                None,
+                TurnResult(
+                    final_text="Đã thực hiện xong các bước.",
+                    stop_reason="error:ToolException",
+                ),
+            ],
+        )
+        store, engine, run, ws_base, work_dir = self._approved_run(
+            tmp_path, port
+        )
+        run = engine.resume(run, ExecutionStrategy.FOUNDATION_AGENT)
+        assert run.status is TaskStatus.CANDIDATE_COMPLETE
+        dels = run.current_attempt.deliverables
+        by_name = {Path(d.uri).name: d for d in dels}
+        assert "tong_cong.md" in by_name
+        assert by_name["tong_cong.md"].kind == "auto"
+        assert (
+            work_dir / "task-1" / "out" / run.workrun_id / "tong_cong.md"
+        ).exists()
+        gen = run.task.context["general"]
+        assert gen["completion_signal"] == "text_reply"
+        assert gen["turn_error"] == "error:ToolException"
+
+    def test_error_turn_without_text_still_fails(self, tmp_path):
+        """A crash with no reply text is still a failure — lenience
+        applies only to a turn that actually produced an answer."""
+        port = _ScriptedPort(
+            script=[_propose],
+            results=[
+                None,
+                TurnResult(final_text="", stop_reason="error:RuntimeError"),
+            ],
+        )
+        store, engine, run, ws_base, work_dir = self._approved_run(
+            tmp_path, port
+        )
+        with pytest.raises(KernelError):
+            engine.resume(run, ExecutionStrategy.FOUNDATION_AGENT)
+        assert run.status is TaskStatus.FAILED
+
+    def test_error_turn_with_text_and_blockers_asks_human(self, tmp_path):
+        """An errored turn whose state.json says 'cần thêm input' asks
+        the human — a declared blocker beats the text-reply degrade."""
+
+        def block(ws: Path):
+            ewcp = ws / "workspace" / "ewcp"
+            ewcp.mkdir(parents=True, exist_ok=True)
+            (ewcp / "state.json").write_text(
+                json.dumps({"blockers": ["thiếu file đầu vào"]})
+            )
+
+        port = _ScriptedPort(
+            script=[_propose, block],
+            results=[
+                None,
+                TurnResult(
+                    final_text="vẫn cần thêm file",
+                    stop_reason="error:RuntimeError",
+                ),
+            ],
+        )
+        store, engine, run, ws_base, work_dir = self._approved_run(
+            tmp_path, port
+        )
+        run = engine.resume(run, ExecutionStrategy.FOUNDATION_AGENT)
+        assert run.status is TaskStatus.AWAITING_INPUT
+        pend = store.list_pending_decisions(run.workrun_id)
+        assert pend and pend[-1].kind == "missing_input"
+
+    def test_text_reply_candidate_still_requires_checks(self, tmp_path):
+        """Transport lenience never weakens the seal: a degraded
+        candidate whose contract checks measure FAIL cannot close."""
+        port = _ScriptedPort(
+            script=[_propose],
+            results=[
+                None,
+                TurnResult(
+                    final_text="xong rồi", stop_reason="error:RuntimeError"
+                ),
+            ],
+        )
+        store, engine, run, ws_base, work_dir = self._approved_run(
+            tmp_path, port
+        )
+        run = engine.resume(run, ExecutionStrategy.FOUNDATION_AGENT)
+        assert run.status is TaskStatus.CANDIDATE_COMPLETE
+        # the contract requires file_exists(out.txt) — never written
+        from ewcp.workspace.primitive import Workspace
+
+        ws = Workspace.for_run(
+            ws_base, "demo", run.workrun_id, run.task.task_id
+        )
+        spec = build_general_spec(store, run.workrun_id)
+        checks = spec.build_checks(
+            None,
+            None,
+            tuple(run.current_attempt.deliverables),
+            CheckContext(
+                workspace=ws,
+                out_dir=work_dir / run.task.task_id / "out" / run.workrun_id,
+                run=run,
+                store=store,
+            ),
+        )
+        assert any(
+            c.name == "c1" and c.result.name == "FAIL" for c in checks
+        )
+        with pytest.raises(VerificationFailed):
+            engine.close(run, checks)
+
+    def test_state_warnings_echo_into_next_prompt(self, tmp_path):
+        """W1 §3.3: malformed state.json fields must not vanish — the
+        drop warnings echo into the agent's next prompt so it can fix
+        the shape (and still land in run state for the pane)."""
+
+        def bad_state(ws: Path):
+            ewcp = ws / "workspace" / "ewcp"
+            ewcp.mkdir(parents=True, exist_ok=True)
+            (ewcp / "state.json").write_text(
+                json.dumps({"goal": "chuỗi-sai-dạng", "plan": "không-phải-list"})
+            )
+
+        port = FakePort(script=[bad_state])
+        store, engine, run, ws_base, work_dir = self._approved_run(
+            tmp_path, port
+        )
+        engine.resume(run, ExecutionStrategy.FOUNDATION_AGENT)
+        msg = port.calls[1]["message"]
+        assert "goal dropped" in msg
+        assert "plan dropped" in msg
+        assert run.task.context["general"]["state_warnings"]
 
 
 class TestSignals:
