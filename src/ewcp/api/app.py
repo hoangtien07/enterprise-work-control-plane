@@ -147,9 +147,10 @@ class DecisionIn(BaseModel):
 
 class AcceptIn(BaseModel):
     # POST /workruns/{id}/accept — self-declared display name only; the
-    # audit identity derives from the authenticated principal (_actor)
+    # audit identity derives from the authenticated principal (_actor).
+    # No free-text field: metric_events is append-only telemetry that
+    # survives run deletion (hashes/ids only — never customer text).
     accepted_by: str | None = None
-    note: str | None = None
 
 
 class ScheduleIn(BaseModel):
@@ -1192,7 +1193,12 @@ def create_app(
         # before its dispatch (cross-wired runs/artifacts)
         req_registry = ExecutorRegistry()
         req_registry.register(ExecutionStrategy.DETERMINISTIC, executor)
-        return WorkRunEngine(req_registry, outcomes=outcomes, store=store)
+        return WorkRunEngine(
+            req_registry,
+            outcomes=outcomes,
+            store=store,
+            auto_accept_verified=auto_accept_verified,
+        )
 
     def _pipeline_for(task: TaskRequest, run_id: str | None = None):
         """Build the pack's pipeline through its spec-declared factory —
@@ -1288,7 +1294,12 @@ def create_app(
         req_registry.register(
             ExecutionStrategy.FOUNDATION_AGENT, foundation_executor
         )
-        return WorkRunEngine(req_registry, outcomes=outcomes, store=store)
+        return WorkRunEngine(
+            req_registry,
+            outcomes=outcomes,
+            store=store,
+            auto_accept_verified=auto_accept_verified,
+        )
 
     def _sync_execute_general(
         task: TaskRequest, workrun_id: str | None = None
@@ -2407,7 +2418,6 @@ def create_app(
                 run,
                 actor=_actor(request, body.accepted_by),
                 via="api",
-                note=body.note,
             )
         except KernelError as exc:
             raise HTTPException(409, str(exc))
