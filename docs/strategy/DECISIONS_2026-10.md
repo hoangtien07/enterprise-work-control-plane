@@ -267,3 +267,31 @@ chat-interrupt trước, extension surface khi có ≥2 ERP capabilities;
 thứ tự A4-read → A5-write; Role Pack = DeerFlow extension package;
 bridge = in-process Frappe app; idempotency = unique-field + dup-catch
 + read-back.
+
+## Batch 8 — External audit corrections (founder-forwarded, 2026-10-08)
+
+Founder đưa external council audit (GO có điều kiện) yêu cầu nâng điều
+kiện nghiệm thu. Adopted như roadmap amendments — chi tiết + evidence
+verify ở `docs/strategy/EXECUTION_STRATEGY_VNEXT.md`:
+
+1. Generality: Alpha bắt buộc ≥1 task non-pack tự giải quyết E2E;
+   TaskMode policy tách khỏi per-action authorization.
+2. Durability gate trong A3 (disconnect/restart/resume/dup-start/revoke);
+   `AgentRun.status=success` + pending interrupt ≠ complete;
+   `on_disconnect` override `cancel`→`continue` cho long-run lanes.
+3. Data boundary kéo từ A5 lên A3: egress modes
+   `local-only`/`approved-cloud`/`restricted` trên model+tool+sandbox.
+4. Metric semantic fix (không rewrite CpAO): `verified_at`/`accepted_at`
+   tách, acceptance event riêng, `cost_coverage`, tx-consistency test.
+5. FAC giữ PARTIAL tới runtime permission tests (≥2 Company/≥2 user/
+   negative); scope hẹp → whitelisted read methods.
+6. Typed `invoke_capability` (schema + grants + correlation) trong A5;
+   3-tool MCP shim không đếm là ecosystem.
+7. Unified workspace — không ERP chatbot riêng.
+8. Release gates giữ Batch 7 (GP-03 trong Alpha, không Solver Lab);
+   regression tests bắt buộc cho thay đổi đụng tool-use/execution/
+   verification/cost.
+
+Methodology: áp superpowers workflow (plan doc `docs/plans/` → worker
+session per task → per-task review → verification-before-completion) —
+`EXECUTION_STRATEGY_VNEXT.md` §3.
