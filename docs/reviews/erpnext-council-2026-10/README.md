@@ -117,6 +117,12 @@ bridge spec xen kẽ chờ ENV.
 
 ## 4. Gate questions tổng hợp (Track C — chờ founder)
 
+> **ĐÃ TRẢ LỜI 2026-10-08** — ghi nhận trong
+> `docs/strategy/DECISIONS_2026-10.md` Batch 7. Deviations so với đề
+> xuất dưới đây: GP-03 giữ trong Alpha (không beta gate); Solver Lab bỏ
+> (packs giữ nguyên); residency CÓ đòi local-model → spike vào A5.
+> Mechanical defaults được áp dụng như đề xuất.
+
 ### Quyết định kiến trúc/spec (chặn hoặc mở work lớn)
 
 - **Q-W1.1** — Duyệt đọc A + amend §10 "kernel = governed capability &

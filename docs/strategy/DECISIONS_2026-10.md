@@ -213,3 +213,57 @@ Founder chốt direction sau council review
   (interpretation founder: "tham khảo frontier"). OutcomeSpec trở thành
   prebuilt AcceptanceContract + specialized executor. Chi tiết schema +
   blast radius + migration: `EXEC_AGENT_ARCH.md` §2 (ADR-E1..E4).
+
+## Batch 7 — ERPNext council gate answers (founder, 2026-10-08)
+
+Founder trả lời 10 gate questions từ `docs/reviews/erpnext-council-2026-10/README.md`
+§4. Hai câu deviate khỏi đề xuất council (GP-03 Alpha, Solver Lab).
+
+### Spec/product scope
+
+- **Q-W4.2 (DEVIATE) — GP-03 governed ERP write GIỮ trong Alpha** (không
+  beta gate). Hệ quả: idempotency layer + UNKNOWN-reconcile +
+  payload-hash binding nằm trong Alpha scope, kéo A5 vào critical path
+  trước pilot (~+2-3 sess theo W4 estimate).
+- **Q-W4.1 — thin-moat chấp nhận.** Moat = governed execution +
+  verifiable artifacts (1 trục). DSSE asymmetric seal **defer** tới khi
+  khách/auditor thật yêu cầu verify xuyên-org.
+- **Q-W4.4 — residency CÓ đòi no-egress/local-inference** (khách đầu).
+  Hệ quả: thêm local-model spike (ollama/vllm path) vào A5 + chọn
+  dedicated-stack deployment tier trong blueprint.
+- **A2 (DEVIATE) — Bỏ Solver Lab parity benchmark.** Packs giữ nguyên
+  không cần evidence A/B vs vanilla. North-Star metric
+  `/metrics/cost-per-accepted-outcome` vẫn build (đó là spec §11/§16
+  North Star, độc lập corpus).
+
+### ERP integration
+
+- **Q-W2-1 — identity model HYBRID:** scoped service users theo
+  capability-domain + delegated creds cho read-paths cần per-user
+  ERP audit.
+- **Q-W2-4 — write-surface discipline:** agent-facing writes CHỈ qua
+  bridge whitelisted methods; doc-API chỉ reads + draft.
+- **Q-W1.2/Q-W4.6 — FAC spike authorized:** audit Frappe Assistant Core
+  0.5 sess trước khi build bridge-read (nếu đủ tốt → A4 rẻ đi).
+- **Q-W1.3 — egress gate:** "no ERP data vào general lane tới khi có
+  egress hook" + tài liệu hóa giới hạn ngay bây giờ.
+
+### Kernel semantics
+
+- **Q-W3.2 — mode→gate mapping:** GOVERNED_OUTCOME = 2 gate giữ;
+  GOVERNED_WORKFLOW = contract-checks seal không human-approval;
+  EXPLORATORY = không seal. Risk-classifier §4.3 = phase sau.
+- **Q29/Q30 (carried) — VBSE vẫn là khách pilot đầu** nhưng chưa có
+  sao kê ngân hàng thật → bank_recon pack (#5) build trên synthetic
+  trước, swap data thật khi founder cung cấp.
+
+### Mechanical defaults áp dụng (council đề xuất, founder không phản đối)
+
+Spec §10 đọc-A + "kernel = governed capability & verification server";
+3-layer composite pin (Gateway + extension projection + kernel HTTP);
+governed-write split (kernel: approval-binding + UNKNOWN state machine;
+bridge: ERP idempotency/commit/read-back); governed intake UX =
+chat-interrupt trước, extension surface khi có ≥2 ERP capabilities;
+thứ tự A4-read → A5-write; Role Pack = DeerFlow extension package;
+bridge = in-process Frappe app; idempotency = unique-field + dup-catch
++ read-back.
