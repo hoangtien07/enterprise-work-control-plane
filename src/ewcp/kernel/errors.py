@@ -35,3 +35,13 @@ class InvalidTransition(KernelError):
 
 class BudgetExceeded(KernelError):
     """LLM gateway budget cap hit for a WorkRun."""
+
+
+class BudgetCapMismatch(KernelError):
+    """Declared cap differs from the budget account's pinned cap."""
+
+
+class BudgetAdmissionStateError(KernelError):
+    """Admission lifecycle violation — settling a released reservation,
+    releasing a settled one, or touching a reservation that does not
+    exist."""

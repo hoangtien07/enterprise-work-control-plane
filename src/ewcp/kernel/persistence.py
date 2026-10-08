@@ -22,11 +22,18 @@ import re
 import sqlite3
 import threading
 import time
+import uuid
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from .errors import CapabilityDenied, KernelError
+from .errors import (
+    BudgetAdmissionStateError,
+    BudgetCapMismatch,
+    BudgetExceeded,
+    CapabilityDenied,
+    KernelError,
+)
 from .evidence import (
     CheckResult,
     EvidenceBundle,
@@ -166,6 +173,43 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_schedules_tenant_idem
     ON schedules(tenant_id, idem_key) WHERE idem_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_schedules_due
     ON schedules(enabled, next_run_at);
+-- A3 Task 5: remote budget admission for the product lane. The kernel is
+-- the hard-cap authority — the product's MODEL_PHYSICAL middleware admits
+-- (precheck + reserve) BEFORE a paid provider call, settles the metered
+-- charge after, and releases on call failure. The cap is pinned at the
+-- account's first admission and never mutated (a second cap value is a
+-- 409 cap_mismatch, not a silent re-cap).
+CREATE TABLE IF NOT EXISTS budget_accounts (
+    tenant_id TEXT NOT NULL,
+    execution_run_id TEXT NOT NULL,
+    cap_usd TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (tenant_id, execution_run_id)
+);
+-- One row per admitted physical call: pending -> settled (ledger charge
+-- written) | released (call failed before metering). `expires_at` bounds
+-- the leak window when a caller dies between admit and settle/release —
+-- expiry is evaluated lazily on read (expired pendings stop counting
+-- toward reserved), never by a sweeper. `admission_key` is the client's
+-- Idempotency-Key: a retried POST replays the same reservation row
+-- instead of double-reserving.
+CREATE TABLE IF NOT EXISTS budget_admissions (
+    admission_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    execution_run_id TEXT NOT NULL,
+    reserve_usd TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    settled_usd TEXT,
+    settled_tokens INTEGER,
+    admission_key TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_budget_admissions_key
+    ON budget_admissions(tenant_id, admission_key)
+    WHERE admission_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_budget_admissions_run
+    ON budget_admissions(tenant_id, execution_run_id, status);
 """
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -761,6 +805,306 @@ class SqliteStore:
             )
             for wr, model, tokens, usd, at, virtual_key in rows
         ]
+
+    # --- Budget admission (A3 Task 5 — remote product-lane authority) ---
+    #
+    # These methods run their whole check+mutate inside `self._lock` +
+    # `self._conn` (one transaction): the precheck and the reservation
+    # insert are atomic — two concurrent admissions cannot both pass the
+    # cap. NOTE: `self._lock` is NOT reentrant — never call the public
+    # load_* helpers from inside these blocks; inline the SQL instead.
+
+    def _budget_reserved_usd(
+        self, tenant_id: str, execution_run_id: str, now: float
+    ) -> Decimal:
+        """Sum of pending, unexpired reservations for the run — the
+        in-flight hold on the cap. Expired rows stop counting here but
+        stay 'pending' until settled/released (money already spent by
+        the call they covered must still settle into the ledger)."""
+        rows = self._conn.execute(
+            "SELECT reserve_usd FROM budget_admissions"
+            " WHERE tenant_id=? AND execution_run_id=?"
+            " AND status='pending' AND expires_at>?",
+            (tenant_id, execution_run_id, now),
+        ).fetchall()
+        return sum((Decimal(r[0]) for r in rows), Decimal("0"))
+
+    def _budget_spent_usd(self, execution_run_id: str) -> Decimal:
+        """Ledger spend attributed to this execution run — the $ truth
+        (ledger is keyed by `workrun_id`; a product execution_run_id
+        reuses that column)."""
+        rows = self._conn.execute(
+            "SELECT usd FROM ledger WHERE workrun_id=?",
+            (execution_run_id,),
+        ).fetchall()
+        return sum((Decimal(r[0]) for r in rows), Decimal("0"))
+
+    def _budget_account_view(
+        self, tenant_id: str, execution_run_id: str, now: float
+    ) -> dict | None:
+        """Lock-free core of `budget_account_view` — callers inside
+        `with self._lock` use this; the public wrapper owns the lock."""
+        row = self._conn.execute(
+            "SELECT cap_usd, created_at FROM budget_accounts"
+            " WHERE tenant_id=? AND execution_run_id=?",
+            (tenant_id, execution_run_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "tenant_id": tenant_id,
+            "execution_run_id": execution_run_id,
+            "cap_usd": Decimal(row[0]),
+            "spent_usd": self._budget_spent_usd(execution_run_id),
+            "reserved_usd": self._budget_reserved_usd(
+                tenant_id, execution_run_id, now
+            ),
+            "created_at": row[1],
+        }
+
+    def budget_account_view(
+        self, tenant_id: str, execution_run_id: str
+    ) -> dict | None:
+        """Audit view: pinned cap + ledger spend + open reservations.
+        None when the run has no budget account yet."""
+        with self._lock:
+            return self._budget_account_view(
+                tenant_id, execution_run_id, time.time()
+            )
+
+    def admit_spend(
+        self,
+        *,
+        tenant_id: str,
+        execution_run_id: str,
+        cap_usd: Decimal,
+        reserve_usd: Decimal,
+        admission_key: str | None,
+        ttl_s: float,
+    ) -> dict:
+        """Atomic precheck + reserve — deny BEFORE the call (invariant 7).
+
+        On first admission for (tenant, run) the account is created with
+        the declared `cap_usd`; later admissions declaring a different
+        cap get BudgetCapMismatch (the recorded cap is authoritative).
+        `admission_key` dedupes retries: a replayed key returns the
+        original reservation (`replayed=True`), never a second hold.
+        Raises BudgetExceeded when spent + open reservations + this
+        reserve would breach the cap — the caller must not invoke the
+        provider."""
+        if cap_usd <= 0:
+            raise KernelError("cap_usd must be positive")
+        if reserve_usd < 0:
+            raise KernelError("reserve_usd cannot be negative")
+        with self._lock, self._conn:
+            if admission_key:
+                replay = self._conn.execute(
+                    "SELECT admission_id, reserve_usd, expires_at"
+                    " FROM budget_admissions"
+                    " WHERE tenant_id=? AND admission_key=?",
+                    (tenant_id, admission_key),
+                ).fetchone()
+                if replay is not None:
+                    view = self._budget_account_view(
+                        tenant_id, execution_run_id, time.time()
+                    )
+                    return {
+                        "replayed": True,
+                        "admission_id": replay[0],
+                        "reserve_usd": Decimal(replay[1]),
+                        "expires_at": replay[2],
+                        "cap_usd": view["cap_usd"] if view else cap_usd,
+                        "spent_usd": view["spent_usd"] if view else Decimal("0"),
+                        "reserved_usd": (
+                            view["reserved_usd"] if view else Decimal("0")
+                        ),
+                    }
+            now = time.time()
+            self._conn.execute(
+                "INSERT OR IGNORE INTO budget_accounts"
+                " (tenant_id, execution_run_id, cap_usd, created_at)"
+                " VALUES (?,?,?,?)",
+                (tenant_id, execution_run_id, str(cap_usd), now),
+            )
+            row = self._conn.execute(
+                "SELECT cap_usd FROM budget_accounts"
+                " WHERE tenant_id=? AND execution_run_id=?",
+                (tenant_id, execution_run_id),
+            ).fetchone()
+            recorded_cap = Decimal(row[0])
+            if recorded_cap != cap_usd:
+                raise BudgetCapMismatch(
+                    f"{execution_run_id}: declared cap {cap_usd} != "
+                    f"recorded cap {recorded_cap} — the account's pinned "
+                    "cap is authoritative"
+                )
+            spent = self._budget_spent_usd(execution_run_id)
+            reserved = self._budget_reserved_usd(
+                tenant_id, execution_run_id, now
+            )
+            if spent + reserved + reserve_usd > cap_usd:
+                raise BudgetExceeded(
+                    f"{execution_run_id}: spent ${spent} + reserved "
+                    f"${reserved} + reserve ${reserve_usd} would breach "
+                    f"cap ${cap_usd} — denied before the call"
+                )
+            admission_id = f"adm-{uuid.uuid4().hex[:16]}"
+            expires_at = now + ttl_s
+            self._conn.execute(
+                "INSERT INTO budget_admissions"
+                " (admission_id, tenant_id, execution_run_id,"
+                " reserve_usd, status, created_at, expires_at,"
+                " admission_key)"
+                " VALUES (?,?,?,?, 'pending', ?,?,?)",
+                (
+                    admission_id,
+                    tenant_id,
+                    execution_run_id,
+                    str(reserve_usd),
+                    now,
+                    expires_at,
+                    admission_key,
+                ),
+            )
+            return {
+                "replayed": False,
+                "admission_id": admission_id,
+                "reserve_usd": reserve_usd,
+                "expires_at": expires_at,
+                "cap_usd": recorded_cap,
+                "spent_usd": spent,
+                "reserved_usd": reserved + reserve_usd,
+            }
+
+    def settle_admission(
+        self,
+        *,
+        admission_id: str,
+        usd: Decimal,
+        tokens: int,
+        model: str,
+    ) -> dict:
+        """Record the metered charge and close the reservation.
+
+        Idempotent: replay on a settled admission returns the recorded
+        charge without double-writing the ledger. Settling an expired-
+        pending reservation still charges — money already spent must be
+        accounted. The ledger records the ACTUAL usd even past the cap
+        (provider-side truth; `overshoot` flags the breach). A released
+        admission cannot settle."""
+        if usd < 0:
+            raise KernelError("settle usd cannot be negative")
+        if tokens < 0:
+            raise KernelError("settle tokens cannot be negative")
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT tenant_id, execution_run_id, status,"
+                " settled_usd, settled_tokens"
+                " FROM budget_admissions WHERE admission_id=?",
+                (admission_id,),
+            ).fetchone()
+            if row is None:
+                raise BudgetAdmissionStateError(
+                    f"unknown admission {admission_id!r}"
+                )
+            tenant_id, execution_run_id, status = row[0], row[1], row[2]
+            if status == "settled":
+                spent = self._budget_spent_usd(execution_run_id)
+                return {
+                    "replayed": True,
+                    "admission_id": admission_id,
+                    "charged_usd": Decimal(row[3]),
+                    "tokens": row[4],
+                    "spent_usd": spent,
+                    "overshoot": self._account_overshoot(
+                        tenant_id, execution_run_id, spent
+                    ),
+                }
+            if status == "released":
+                raise BudgetAdmissionStateError(
+                    f"{admission_id}: released reservations cannot settle"
+                )
+            entry = SpendEntry(
+                workrun_id=execution_run_id,
+                model=model,
+                tokens=int(tokens),
+                usd=usd,
+                virtual_key=f"adm:{admission_id}",
+            )
+            self._conn.execute(
+                "INSERT INTO ledger"
+                " (workrun_id, model, tokens, usd, at, virtual_key)"
+                " VALUES (?,?,?,?,?,?)",
+                (
+                    entry.workrun_id,
+                    entry.model,
+                    entry.tokens,
+                    str(entry.usd),
+                    entry.at,
+                    entry.virtual_key,
+                ),
+            )
+            self._conn.execute(
+                "UPDATE budget_admissions SET status='settled',"
+                " settled_usd=?, settled_tokens=? WHERE admission_id=?",
+                (str(usd), int(tokens), admission_id),
+            )
+            spent = self._budget_spent_usd(execution_run_id)
+            return {
+                "replayed": False,
+                "admission_id": admission_id,
+                "charged_usd": usd,
+                "tokens": int(tokens),
+                "spent_usd": spent,
+                "overshoot": self._account_overshoot(
+                    tenant_id, execution_run_id, spent
+                ),
+            }
+
+    def _account_overshoot(
+        self, tenant_id: str, execution_run_id: str, spent: Decimal
+    ) -> bool:
+        row = self._conn.execute(
+            "SELECT cap_usd FROM budget_accounts"
+            " WHERE tenant_id=? AND execution_run_id=?",
+            (tenant_id, execution_run_id),
+        ).fetchone()
+        return row is not None and spent > Decimal(row[0])
+
+    def admission_tenant(self, admission_id: str) -> str | None:
+        """Tenant that owns an admission — for tenant-scoped endpoint
+        authorization (cross-tenant existence hides behind 404)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT tenant_id FROM budget_admissions"
+                " WHERE admission_id=?",
+                (admission_id,),
+            ).fetchone()
+        return row[0] if row is not None else None
+
+    def release_admission(self, *, admission_id: str) -> dict:
+        """Close a pending reservation with no charge (the call failed
+        before metering). Idempotent on released rows; a settled
+        reservation cannot be released."""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT status FROM budget_admissions WHERE admission_id=?",
+                (admission_id,),
+            ).fetchone()
+            if row is None:
+                raise BudgetAdmissionStateError(
+                    f"unknown admission {admission_id!r}"
+                )
+            if row[0] == "settled":
+                raise BudgetAdmissionStateError(
+                    f"{admission_id}: settled reservations cannot release"
+                )
+            self._conn.execute(
+                "UPDATE budget_admissions SET status='released'"
+                " WHERE admission_id=?",
+                (admission_id,),
+            )
+            return {"admission_id": admission_id, "released": True}
 
     # --- HumanDecision ---
 
