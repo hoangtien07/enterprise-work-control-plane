@@ -160,6 +160,22 @@ cost thật), `productive_usd` (subset của accepted runs, ≤ total),
 Store += `spend_since` (ledger join workruns — tenant partition qua
 workruns, không có tenant col trên ledger).
 
+Done 2026-10-08 (A2′ fix, issue #105): CpAO semantic correction — entry
+trên mô tả semantic CŨ (seal emit "accepted"); sửa như sau. Seal emit
+`resolution="verified"` trong CÙNG transaction với run VERIFIED +
+manifest (`save_run_accepted` nhận `manifest=`, `_save_manifest_row`
+vào chung tx — crash không thể ra VERIFIED không manifest). Acceptance
+là event riêng: `POST /workruns/{id}/accept` (actor = authenticated
+principal) hoặc auto-policy `auto_accept_verified` khi run VERIFIED
+(`EWCP_AUTO_ACCEPT_VERIFIED`; default on khi không cấu hình tenant keys
+— dev, off khi keyed). `save_outcome_accepted` fail-closed non-VERIFIED
+(409), idempotent replay. Verified event detail += `cost_coverage:
+["llm_gateway"]`. Migration rename legacy seal-emitted accepted →
+verified (discriminator: detail có `"calls"` = seal-derived; SELECT-gated,
+không chiếm write-lock khi không có gì migrate). CpAO += `verified_outcomes`
++ per-type `verified`; denominator = accepted thật. DeerFlow-lane cost
+attribution: `docs/strategy/COST_ATTRIBUTION_PLAN.md`.
+
 ## Quy tắc queue
 
 - Không đụng items DEFERRED trong atlas (`03_DECISION_ATLAS.md`) — chúng

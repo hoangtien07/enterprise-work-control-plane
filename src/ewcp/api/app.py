@@ -88,6 +88,7 @@ from ewcp.kernel.evidence import (
     StateCheck,
     VerificationManifest,
 )
+from ewcp.kernel.errors import KernelError
 from ewcp.kernel.gateway import CapabilityGateway
 from ewcp.kernel.models import (
     DecisionOption,
@@ -173,6 +174,16 @@ class BudgetSettleIn(BaseModel):
     tokens: int
     usd: Decimal
     model: str = ""
+
+
+class AcceptIn(BaseModel):
+    # POST /workruns/{id}/accept — self-declared display name only; it
+    # is NOT identity evidence. The audit principal derives from the
+    # authenticated tenant key (and X-Ewcp-Actor when a trusted peer
+    # asserts it) — see accept_outcome for the trust levels.
+    # No free-text field: metric_events is append-only telemetry that
+    # survives run deletion (hashes/ids only — never customer text).
+    accepted_by: str | None = None
 
 
 class ScheduleIn(BaseModel):
@@ -304,6 +315,7 @@ def create_app(
     extra_specs: tuple[OutcomeSpec, ...] = (),
     foundation_port=None,
     foundation_cfg=None,
+    auto_accept_verified: bool | None = None,
 ) -> FastAPI:
     store_dir = Path(store_dir)
     work_dir = Path(work_dir)
@@ -320,6 +332,15 @@ def create_app(
         # open — refuse to boot instead
         raise RuntimeError(
             "require_auth is set but no tenant keys are configured"
+        )
+    if auto_accept_verified is None:
+        # A2′ acceptance policy: default ON only in pure dev mode (no
+        # tenant keys — nothing is authenticated). Any keyed deployment
+        # must opt in via EWCP_AUTO_ACCEPT_VERIFIED=1; otherwise the
+        # accepted denominator stays honest and waits for POST /accept.
+        _auto_env = os.environ.get("EWCP_AUTO_ACCEPT_VERIFIED", "").lower()
+        auto_accept_verified = (
+            _auto_env in {"1", "true", "yes"} if _auto_env else not tenant_keys
         )
     if retention_days is None:
         retention_days = int(os.environ.get("EWCP_RETENTION_DAYS", "30"))
@@ -432,6 +453,7 @@ def create_app(
     engine = WorkRunEngine(
         ExecutorRegistry(), outcomes=outcomes, store=store,
         seal_key=seal_key, seal_key_id=seal_key_id,
+        auto_accept_verified=auto_accept_verified,
     )
 
     # Foundation lane (spec 005): an unmapped intent falls back to the
@@ -1236,7 +1258,12 @@ def create_app(
         # before its dispatch (cross-wired runs/artifacts)
         req_registry = ExecutorRegistry()
         req_registry.register(ExecutionStrategy.DETERMINISTIC, executor)
-        return WorkRunEngine(req_registry, outcomes=outcomes, store=store)
+        return WorkRunEngine(
+            req_registry,
+            outcomes=outcomes,
+            store=store,
+            auto_accept_verified=auto_accept_verified,
+        )
 
     def _pipeline_for(task: TaskRequest, run_id: str | None = None):
         """Build the pack's pipeline through its spec-declared factory —
@@ -1332,7 +1359,12 @@ def create_app(
         req_registry.register(
             ExecutionStrategy.FOUNDATION_AGENT, foundation_executor
         )
-        return WorkRunEngine(req_registry, outcomes=outcomes, store=store)
+        return WorkRunEngine(
+            req_registry,
+            outcomes=outcomes,
+            store=store,
+            auto_accept_verified=auto_accept_verified,
+        )
 
     def _sync_execute_general(
         task: TaskRequest, workrun_id: str | None = None
@@ -1978,11 +2010,23 @@ def create_app(
     ):
         """North-Star $/accepted-outcome (spec §11/§16; glossary
         "$/verified-outcome") — every $ the tenant burns inside the
-        window amortized over the runs that sealed VERIFIED in it.
+        window amortized over the runs whose outcomes were ACCEPTED.
 
-        - accepted_outcomes: distinct runs with an 'outcome' metric
-          event (resolution='accepted') in the window — emitted once
-          per seal by save_run_accepted (event ts = accepted_at).
+        - verified_outcomes: distinct runs with an 'outcome' event
+          (resolution='verified') in the window — emitted once per seal
+          by save_run_accepted (event ts = verified_at, detail carries
+          cost_coverage for which spend classes `usd` covers).
+        - accepted_outcomes: distinct runs with resolution='accepted'
+          in the window — the acceptance event written by
+          save_outcome_accepted (POST …/accept or the
+          auto_accept_verified policy), ts = accepted_at. A sealed run
+          nobody accepted is verified but NOT in this denominator.
+          Interpretation limits: acceptance events span three trust
+          levels (tenant-key M2M `tenant:<t>`, trusted-peer user
+          assertion `user:<u>@tenant:<t>`, and `policy:`/`dev:` with no
+          human in the loop — see accept_outcome). This denominator
+          counts all of them; it is NOT a verified-human-acceptance
+          count until the delegated-identity work lands (A3/A5).
         - total_usd: every ledger entry with at >= since across ALL
           the tenant's runs — failed/cancelled/abandoned spend is real
           cost and stays in the numerator (that's what "cost per
@@ -1997,6 +2041,13 @@ def create_app(
         inside it counts its acceptance but only its in-window spend —
         windowed cost, not lifetime cost. Tenant-scoped like every
         other read; pinned by tests/test_cost_per_accepted_outcome.py.
+
+        Scope: this is GOVERNED CpAO — the kernel's ledger only meters
+        what flows through it (LLM-gateway calls on governed lanes).
+        Native DeerFlow runs neither seal nor write kernel ledger rows,
+        so they contribute nothing here; platform-wide CpAO (native +
+        governed) is deferred to the cost-attribution work (A3/A6,
+        docs/strategy/COST_ATTRIBUTION_PLAN.md).
         """
         tenant = _auth_tenant(request) or tenant_id
         if not tenant:
@@ -2006,13 +2057,18 @@ def create_app(
         now = time.time()
         since = now - days * 86400
 
+        verified: dict[str, dict] = {}
         accepted: dict[str, dict] = {}
         for e in store.list_metric_events(
             tenant, kind="outcome", since_ts=since
         ):
             # read-side dedup on top of the write-side guarantee — the
-            # denominator is a set of runs, not a count of rows
-            if e["resolution"] == "accepted" and e["workrun_id"]:
+            # denominators are sets of runs, not counts of rows.
+            # 'verified' = seal emitted at close (ts = verified_at);
+            # 'accepted' = user/policy acceptance (ts = accepted_at)
+            if e["resolution"] == "verified" and e["workrun_id"]:
+                verified.setdefault(e["workrun_id"], e)
+            elif e["resolution"] == "accepted" and e["workrun_id"]:
                 accepted.setdefault(e["workrun_id"], e)
 
         total_usd = Decimal(0)
@@ -2023,6 +2079,7 @@ def create_app(
             return by_type.setdefault(
                 outcome_type or "(none)",
                 {
+                    "verified": 0,
                     "accepted": 0,
                     "productive_usd": Decimal(0),
                     "total_usd": Decimal(0),
@@ -2036,6 +2093,9 @@ def create_app(
                 per_run.get(row["workrun_id"], Decimal(0)) + usd
             )
             _bucket(row["outcome_type"])["total_usd"] += usd
+
+        for e in verified.values():
+            _bucket(e["outcome"])["verified"] += 1
 
         productive_usd = Decimal(0)
         for wid, e in accepted.items():
@@ -2051,6 +2111,7 @@ def create_app(
             "window_days": days,
             "generated_at": now,
             "since_ts": since,
+            "verified_outcomes": len(verified),
             "accepted_outcomes": n,
             "total_usd": float(total_usd),
             "productive_usd": float(productive_usd),
@@ -2063,6 +2124,7 @@ def create_app(
             ),
             "by_outcome_type": {
                 t: {
+                    "verified": b["verified"],
                     "accepted": b["accepted"],
                     "productive_usd": float(b["productive_usd"]),
                     "total_usd": float(b["total_usd"]),
@@ -2420,6 +2482,44 @@ def create_app(
         out = _run_view(run)
         out["manifest_hash"] = manifest.manifest_hash
         return out
+
+    @app.post("/workruns/{workrun_id}/accept")
+    def accept_outcome(workrun_id: str, body: AcceptIn, request: Request):
+        """Outcome acceptance (A2′ semantic fix): a VERIFIED run's
+        outcome accepted by a user or automated policy — distinct from
+        the seal itself, which emits 'verified'. This is the event the
+        North-Star denominator actually counts. Idempotent per run —
+        a replayed accept returns the first accepted_at.
+
+        Acceptance trust levels — read `detail.actor` accordingly:
+        - `tenant:<t>`: tenant/service-level acceptance — the tenant
+          API key authenticated, but no end-user is bound. A machine or
+          integration holding the key can produce this event.
+        - `user:<u>@tenant:<t>`: the trusted M2M peer asserted which
+          product user accepted (X-Ewcp-Actor) — a trusted-channel
+          assertion, not end-user-verified auth.
+        - `policy:auto_accept_verified` / `dev:anonymous`: no human in
+          the loop at all.
+        Genuine human-identity acceptance (end-user auth + delegation)
+        is NOT implemented here — deferred to the product identity work
+        tracked for A3/A5. Interpreting CpAO: `accepted_outcomes` mixes
+        all three levels; it is NOT a verified-human-acceptance count."""
+        run = _load_scoped(workrun_id, request)
+        try:
+            result = store.save_outcome_accepted(
+                run,
+                actor=_actor(request, body.accepted_by),
+                via="api",
+            )
+        except KernelError as exc:
+            raise HTTPException(409, str(exc))
+        return {
+            "workrun_id": workrun_id,
+            "status": run.status.value,
+            "accepted": True,
+            "accepted_at": result["accepted_at"],
+            "idempotent_replay": result["replay"],
+        }
 
     @app.get("/workruns/{workrun_id}/manifest")
     def manifest(workrun_id: str, request: Request):

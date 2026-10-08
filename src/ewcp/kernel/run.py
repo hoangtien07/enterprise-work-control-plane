@@ -58,6 +58,7 @@ class WorkRunEngine:
         grant_issuer: GrantIssuer | None = None,
         grant_ttl_s: float = 3600,
         seal_key_id: str | None = None,
+        auto_accept_verified: bool = False,
     ) -> None:
         self._registry = registry
         self._outcomes = outcomes
@@ -66,6 +67,11 @@ class WorkRunEngine:
         self._seal_key_id = seal_key_id
         self._issuer = grant_issuer or GrantIssuer()
         self._grant_ttl_s = grant_ttl_s
+        # A2′ acceptance policy: emit an 'accepted' outcome event right
+        # after a successful seal (actor='policy:auto_accept_verified')
+        # — keeps the North-Star denominator alive on surfaces that have
+        # no human accept step. Off unless the operator opts in.
+        self._auto_accept_verified = auto_accept_verified
         self._runs: list[WorkRun] = []
 
     def runs(self) -> list[WorkRun]:
@@ -341,10 +347,9 @@ class WorkRunEngine:
         if self._store is None:
             return
         if manifest is not None:
-            # seal commit: the VERIFIED row and its accepted-outcome
-            # metric event in one tx (spec §11/§16 North-Star
-            # denominator — recorded at the seal itself so every
-            # surface that closes a run counts it, idempotent per run)
+            # seal commit: the VERIFIED row + its verified-outcome
+            # metric event + the manifest in ONE tx — a crash can
+            # never leave a verified run whose proof row is missing
             self._store.save_run_accepted(
                 run,
                 detail={
@@ -352,11 +357,16 @@ class WorkRunEngine:
                     if run.task.outcome_type == GENERAL_OUTCOME_TYPE
                     else "pack"
                 },
+                manifest=manifest,
             )
+            if self._auto_accept_verified:
+                self._store.save_outcome_accepted(
+                    run,
+                    actor="policy:auto_accept_verified",
+                    via="policy",
+                )
         else:
             self._store.save_run(run)
-        if manifest is not None:
-            self._store.save_manifest(manifest)
         if run.bundle is not None:
             self._store.save_bundle(run.bundle, run.workrun_id)
 
