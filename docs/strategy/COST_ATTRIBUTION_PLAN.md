@@ -14,6 +14,14 @@ packs.
 - Native DeerFlow executions (ewcp-product) do **not** reach the kernel
   ledger: no workrun exists, no virtual key, cost stays inside the DeerFlow
   runtime.
+- **Today's metric is GOVERNED CpAO, not Platform CpAO**: native DeerFlow
+  runs contribute neither numerator spend nor denominator acceptances —
+  `accepted_outcomes` counts governed-lane acceptance events only
+  (and across all trust levels — tenant-key M2M, trusted-peer user
+  assertion, and policy/dev auto-accept; it is not a
+  verified-human-acceptance count). Platform-wide CpAO (native + governed)
+  is deferred to A3/A6; DeerFlow attribution itself lands with the
+  contract below, not in the A2′ semantic fix.
 
 ## Attribution contract (target)
 

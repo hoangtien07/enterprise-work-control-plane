@@ -424,6 +424,40 @@ class SqliteStore:
             # sqlite3 defers a write txn until commit — without this the
             # lock is held until close() and the rename rolls back.
             self._conn.commit()
+        # A2′ idempotency hardening: the dedupe SELECTs in
+        # save_run_accepted/save_outcome_accepted run under an
+        # instance-local lock only — two connections racing the same
+        # workrun can both pass the SELECT and both INSERT. Enforce
+        # (tenant, workrun, resolution) uniqueness for outcome
+        # verified/accepted events in the schema instead. Legacy DBs
+        # may already hold duplicates from before the dedupe existed:
+        # collapse them to the earliest row first, else CREATE UNIQUE
+        # INDEX fails. SELECT-gated like the rename above so a clean
+        # store takes no write lock.
+        has_dupes = self._conn.execute(
+            "SELECT 1 FROM metric_events"
+            " WHERE kind='outcome' AND resolution IN ('verified','accepted')"
+            " GROUP BY tenant_id, workrun_id, resolution"
+            " HAVING COUNT(*) > 1 LIMIT 1"
+        ).fetchone()
+        if has_dupes:
+            self._conn.execute(
+                "DELETE FROM metric_events"
+                " WHERE kind='outcome'"
+                " AND resolution IN ('verified','accepted')"
+                " AND id NOT IN ("
+                "   SELECT MIN(id) FROM metric_events"
+                "   WHERE kind='outcome'"
+                "     AND resolution IN ('verified','accepted')"
+                "   GROUP BY tenant_id, workrun_id, resolution)"
+            )
+            self._conn.commit()
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_metric_events_outcome"
+            " ON metric_events(tenant_id, workrun_id, resolution)"
+            " WHERE kind='outcome'"
+            "   AND resolution IN ('verified','accepted')"
+        )
         self._lock = threading.Lock()
 
     def close(self) -> None:
@@ -471,22 +505,29 @@ class SqliteStore:
                 "SELECT usd, tokens FROM ledger WHERE workrun_id=?",
                 (run.workrun_id,),
             ).fetchall()
-            self._insert_metric_event(
-                run.task.tenant_id,
-                "outcome",
-                outcome=run.task.outcome_type,
-                workrun_id=run.workrun_id,
-                resolution="verified",
-                detail={
-                    "usd": float(
-                        sum(Decimal(u) for u, _ in ledger_rows)
-                    ),
-                    "tokens": sum(t for _, t in ledger_rows),
-                    "calls": len(ledger_rows),
-                    "cost_coverage": ["llm_gateway"],
-                    **(detail or {}),
-                },
-            )
+            try:
+                self._insert_metric_event(
+                    run.task.tenant_id,
+                    "outcome",
+                    outcome=run.task.outcome_type,
+                    workrun_id=run.workrun_id,
+                    resolution="verified",
+                    detail={
+                        "usd": float(
+                            sum(Decimal(u) for u, _ in ledger_rows)
+                        ),
+                        "tokens": sum(t for _, t in ledger_rows),
+                        "calls": len(ledger_rows),
+                        "cost_coverage": ["llm_gateway"],
+                        **(detail or {}),
+                    },
+                )
+            except sqlite3.IntegrityError:
+                # uq_metric_events_outcome: a second connection already
+                # committed this workrun's verified event — the SELECT
+                # above ran on our stale snapshot. Already counted; the
+                # run/manifest rows staged in this tx still commit.
+                pass
 
     def save_outcome_accepted(
         self,
@@ -500,7 +541,9 @@ class SqliteStore:
         accepted_at), the true North-Star denominator. KernelError
         unless the run is VERIFIED. Idempotent per workrun_id: a replay
         returns the first acceptance ({'replay': True}), never a
-        second event."""
+        second event — enforced by uq_metric_events_outcome, so the
+        guarantee holds across connections, not just this instance's
+        lock."""
         if run.status is not TaskStatus.VERIFIED:
             raise KernelError(
                 f"workrun {run.workrun_id} is {run.status.value} — "
@@ -517,15 +560,30 @@ class SqliteStore:
                 return {"accepted_at": row[0], "replay": True}
             ts = time.time()
             detail = {"actor": actor, "via": via}
-            self._insert_metric_event(
-                run.task.tenant_id,
-                "outcome",
-                outcome=run.task.outcome_type,
-                workrun_id=run.workrun_id,
-                resolution="accepted",
-                detail=detail,
-                ts=ts,
-            )
+            try:
+                self._insert_metric_event(
+                    run.task.tenant_id,
+                    "outcome",
+                    outcome=run.task.outcome_type,
+                    workrun_id=run.workrun_id,
+                    resolution="accepted",
+                    detail=detail,
+                    ts=ts,
+                )
+            except sqlite3.IntegrityError:
+                # uq_metric_events_outcome: a second connection won the
+                # insert race — its row is committed (the constraint
+                # only fires against committed state), but our snapshot
+                # predates it. Drop the snapshot and read the winner's
+                # accepted_at back for the same replay contract.
+                self._conn.rollback()
+                row = self._conn.execute(
+                    "SELECT ts FROM metric_events"
+                    " WHERE tenant_id=? AND kind='outcome'"
+                    " AND resolution='accepted' AND workrun_id=?",
+                    (run.task.tenant_id, run.workrun_id),
+                ).fetchone()
+                return {"accepted_at": row[0], "replay": True}
             return {"accepted_at": ts, "replay": False}
 
     def _save_run_rows(self, run: WorkRun) -> None:

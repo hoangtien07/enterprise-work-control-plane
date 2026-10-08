@@ -651,6 +651,61 @@ def test_legacy_accepted_events_migrate_to_verified(tmp_path):
     assert evs == {"wr-legacy": "verified", "wr-real": "accepted"}
 
 
+def test_accept_concurrent_two_connections_single_event(tmp_path):
+    """Two store objects on the same db file racing
+    save_outcome_accepted: the uq_metric_events_outcome constraint makes
+    exactly one row land; the loser replays the winner's accepted_at —
+    the instance-local lock alone could not guarantee this."""
+    import threading
+
+    db = tmp_path / "s.db"
+    store1 = SqliteStore(db)
+    engine = WorkRunEngine(ExecutorRegistry(), store=store1)
+    engine._registry.register(ExecutionStrategy.DETERMINISTIC, _Noop())
+    run = engine.run(
+        TaskRequest(
+            intent="x",
+            mode=TaskMode.GOVERNED_WORKFLOW,
+            outcome_type="invoice_recon",
+            tenant_id="demo",
+        ),
+        ExecutionStrategy.DETERMINISTIC,
+    )
+    engine.close(run, [StateCheck("ok", CheckResult.PASS)])
+    run = store1.load_run(run.workrun_id)
+
+    store2 = SqliteStore(db)
+    results, errors = [], []
+    barrier = threading.Barrier(3)
+
+    def accept(store, actor):
+        barrier.wait()
+        try:
+            results.append(
+                store.save_outcome_accepted(run, actor=actor, via="api")
+            )
+        except Exception as exc:  # collected — asserted below
+            errors.append(exc)
+
+    t1 = threading.Thread(target=accept, args=(store1, "tenant:demo"))
+    t2 = threading.Thread(target=accept, args=(store2, "tenant:demo"))
+    t1.start()
+    t2.start()
+    barrier.wait()
+    t1.join()
+    t2.join()
+
+    assert errors == []
+    evs = [
+        e
+        for e in store1.list_metric_events("demo", kind="outcome")
+        if e["resolution"] == "accepted"
+    ]
+    assert len(evs) == 1
+    assert sorted(r["replay"] for r in results) == [False, True]
+    assert results[0]["accepted_at"] == results[1]["accepted_at"]
+
+
 class _Noop:
     def execute(self, ctx, task, complete):
         complete()

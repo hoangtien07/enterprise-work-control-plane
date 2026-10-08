@@ -177,8 +177,10 @@ class BudgetSettleIn(BaseModel):
 
 
 class AcceptIn(BaseModel):
-    # POST /workruns/{id}/accept — self-declared display name only; the
-    # audit identity derives from the authenticated principal (_actor).
+    # POST /workruns/{id}/accept — self-declared display name only; it
+    # is NOT identity evidence. The audit principal derives from the
+    # authenticated tenant key (and X-Ewcp-Actor when a trusted peer
+    # asserts it) — see accept_outcome for the trust levels.
     # No free-text field: metric_events is append-only telemetry that
     # survives run deletion (hashes/ids only — never customer text).
     accepted_by: str | None = None
@@ -2019,6 +2021,12 @@ def create_app(
           save_outcome_accepted (POST …/accept or the
           auto_accept_verified policy), ts = accepted_at. A sealed run
           nobody accepted is verified but NOT in this denominator.
+          Interpretation limits: acceptance events span three trust
+          levels (tenant-key M2M `tenant:<t>`, trusted-peer user
+          assertion `user:<u>@tenant:<t>`, and `policy:`/`dev:` with no
+          human in the loop — see accept_outcome). This denominator
+          counts all of them; it is NOT a verified-human-acceptance
+          count until the delegated-identity work lands (A3/A5).
         - total_usd: every ledger entry with at >= since across ALL
           the tenant's runs — failed/cancelled/abandoned spend is real
           cost and stays in the numerator (that's what "cost per
@@ -2033,6 +2041,13 @@ def create_app(
         inside it counts its acceptance but only its in-window spend —
         windowed cost, not lifetime cost. Tenant-scoped like every
         other read; pinned by tests/test_cost_per_accepted_outcome.py.
+
+        Scope: this is GOVERNED CpAO — the kernel's ledger only meters
+        what flows through it (LLM-gateway calls on governed lanes).
+        Native DeerFlow runs neither seal nor write kernel ledger rows,
+        so they contribute nothing here; platform-wide CpAO (native +
+        governed) is deferred to the cost-attribution work (A3/A6,
+        docs/strategy/COST_ATTRIBUTION_PLAN.md).
         """
         tenant = _auth_tenant(request) or tenant_id
         if not tenant:
@@ -2474,7 +2489,21 @@ def create_app(
         outcome accepted by a user or automated policy — distinct from
         the seal itself, which emits 'verified'. This is the event the
         North-Star denominator actually counts. Idempotent per run —
-        a replayed accept returns the first accepted_at."""
+        a replayed accept returns the first accepted_at.
+
+        Acceptance trust levels — read `detail.actor` accordingly:
+        - `tenant:<t>`: tenant/service-level acceptance — the tenant
+          API key authenticated, but no end-user is bound. A machine or
+          integration holding the key can produce this event.
+        - `user:<u>@tenant:<t>`: the trusted M2M peer asserted which
+          product user accepted (X-Ewcp-Actor) — a trusted-channel
+          assertion, not end-user-verified auth.
+        - `policy:auto_accept_verified` / `dev:anonymous`: no human in
+          the loop at all.
+        Genuine human-identity acceptance (end-user auth + delegation)
+        is NOT implemented here — deferred to the product identity work
+        tracked for A3/A5. Interpreting CpAO: `accepted_outcomes` mixes
+        all three levels; it is NOT a verified-human-acceptance count."""
         run = _load_scoped(workrun_id, request)
         try:
             result = store.save_outcome_accepted(
