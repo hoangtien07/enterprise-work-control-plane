@@ -75,6 +75,12 @@ from slowapi.middleware import SlowAPIMiddleware
 from slowapi.util import get_remote_address
 from starlette.concurrency import run_in_threadpool
 
+from ewcp.kernel.errors import (
+    BudgetAdmissionStateError,
+    BudgetCapMismatch,
+    BudgetExceeded,
+    KernelError,
+)
 from ewcp.kernel.evidence import (
     compute_seal,
     CheckResult,
@@ -142,6 +148,30 @@ class DecisionIn(BaseModel):
     decided_by: str | None = None
     answer: str  # approve | reject | request_changes, or an ask-back option
     decision_id: str | None = None  # answering a specific pending decision
+
+
+class BudgetAdmissionIn(BaseModel):
+    """POST /budget/admissions — the product lane's pre-call budget gate
+    (A3 Task 5 contract; docs/vnext/A3_BUDGET_ADMISSION.md).
+
+    `cap_usd` is pinned at the account's first admission and immutable
+    after; `reserve_usd` is the caller's worst-case estimate for the one
+    physical call this admission covers. Money fields are Decimal —
+    pydantic accepts str|float|int, and the API echoes them as strings."""
+
+    tenant_id: str | None = None  # dev mode only (no tenant keys)
+    execution_run_id: str
+    cap_usd: Decimal
+    reserve_usd: Decimal
+
+
+class BudgetSettleIn(BaseModel):
+    """Metered result of the admitted call — charged into the ledger
+    under the admission's execution_run_id."""
+
+    tokens: int
+    usd: Decimal
+    model: str = ""
 
 
 class ScheduleIn(BaseModel):
@@ -263,6 +293,7 @@ def create_app(
     llm_api_key: str | None = None,
     llm_model: str = "gemini-3.5-flash",
     llm_budget_usd: float = 0.50,
+    budget_admission_ttl_s: float = 300.0,
     extra_specs: tuple[OutcomeSpec, ...] = (),
     foundation_port=None,
     foundation_cfg=None,
@@ -2416,6 +2447,174 @@ def create_app(
             # workruns (IDOR)
             raise HTTPException(404, f"unknown schedule {schedule_id}")
         return s
+
+    # --- Budget admission (A3 Task 5) --------------------------------
+    # The kernel is the hard-cap authority for product-lane paid model
+    # calls: the product's MODEL_PHYSICAL middleware admits (precheck +
+    # reserve) BEFORE the provider is invoked, settles the metered
+    # charge after, and releases on call failure. `usd` fields round-
+    # trip as strings — money never goes through REAL.
+
+    def _budget_detail(exc: KernelError, error: str, **extra) -> dict:
+        return {"error": error, "message": str(exc), **extra}
+
+    @app.post("/budget/admissions", status_code=201)
+    @limiter.limit(rate_limit)
+    def admit_budget(body: BudgetAdmissionIn, request: Request):
+        """precheck + reserve in one transaction. Deny (402) happens
+        BEFORE the provider call; `Idempotency-Key` dedupes client
+        retries (replay returns the same reservation)."""
+        auth_tenant = _auth_tenant(request)
+        tenant = auth_tenant or body.tenant_id
+        if not tenant:
+            raise HTTPException(
+                422, "tenant_id required when no api keys are configured"
+            )
+        if (
+            auth_tenant is not None
+            and body.tenant_id is not None
+            and body.tenant_id != auth_tenant
+        ):
+            raise HTTPException(
+                403, "tenant_id does not match the authenticated key"
+            )
+        idem_key = (request.headers.get("idempotency-key") or "").strip()
+        if len(idem_key) > 255:
+            raise HTTPException(
+                422, "Idempotency-Key too long (max 255 chars)"
+            )
+        try:
+            result = store.admit_spend(
+                tenant_id=tenant,
+                execution_run_id=body.execution_run_id,
+                cap_usd=body.cap_usd,
+                reserve_usd=body.reserve_usd,
+                admission_key=idem_key or None,
+                ttl_s=budget_admission_ttl_s,
+            )
+        except BudgetExceeded as exc:
+            view = store.budget_account_view(tenant, body.execution_run_id)
+            raise HTTPException(
+                402,
+                _budget_detail(
+                    exc,
+                    "budget_exceeded",
+                    spent_usd=(
+                        str(view["spent_usd"]) if view else None
+                    ),
+                    reserved_usd=(
+                        str(view["reserved_usd"]) if view else None
+                    ),
+                    cap_usd=str(view["cap_usd"]) if view else None,
+                ),
+            )
+        except BudgetCapMismatch as exc:
+            view = store.budget_account_view(tenant, body.execution_run_id)
+            raise HTTPException(
+                409,
+                _budget_detail(
+                    exc,
+                    "cap_mismatch",
+                    cap_usd=str(view["cap_usd"]) if view else None,
+                ),
+            )
+        except KernelError as exc:
+            raise HTTPException(422, str(exc))
+        payload = {
+            "admission_id": result["admission_id"],
+            "execution_run_id": body.execution_run_id,
+            "cap_usd": str(result["cap_usd"]),
+            "spent_usd": str(result["spent_usd"]),
+            "reserved_usd": str(result["reserved_usd"]),
+            "reserve_usd": str(result["reserve_usd"]),
+            "expires_at": result["expires_at"],
+        }
+        if result["replayed"]:
+            return JSONResponse(
+                payload,
+                status_code=200,
+                headers={"Idempotent-Replay": "true"},
+            )
+        return payload
+
+    def _load_admission_scoped(admission_id: str, request: Request):
+        """Resolve an admission to its tenant, hiding cross-tenant
+        existence — same 404 rule as workruns/schedules."""
+        tenant_of_record = store.admission_tenant(admission_id)
+        if tenant_of_record is None:
+            raise HTTPException(404, f"unknown admission {admission_id}")
+        tenant = _auth_tenant(request)
+        if tenant is not None and tenant_of_record != tenant:
+            raise HTTPException(404, f"unknown admission {admission_id}")
+        return tenant_of_record
+
+    @app.post("/budget/admissions/{admission_id}/settle")
+    @limiter.limit(rate_limit)
+    def settle_budget(
+        admission_id: str, body: BudgetSettleIn, request: Request
+    ):
+        """Charge the metered cost and close the reservation. Idempotent:
+        a replay returns the recorded charge without double-writing."""
+        _load_admission_scoped(admission_id, request)
+        try:
+            result = store.settle_admission(
+                admission_id=admission_id,
+                usd=body.usd,
+                tokens=body.tokens,
+                model=body.model,
+            )
+        except BudgetAdmissionStateError as exc:
+            raise HTTPException(409, str(exc))
+        except KernelError as exc:
+            raise HTTPException(422, str(exc))
+        return {
+            "admission_id": result["admission_id"],
+            "settled": True,
+            "replayed": result["replayed"],
+            "charged_usd": str(result["charged_usd"]),
+            "tokens": result["tokens"],
+            "spent_usd": str(result["spent_usd"]),
+            "overshoot": result["overshoot"],
+        }
+
+    @app.post("/budget/admissions/{admission_id}/release")
+    @limiter.limit(rate_limit)
+    def release_budget(admission_id: str, request: Request):
+        """Close a pending reservation with no charge — the admitted
+        call failed before metering. Idempotent on released rows."""
+        _load_admission_scoped(admission_id, request)
+        try:
+            result = store.release_admission(admission_id=admission_id)
+        except BudgetAdmissionStateError as exc:
+            raise HTTPException(409, str(exc))
+        return {
+            "admission_id": result["admission_id"],
+            "released": result["released"],
+        }
+
+    @app.get("/budget/accounts/{execution_run_id}")
+    @limiter.limit(rate_limit)
+    def budget_account(execution_run_id: str, request: Request):
+        """Audit view: the run's pinned cap, ledger spend, and open
+        reservations. Tenant-scoped like every other read."""
+        tenant = _auth_tenant(request)
+        if tenant is None:
+            raise HTTPException(
+                422, "tenant_id required when no api keys are configured"
+            )
+        view = store.budget_account_view(tenant, execution_run_id)
+        if view is None:
+            raise HTTPException(
+                404, f"unknown budget account {execution_run_id}"
+            )
+        return {
+            "execution_run_id": view["execution_run_id"],
+            "tenant_id": view["tenant_id"],
+            "cap_usd": str(view["cap_usd"]),
+            "spent_usd": str(view["spent_usd"]),
+            "reserved_usd": str(view["reserved_usd"]),
+            "created_at": view["created_at"],
+        }
 
     @app.post("/schedules")
     @limiter.limit(rate_limit)
