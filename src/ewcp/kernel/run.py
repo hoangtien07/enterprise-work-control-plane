@@ -340,7 +340,21 @@ class WorkRunEngine:
     ) -> None:
         if self._store is None:
             return
-        self._store.save_run(run)
+        if manifest is not None:
+            # seal commit: the VERIFIED row and its accepted-outcome
+            # metric event in one tx (spec §11/§16 North-Star
+            # denominator — recorded at the seal itself so every
+            # surface that closes a run counts it, idempotent per run)
+            self._store.save_run_accepted(
+                run,
+                detail={
+                    "lane": "general"
+                    if run.task.outcome_type == GENERAL_OUTCOME_TYPE
+                    else "pack"
+                },
+            )
+        else:
+            self._store.save_run(run)
         if manifest is not None:
             self._store.save_manifest(manifest)
         if run.bundle is not None:

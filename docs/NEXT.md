@@ -146,6 +146,20 @@ cosmetic nhưng nên audit plan-shape trước investor demo; revise
 contract chạy được nhưng prompt rule "model output = lựa chọn" cần
 check thêm trên revision_note (hiện đi thẳng vào plan attempt).
 
+Done 2026-10-08: North-Star metric `/metrics/cost-per-accepted-outcome`
+(spec §11/§16, roadmap A2/S2) — `metric_events` kind `"outcome"`:
+`save_run_accepted` ghi event `resolution="accepted"` trong CÙNG
+transaction với run VERIFIED (không thể lệch denominator/seal, dedup
+per workrun_id — double-seal/resume không đếm đôi), detail mang
+ledger-derived `{usd, tokens, calls, lane}` ($ từ ledger, invariant 7).
+Emit ở `engine._persist` (manifest path) nên mọi seal surface (API,
+cli, invoke sub-run) đếm như nhau. Endpoint trả `accepted_outcomes`,
+`total_usd` (mọi ledger $ trong window — failed/open/retries vẫn là
+cost thật), `productive_usd` (subset của accepted runs, ≤ total),
+`cost_per_accepted_outcome` = total/accepted + `by_outcome_type`.
+Store += `spend_since` (ledger join workruns — tenant partition qua
+workruns, không có tenant col trên ledger).
+
 ## Quy tắc queue
 
 - Không đụng items DEFERRED trong atlas (`03_DECISION_ATLAS.md`) — chúng
