@@ -52,6 +52,7 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -221,6 +222,12 @@ def _prefix_hash(intent: str) -> str:
     phrasing. Stored, never the prefix itself (PII)."""
     norm = unicodedata.normalize("NFC", intent.strip().lower())
     return hashlib.sha256(norm[:32].encode()).hexdigest()[:16]
+
+
+# Trusted M2M actor assertion: `user:<id>`-style principal names a
+# trusted peer may forward on X-Ewcp-Actor (see _actor). Bounded so the
+# header cannot smuggle structure into the audit principal.
+_ACTOR_HEADER = re.compile(r"[a-z][a-z0-9_]*:[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}")
 
 
 def _tenant_keys_from_env() -> dict[str, str]:
@@ -650,9 +657,34 @@ def create_app(
         """The deciding principal — derived from the authenticated
         tenant key, never trusted from the request body. The body's
         `decided_by` is kept as decider_label (display text) and logged
-        when it disagrees with the principal."""
+        when it disagrees with the principal.
+
+        A trusted M2M peer holding the tenant key (the product's
+        extension) may assert the acting product user through the
+        `X-Ewcp-Actor` header, recorded as `<actor>@tenant:<tenant>` so
+        the audit principal binds the individual user under the tenant
+        credential. The header is only honored alongside tenant-key
+        auth; a malformed value falls back to the tenant principal."""
         tenant = _auth_tenant(request)
         if tenant is not None:
+            asserted = request.headers.get("x-ewcp-actor")
+            if asserted is not None:
+                asserted = asserted.strip()
+                if _ACTOR_HEADER.fullmatch(asserted):
+                    if declared and declared != asserted:
+                        logger.info(
+                            "decision declared_by %r recorded as label — "
+                            "audit identity is %r@tenant:%s",
+                            declared,
+                            asserted,
+                            tenant,
+                        )
+                    return f"{asserted}@tenant:{tenant}"
+                logger.warning(
+                    "decision ignored malformed X-Ewcp-Actor %r — "
+                    "falling back to tenant principal",
+                    asserted,
+                )
             principal = f"tenant:{tenant}"
             if declared and declared != principal:
                 logger.info(

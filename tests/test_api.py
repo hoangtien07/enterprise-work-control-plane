@@ -765,6 +765,41 @@ def test_decision_surfaced_on_run_view(keyed_client):
     ).status_code == 409
 
 
+def test_decision_actor_header_binds_product_user(keyed_client):
+    """A trusted M2M peer (the product extension, holding the tenant
+    key) asserts the acting user via X-Ewcp-Actor: the audit principal
+    becomes `<actor>@tenant:<tenant>` instead of the bare tenant."""
+    h = {"X-Api-Key": "k-a", "X-Ewcp-Actor": "user:u-42"}
+    body = _post_run_keyed(keyed_client, "k-a").json()
+    _answer_pending(keyed_client, body, headers=h)
+    wid = body["workrun_id"]
+    keyed_client.post(
+        f"/workruns/{wid}/decisions", headers=h,
+        json={"decided_by": "user:u-42", "answer": "reject"},
+    )
+    got = keyed_client.get(f"/workruns/{wid}", headers=h).json()
+    assert got["decision"] == {
+        "answer": "reject",
+        "decided_by": "user:u-42@tenant:tenant-a",
+        "decider_label": "user:u-42",
+    }
+
+
+def test_decision_actor_header_malformed_falls_back(keyed_client):
+    """A malformed X-Ewcp-Actor never reaches the audit principal —
+    the decision records the tenant principal instead of guessing."""
+    h = {"X-Api-Key": "k-a", "X-Ewcp-Actor": "not an actor!!"}
+    body = _post_run_keyed(keyed_client, "k-a").json()
+    _answer_pending(keyed_client, body, headers=h)
+    wid = body["workrun_id"]
+    keyed_client.post(
+        f"/workruns/{wid}/decisions", headers=h,
+        json={"decided_by": "boss@cty.vn", "answer": "approve"},
+    )
+    got = keyed_client.get(f"/workruns/{wid}", headers=h).json()
+    assert got["decision"]["decided_by"] == "tenant:tenant-a"
+
+
 def test_index_serves_demo_ui(client):
     r = client.get("/")
     assert r.status_code == 200
