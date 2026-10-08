@@ -357,6 +357,26 @@ class SqliteStore:
                 "ALTER TABLE ledger"
                 " ADD COLUMN virtual_key TEXT NOT NULL DEFAULT ''"
             )
+        # migration: A2′ semantic fix — outcome events written at seal
+        # time used to carry resolution='accepted', but the seal is the
+        # VERIFIED transition; acceptance is a separate user/policy
+        # event. Legacy seal-emitted rows (always stamped with
+        # ledger-derived "calls" in detail) are verified semantics —
+        # genuine acceptance rows carry {"actor","via"} instead and
+        # must NOT be renamed on later boots.
+        # SELECT-gated: a second store on the same db (tests, sidecar
+        # readers) must not take the write lock when nothing migrates.
+        has_legacy = self._conn.execute(
+            "SELECT 1 FROM metric_events"
+            " WHERE kind='outcome' AND resolution='accepted'"
+            " AND detail_json LIKE '%\"calls\"%' LIMIT 1"
+        ).fetchone()
+        if has_legacy:
+            self._conn.execute(
+                "UPDATE metric_events SET resolution='verified'"
+                " WHERE kind='outcome' AND resolution='accepted'"
+                " AND detail_json LIKE '%\"calls\"%'"
+            )
         self._lock = threading.Lock()
 
     def close(self) -> None:
@@ -369,23 +389,33 @@ class SqliteStore:
             self._save_run_rows(run)
 
     def save_run_accepted(
-        self, run: WorkRun, detail: dict | None = None
+        self,
+        run: WorkRun,
+        detail: dict | None = None,
+        manifest: VerificationManifest | None = None,
     ) -> None:
-        """Seal commit: the run's VERIFIED row and its accepted-outcome
-        metric event land in ONE transaction — the North-Star
-        denominator can never drift from the status it counts (a crash
-        between separate commits would leave a sealed run the metric
-        stream missed, or an acceptance row on an unsealed run).
-        Idempotent on workrun_id: a replayed seal write (resume,
-        double-persist) never double-counts. Spend fields are summed
-        from the ledger inside the same tx — the ledger is the $ truth
-        (invariant 7), never caller-supplied numbers."""
+        """Seal commit: the run's VERIFIED row, its verified-outcome
+        metric event, and (when given) the manifest land in ONE
+        transaction — a crash can never split a sealed run from the
+        manifest/metric that proves it. Idempotent on workrun_id: a
+        replayed seal write (resume, double-persist) never
+        double-counts. Spend fields are summed from the ledger inside
+        the same tx — the ledger is the $ truth (invariant 7), never
+        caller-supplied numbers.
+
+        The event is resolution='verified' (seal semantics, ts =
+        verified_at); acceptance is recorded separately by
+        save_outcome_accepted. `detail.cost_coverage` stamps which
+        spend classes the usd covers — today the ledger holds only LLM
+        gateway calls."""
         with self._lock, self._conn:
             self._save_run_rows(run)
+            if manifest is not None:
+                self._save_manifest_row(manifest)
             exists = self._conn.execute(
                 "SELECT 1 FROM metric_events"
                 " WHERE tenant_id=? AND kind='outcome'"
-                " AND resolution='accepted' AND workrun_id=?",
+                " AND resolution='verified' AND workrun_id=?",
                 (run.task.tenant_id, run.workrun_id),
             ).fetchone()
             if exists is not None:
@@ -399,16 +429,60 @@ class SqliteStore:
                 "outcome",
                 outcome=run.task.outcome_type,
                 workrun_id=run.workrun_id,
-                resolution="accepted",
+                resolution="verified",
                 detail={
                     "usd": float(
                         sum(Decimal(u) for u, _ in ledger_rows)
                     ),
                     "tokens": sum(t for _, t in ledger_rows),
                     "calls": len(ledger_rows),
+                    "cost_coverage": ["llm_gateway"],
                     **(detail or {}),
                 },
             )
+
+    def save_outcome_accepted(
+        self,
+        run: WorkRun,
+        *,
+        actor: str,
+        via: str,
+        note: str | None = None,
+    ) -> dict:
+        """Acceptance event — a VERIFIED run's outcome accepted by a
+        user or an automated policy. Emits resolution='accepted' (ts =
+        accepted_at), the true North-Star denominator. KernelError
+        unless the run is VERIFIED. Idempotent per workrun_id: a replay
+        returns the first acceptance ({'replay': True}), never a
+        second event."""
+        if run.status is not TaskStatus.VERIFIED:
+            raise KernelError(
+                f"workrun {run.workrun_id} is {run.status.value} — "
+                "only VERIFIED runs can be accepted"
+            )
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT ts FROM metric_events"
+                " WHERE tenant_id=? AND kind='outcome'"
+                " AND resolution='accepted' AND workrun_id=?",
+                (run.task.tenant_id, run.workrun_id),
+            ).fetchone()
+            if row is not None:
+                return {"accepted_at": row[0], "replay": True}
+            ts = time.time()
+            detail = {"actor": actor, "via": via}
+            if note:
+                detail["note"] = note
+            self._insert_metric_event(
+                run.task.tenant_id,
+                "outcome",
+                outcome=run.task.outcome_type,
+                workrun_id=run.workrun_id,
+                resolution="accepted",
+                detail=detail,
+                ts=ts,
+            )
+            return {"accepted_at": ts, "replay": False}
 
     def _save_run_rows(self, run: WorkRun) -> None:
         """save_run without the lock/tx wrapper — for callers already
@@ -668,20 +742,26 @@ class SqliteStore:
 
     def save_manifest(self, manifest: VerificationManifest) -> None:
         with self._lock, self._conn:
-            self._conn.execute(
-                "INSERT OR REPLACE INTO manifests"
-                " (workrun_id, checks_json, manifest_hash, seal,"
-                "  deliverables_json, key_id)"
-                " VALUES (?,?,?,?,?,?)",
-                (
-                    manifest.workrun_id,
-                    _checks_to_json(manifest.checks),
-                    manifest.manifest_hash,
-                    manifest.seal,
-                    json.dumps(list(manifest.deliverables)),
-                    manifest.key_id,
-                ),
-            )
+            self._save_manifest_row(manifest)
+
+    def _save_manifest_row(self, manifest: VerificationManifest) -> None:
+        """save_manifest without the lock/tx wrapper — for callers
+        already inside `with self._lock, self._conn` composing one
+        transaction (see `save_run_accepted`'s seal commit)."""
+        self._conn.execute(
+            "INSERT OR REPLACE INTO manifests"
+            " (workrun_id, checks_json, manifest_hash, seal,"
+            "  deliverables_json, key_id)"
+            " VALUES (?,?,?,?,?,?)",
+            (
+                manifest.workrun_id,
+                _checks_to_json(manifest.checks),
+                manifest.manifest_hash,
+                manifest.seal,
+                json.dumps(list(manifest.deliverables)),
+                manifest.key_id,
+            ),
+        )
 
     def load_manifest(self, workrun_id: str) -> VerificationManifest:
         with self._lock:
@@ -928,12 +1008,17 @@ class SqliteStore:
     #        "run"     — run resolution: "sealed_approved" | "rejected"
     #                   | "resubmit" | "failed" ("abandoned" is an
     #                   age-derived state, also read-computed).
-    #        "outcome" — North-Star denominator (spec §11/§16):
-    #                   resolution "accepted" = run sealed VERIFIED,
+    #        "outcome" — North-Star bookkeeping (spec §11/§16):
+    #                   resolution "verified" = run sealed VERIFIED,
     #                   written by save_run_accepted in the seal's own
     #                   transaction (idempotent per workrun_id). ts is
-    #                   accepted_at; detail carries ledger-derived
-    #                   {usd, tokens, calls, lane}.
+    #                   verified_at; detail carries ledger-derived
+    #                   {usd, tokens, calls, lane, cost_coverage}.
+    #                   resolution "accepted" = a user or automated
+    #                   policy accepted the VERIFIED outcome, written
+    #                   by save_outcome_accepted (idempotent). ts is
+    #                   accepted_at; detail carries {actor, via} —
+    #                   the metric denominator is acceptance, not seal.
     # Rows carry hashes/ids only — intent text never lands here (PII).
 
     def _insert_metric_event(
