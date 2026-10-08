@@ -295,3 +295,13 @@ verify ở `docs/strategy/EXECUTION_STRATEGY_VNEXT.md`:
 Methodology: áp superpowers workflow (plan doc `docs/plans/` → worker
 session per task → per-task review → verification-before-completion) —
 `EXECUTION_STRATEGY_VNEXT.md` §3.
+
+## Batch 9 — Repository governance (founder-forwarded audit, 2026-10-08)
+
+Adopted repo topology: **4 active + 1 vendor mirror** —
+`ewcp-product` (base `product/vnext`) + `enterprise-work-control-plane`
+(base `main`) + `erp-enterprise-app` + `erp-platform-deploy` (đang chờ
+founder tạo) + `erpnext` mirror. `erp-ewcp-bridge` = module trong
+`erp-enterprise-app`, KHÔNG repo riêng. `erp_app` (rỗng) → đổi tên hoặc
+xóa. Không gộp kernel vào product; không dev trên `main`/`ewcp/main`
+của product. Chi tiết + code ownership: `docs/architecture/REPOSITORY_MAP.md`.
