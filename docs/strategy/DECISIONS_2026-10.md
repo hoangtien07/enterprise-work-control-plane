@@ -317,3 +317,19 @@ của product. Chi tiết + code ownership: `docs/architecture/REPOSITORY_MAP.md
 - **FAC user model:** hybrid — service-account scoped cho reads,
   delegated creds chỉ cho audit-critical paths.
 - **A3 gate:** plan doc → founder review → spawn execution.
+
+## Batch 11 — A2′ CpAO semantic fix (2026-10-08, issue #105)
+
+- Seal emit `resolution="verified"`, KHÔNG "accepted" — verified ≠
+  accepted. Acceptance = event riêng.
+- `POST /workruns/{id}/accept` cho human acceptance; auto-accept chỉ qua
+  policy flag `EWCP_AUTO_ACCEPT_VERIFIED` (default on ở no-key dev mode,
+  off khi keyed) — keyed deployment phải opt-in vì acceptance của tenant
+  không được tự động hóa âm thầm.
+- Seal commit = 1 transaction (run + manifest + verified event); crash
+  giữa tx = không có partial state.
+- Migration rename legacy accepted→verified áp cho DB cũ, discriminator
+  = detail chứa `"calls"` (seal-derived) vs `{actor,via}` (acceptance
+  thật). SELECT-gated.
+- DeerFlow-lane attribution contract: `docs/strategy/COST_ATTRIBUTION_PLAN.md`
+  — virtual-key per execution_run_id, CpAO denominator vẫn chỉ governed.
