@@ -305,3 +305,15 @@ founder tạo) + `erpnext` mirror. `erp-ewcp-bridge` = module trong
 `erp-enterprise-app`, KHÔNG repo riêng. `erp_app` (rỗng) → đổi tên hoặc
 xóa. Không gộp kernel vào product; không dev trên `main`/`ewcp/main`
 của product. Chi tiết + code ownership: `docs/architecture/REPOSITORY_MAP.md`.
+
+## Batch 10 — Blocker resolutions (founder, 2026-10-08)
+
+- **`erp-enterprise-app`:** founder đổi tên `erp_app` (rỗng) →
+  `erp-enterprise-app` — giữ URL history. `erp-ewcp-bridge` là module
+  trong repo này (Batch 9).
+- **FAC runtime test env:** chờ G1 blueprint site — không build
+  bridge-read cho tới khi có site ≥2 Company/≥2 user để chạy permission
+  tests. Nếu G1 chậm → scope hẹp = whitelisted read methods thay FAC.
+- **FAC user model:** hybrid — service-account scoped cho reads,
+  delegated creds chỉ cho audit-critical paths.
+- **A3 gate:** plan doc → founder review → spawn execution.
