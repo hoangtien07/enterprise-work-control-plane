@@ -117,13 +117,16 @@ spec (có sẵn hoặc brainstorm)
 
 ### 3.3 Discipline luôn-giữ
 
-- Một PR = một concern (AGENTS.md). Nhánh từ `main` mới nhất.
+- Một PR = một concern (AGENTS.md). Nhánh `devin/<ts>-<slug>` tách từ
+  **base branch của repo đó** — xem `docs/architecture/REPOSITORY_MAP.md`
+  §4 (kernel → `main`; ewcp-product → `product/vnext`, TUYỆT ĐỐI không
+  feature-merge vào `main` upstream mirror hay `ewcp/main` frozen).
 - TDD: test fail trước khi implement (đã là AGENTS rule — giờ có plan
   doc bắt buộc ghi test nào cho từng task).
 - Không sửa test/validator/fixture để pass (AGENTS invariant 9).
 - Không completion claim khi thiếu fresh verification evidence.
 - Merge flow đã pin trong memory: fetch `pull/<N>` → merge `--no-ff` trên
-  main → push → mới xóa nhánh.
+  **base branch của repo** → push → mới xóa nhánh.
 
 ## 4. Stage map cập nhật
 
