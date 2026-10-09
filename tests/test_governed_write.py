@@ -445,7 +445,12 @@ def test_execute_happy_path(env):
     kinds = [c[0] for c in STUB.calls]
     assert kinds == ["create"]
     assert STUB.last_payload["payload_hash"] == pa["payload_hash"]
-    assert STUB.last_payload["approved_by"] == "user:app@tenant:tenant-a"
+    # the bridge wire carries the bound decision as a nested object
+    # (ewcp_bridge.write reads decision.approved_by/payload_hash)
+    assert (
+        STUB.last_payload["decision"]["approved_by"]
+        == "user:app@tenant:tenant-a"
+    )
 
 
 # --- reconcile / UNKNOWN ----------------------------------------------

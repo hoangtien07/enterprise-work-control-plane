@@ -102,16 +102,18 @@ class WriteOutcome:
 
 def bridge_payload(pa: Mapping[str, Any]) -> dict:
     """What the bridge method receives — the canonical §2.1 payload plus
-    the approval stamps it writes onto the PO's custom fields
-    (ewcp_payload_hash / ewcp_approved_by / ewcp_requester)."""
+    `payload_hash` and the bound `decision` subtree
+    (`{decision_id, approved_by, approved_at, payload_hash}`). The G1′
+    bridge (`ewcp_bridge.write`) reads `decision.approved_by` /
+    `decision.payload_hash` from the nested object — the stored
+    ProposedAction's shape verbatim, not a flattened projection."""
     from .proposed_action import canonical_payload
 
     out = dict(canonical_payload(pa))
     out["payload_hash"] = pa.get("payload_hash")
     dec = pa.get("decision")
     if isinstance(dec, Mapping):
-        out["approved_by"] = dec.get("approved_by")
-        out["decision_id"] = dec.get("decision_id")
+        out["decision"] = dict(dec)
     return out
 
 
