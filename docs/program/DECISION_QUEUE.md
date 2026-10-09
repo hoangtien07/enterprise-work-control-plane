@@ -18,15 +18,22 @@ Locked decisions (Batch 7–11) are NOT re-listed — see
 | ID | Decision | Gate | Safe fallback |
 |---|---|---|---|
 | C02 | Accounting policy/entity/CoA source + responsible accountant | G1/G2 pilot | synthetic accounting only, no compliance claims |
-| C03 | Local inference GPU + approved provider/model for residency | GP-02 real data | fail-closed sensitive data; synthetic only |
-| C04 | FAC licensing + read transport REUSE/SKIP after runtime audit | A4a | whitelisted bridge reads only |
-| C05 | Governed-write policy bundle — 8 questions in `docs/program/plans/2026-10-08-A5b-governed-write.md` open-questions (approver roles/quorum, expiry default+sweep, G1′-vs-G1 sufficiency, `EWCP Write` role vs stock, Supplier allowlist, trusted-channel actor vs delegated-identity, principal-key bypass residual risk, decimal canonicalization) | A5b | demo-only draft PO under scoped test identity |
 | C06 | Pilot design partner + data sharing consent | Pilot | internal/synthetic alpha |
 | C07 | External provider/egress allowlist + telemetry retention | Alpha | `local_only` deny by default for sensitive data |
 | C08 | ERP/Frappe app distribution license posture | Commercial | internal/staging only |
 | C09 | Alpha/pilot SLO numeric targets + support staffing | Alpha/Pilot | measure baselines first; no GO without threshold |
-| C10 | A5a contract design choices — 5 questions in `docs/program/plans/2026-10-09-A5a-capability-contract.md` §8 (idem-conflict 409 on `/tasks`, contract_version field vs header, `GET /outcomes` extension vs `/capabilities`, `timeout_s` unenforced, `X-Ewcp-Actor` optional) | A5a impl start | worker defaults documented in plan §8 |
 
 ## Answered this cycle
+
+| C01 | G1 staging | **ANSWERED 2026-10-09:** option B — G1′ local Docker for contract/integration/demo work; prod-shaped staging mandatory only before real-user Alpha acceptance |
+| C03 | GPU/local inference | **ANSWERED 2026-10-09:** defer purchase + no rented GPU; run ONE bounded Ollama spike (tool calling, correctness, tok/s, memory, egress); no production-ready claim until positive live test |
+| C04 | FAC | **ANSWERED 2026-10-09:** SKIP — narrow audited REST/bridge surface only; revisit on concrete generic-DocType requirement |
+| C05 | ERP write gate | **ANSWERED 2026-10-09:** A5b stays disabled for real ERP; only controlled draft-PO on G1′ synthetic; 8 proofs required pre-prod (auth req/approver binding, separate authority, payload-hash, perms, idempotency, UNKNOWN reconcile, no unrestricted write APIs, default-deny external_write); no submit/pay/cancel/posting; trust-boundary PRs hold for founder review |
+| C10 | A5a §8 | **ANSWERED 2026-10-09:** legacy /tasks kept; contract_version=field; /outcomes extension; timeout_s unenforced for A5a only (external writes need bounded timeouts + UNKNOWN reconcile); X-Ewcp-Actor = trusted M2M assertion — NOT verified human identity; must prove product-session binding + block client impersonation before real ERP writes |
+| A6-07 | workrun_status projection | **ANSWERED 2026-10-09:** APPROVED small list projection on GET /runs (no N+1); define freshness/reconciliation |
+| A6-11 | nav naming | **ANSWERED 2026-10-09:** NO rename of whole Workspace to "Kiểm chứng"; use "Công việc"/"Không gian làm việc"; "Kiểm chứng" reserved for governed verification surfaces |
+| A6-12 | i18n | **ANSWERED 2026-10-09:** Vietnamese-first pilot APPROVED; no large i18n project |
+| INFRA | minimum-cost first | **ANSWERED 2026-10-09:** Cloudflare Free Tunnel+Access → existing Docker host; 1-5 alpha users; no paid purchases until measured need; evaluate Oracle Always Free ARM64 (no blind migration); CF Workers AI free for approved non-sensitive; Ollama for local-only; NO ERPNext/DeerFlow migration into Workers |
+| P0/P1 | founder priority fixes | **RECORDED 2026-10-09:** P0 GP-01 secure exec (real isolated sandbox, no host bash for untrusted, artifact existence proof); P0 governed writes stay G1′-only; P1 oracle normalization; P1 recursion/429 (in flight); P1 cost controls (run + tenant/day/month); P1 A6 browser E2E |
 
 _(none yet)_
