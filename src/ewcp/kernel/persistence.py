@@ -433,6 +433,34 @@ class SqliteStore:
                 " WHERE tenant_id IS NULL"
             )
             self._conn.commit()
+        # rows whose workrun_id is not a workrun at all: admission-
+        # settle ledger entries keyed by a product execution_run_id
+        # (tenant lives on the admission row) and intent-routing spends
+        # `intent:<tenant>:<ns>` — both were silently excluded from
+        # spend_since. SELECT-gated like the other migrations so it
+        # also repairs rows written by #113-era code (where the ALTER
+        # already ran and ledger_needs_backfill is False).
+        ledger_has_unscoped = self._conn.execute(
+            "SELECT 1 FROM ledger WHERE tenant_id IS NULL"
+            " AND (workrun_id LIKE 'intent:%' OR EXISTS (SELECT 1"
+            "   FROM budget_admissions a"
+            "   WHERE a.execution_run_id=ledger.workrun_id)) LIMIT 1"
+        ).fetchone()
+        if ledger_has_unscoped:
+            self._conn.execute(
+                "UPDATE ledger SET tenant_id=(SELECT a.tenant_id"
+                "   FROM budget_admissions a"
+                "   WHERE a.execution_run_id=ledger.workrun_id)"
+                " WHERE tenant_id IS NULL AND EXISTS (SELECT 1"
+                "   FROM budget_admissions a"
+                "   WHERE a.execution_run_id=ledger.workrun_id)"
+            )
+            self._conn.execute(
+                "UPDATE ledger SET tenant_id="
+                " substr(workrun_id, 8, instr(substr(workrun_id,8),':')-1)"
+                " WHERE tenant_id IS NULL AND workrun_id LIKE 'intent:%'"
+            )
+            self._conn.commit()
         # migration: A2′ semantic fix — outcome events written at seal
         # time used to carry resolution='accepted', but the seal is the
         # VERIFIED transition; acceptance is a separate user/policy
@@ -954,7 +982,17 @@ class SqliteStore:
             " FROM workruns WHERE workrun_id=?",
             (workrun_id,),
         ).fetchone()
-        return (row[0], row[1]) if row else (None, None)
+        if row:
+            return (row[0], row[1])
+        if workrun_id.startswith("intent:"):
+            # intent-routing model charges carry their tenant in the
+            # synthetic id `intent:<tenant>:<ns>` minted at the intake
+            # BudgetGuard (app.py) — no workrun row ever exists for
+            # them, but the spend still belongs to the tenant's CpAO
+            parts = workrun_id.split(":", 2)
+            if len(parts) == 3 and parts[1]:
+                return (parts[1], None)
+        return (None, None)
 
     def save_spend(self, entry: SpendEntry) -> None:
         with self._lock, self._conn:

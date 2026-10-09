@@ -890,6 +890,128 @@ def test_no_pending_flag_no_reconcile(tmp_path):
     assert [e["resolution"] for e in evs] == ["verified"]
 
 
+def test_reconcile_skips_deleted_pending_run(tmp_path):
+    """Review finding (post-#113): delete_run keeps metric_events, so a
+    VERIFIED+pending run that is later deleted leaves its verified
+    event behind — reconcile must SKIP the orphan, not raise
+    KernelError and take boot down with it."""
+    import json
+    import sqlite3
+
+    db = tmp_path / "s.db"
+    store1 = SqliteStore(db)
+    engine1 = WorkRunEngine(
+        ExecutorRegistry(), store=store1, auto_accept_verified=True
+    )
+    engine1._registry.register(ExecutionStrategy.DETERMINISTIC, _Noop())
+    run = engine1.run(
+        TaskRequest(
+            intent="x",
+            mode=TaskMode.GOVERNED_WORKFLOW,
+            outcome_type="invoice_recon",
+            tenant_id="demo",
+        ),
+        ExecutionStrategy.DETERMINISTIC,
+    )
+    engine1.close(run, [StateCheck("ok", CheckResult.PASS)])
+    conn = sqlite3.connect(str(db))
+    conn.execute("DELETE FROM metric_events WHERE resolution='accepted'")
+    conn.commit()
+    conn.close()
+    # retention sweep removes the run; the pending verified event stays
+    store1.delete_run(run.workrun_id)
+
+    store2 = SqliteStore(db)
+    engine2 = WorkRunEngine(
+        ExecutorRegistry(), store=store2, auto_accept_verified=True
+    )
+    assert engine2.reconcile_unaccepted_policy() == []
+
+
+def test_intent_routing_spend_is_tenant_scoped(tmp_path):
+    """Intent-router model charges use synthetic ids
+    `intent:<tenant>:<ns>` with no workrun row — their spend still
+    belongs to the tenant's CpAO numerator."""
+    store = SqliteStore(tmp_path / "s.db")
+    store.save_spend(
+        SpendEntry(
+            workrun_id=f"intent:demo:{time.time_ns()}",
+            model="m",
+            tokens=10,
+            usd=Decimal("0.05"),
+            at=time.time(),
+        )
+    )
+    rows = store.spend_since("demo", 0)
+    assert len(rows) == 1
+    assert Decimal(rows[0]["usd"]) == Decimal("0.05")
+    assert store.spend_since("other-tenant", 0) == []
+
+
+def test_legacy_admission_ledger_rows_backfill(tmp_path):
+    """Pre-#113 admission-settle rows carry a product execution_run_id
+    (no workrun row) — the tenant must be recovered from the
+    budget_admissions row on reopen."""
+    import sqlite3
+    import time as _time
+
+    db = tmp_path / "s.db"
+    SqliteStore(db).close()
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "INSERT INTO budget_admissions"
+        " (admission_id, tenant_id, execution_run_id, reserve_usd,"
+        "  status, created_at, expires_at)"
+        " VALUES ('adm-1','demo','exec-adm-1','1.0','settled',0,0)"
+    )
+    conn.execute(
+        "INSERT INTO ledger (workrun_id, model, tokens, usd, at,"
+        " virtual_key, tenant_id, outcome_type)"
+        " VALUES ('exec-adm-1','m',5,'0.25',?,'vk',NULL,NULL)",
+        (_time.time(),),
+    )
+    conn.commit()
+    conn.close()
+
+    store = SqliteStore(db)
+    rows = store.spend_since("demo", 0)
+    assert len(rows) == 1
+    assert Decimal(rows[0]["usd"]) == Decimal("0.25")
+
+
+def test_legacy_intent_ledger_rows_backfill(tmp_path):
+    """Pre-fix intent-routing rows sit at tenant_id NULL — parsed back
+    from the synthetic id on reopen; rows no source can scope stay
+    NULL without breaking the open (SELECT-gate stays honest)."""
+    import sqlite3
+    import time as _time
+
+    db = tmp_path / "s.db"
+    SqliteStore(db).close()
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "INSERT INTO ledger (workrun_id, model, tokens, usd, at,"
+        " virtual_key, tenant_id, outcome_type)"
+        " VALUES ('intent:legacy:42','m',5,'0.10',?,'vk',NULL,NULL)",
+        (_time.time(),),
+    )
+    conn.execute(
+        "INSERT INTO ledger (workrun_id, model, tokens, usd, at,"
+        " virtual_key, tenant_id, outcome_type)"
+        " VALUES ('gone-forever','m',5,'0.99',?,'vk',NULL,NULL)",
+        (_time.time(),),
+    )
+    conn.commit()
+    conn.close()
+
+    store = SqliteStore(db)
+    assert len(store.spend_since("legacy", 0)) == 1
+    # unrecoverable row stays unscoped, open is unharmed
+    assert store.spend_since("gone-forever", 0) == []
+    store2 = SqliteStore(db)
+    assert len(store2.spend_since("legacy", 0)) == 1
+
+
 class _Noop:
     def execute(self, ctx, task, complete):
         complete()
