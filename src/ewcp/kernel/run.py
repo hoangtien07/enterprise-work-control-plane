@@ -348,7 +348,14 @@ class WorkRunEngine:
             return []
         out = []
         for _tenant_id, workrun_id in self._store.unaccepted_policy_verified():
-            run = self._store.load_run(workrun_id)
+            try:
+                run = self._store.load_run(workrun_id)
+            except KernelError:
+                # the verified event outlived its run — delete_run
+                # keeps metric_events (telemetry) while removing the
+                # workrun row; nothing left to accept, skip instead
+                # of crashing boot
+                continue
             if run.status is not TaskStatus.VERIFIED:
                 continue
             self._store.save_outcome_accepted(
