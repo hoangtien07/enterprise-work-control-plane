@@ -129,6 +129,7 @@ from ewcp.outcomes.dossier_check.spec import SPEC as DOSSIER_SPEC
 from ewcp.outcomes.invoice_recon.spec import SPEC
 from ewcp.outcomes.three_way_match.spec import SPEC as THREE_WAY_SPEC
 from ewcp.outcomes.congno_doi_chieu.spec import SPEC as CONGNO_SPEC
+from ewcp.outcomes.erp_reads.spec import SPEC as ERP_READS_SPEC
 from ewcp.runtime.deterministic import DeterministicExecutor
 from ewcp.runtime.gemini_client import GeminiClient
 from ewcp.runtime.llm_gateway import BudgetGuard, LLMGateway
@@ -546,6 +547,7 @@ def create_app(
     outcomes.register(DOSSIER_SPEC)
     outcomes.register(THREE_WAY_SPEC)
     outcomes.register(CONGNO_SPEC)
+    outcomes.register(ERP_READS_SPEC)
     for _spec in extra_specs:
         # pack seam: a new outcome registers here — no other app.py
         # line (factory/grants/ask-back/decisions/router) needs it
