@@ -472,7 +472,9 @@ def test_api_key_required_when_configured(keyed_client):
 
 
 def test_tenant_derived_from_key_not_claimed(keyed_client):
-    """A forged tenant_id field cannot escape the key's tenant."""
+    """A forged tenant_id field cannot escape the key's tenant —
+    WP-A5a invoke contract (spec 006 §3): the mismatch is rejected
+    outright (403 tenant_mismatch), not silently re-scoped."""
     invoices_zip = _zip_of(FIX / "invoices")
     books = (FIX / "books" / "misa_export.csv").read_bytes()
     r = keyed_client.post(
@@ -485,8 +487,8 @@ def test_tenant_derived_from_key_not_claimed(keyed_client):
             "books": ("b.csv", books, "text/csv"),
         },
     )
-    assert r.status_code == 200
-    assert r.json()["tenant_id"] == "tenant-a"
+    assert r.status_code == 403
+    assert r.json()["error"] == "tenant_mismatch"
 
 
 def test_cross_tenant_run_hidden(keyed_client):

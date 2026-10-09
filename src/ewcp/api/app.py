@@ -88,6 +88,12 @@ from ewcp.kernel.evidence import (
     StateCheck,
     VerificationManifest,
 )
+from ewcp.capability.descriptor import (
+    CAPABILITY_CONTRACT_VERSION,
+    capability_id,
+    descriptor_for,
+)
+from ewcp.foundation.invoke import _KERNEL_CTX_KEYS
 from ewcp.kernel.errors import KernelError
 from ewcp.kernel.gateway import CapabilityGateway
 from ewcp.kernel.models import (
@@ -139,6 +145,100 @@ _MULTIPART_OVERHEAD = 1024 * 1024
 # stay absent rather than zero-filled.
 def _count_key(k: str) -> str:
     return k[2:] if k.startswith("n_") else k
+
+
+# --- WP-A5a governed-invoke contract ----------------------------------
+# Context keys the kernel owns — stripped from caller-supplied form
+# fields BEFORE context validation on the invoke route: the in-process
+# invoker's reserved set (foundation/invoke.py:70-80) plus the invoke
+# subtree and the request correlation fields (kernel-stamped, never
+# caller-bound) plus grant/scope-looking fields — inert by construction
+# (grants are minted from executor required_scopes, run.py:81-106) but
+# stripped anyway so nothing caller-shaped reaches run state.
+_INVOKE_CTX_STRIP = _KERNEL_CTX_KEYS | frozenset(
+    {
+        "invoke",
+        "capability_id",
+        "contract_version",
+        "invocation_id",
+        "execution_run_id",
+        "granted_scopes",
+        "grant",
+        "capability_grant",
+    }
+)
+
+# Stable error codes per docs/specs/006 — the wire body is
+# {detail, error, message, ...extra}: `detail` keeps the plain-HTTP
+# contract FastAPI clients already parse; `error` is the machine code.
+_INVOKE_STATUS_ERRORS = {
+    401: "unauthenticated",
+    403: "tenant_mismatch",
+    404: "unknown_capability",
+    409: "conflict",
+    413: "payload_too_large",
+    422: "invalid_request",
+}
+
+
+class _InvokeHTTPError(HTTPException):
+    """HTTPException carrying a stable machine `code` — raised by the
+    invoke-path helpers so the route can emit the structured contract
+    shape; on other routes it degrades to the plain HTTPException body."""
+
+    def __init__(self, status_code: int, detail: str, code: str = ""):
+        super().__init__(status_code=status_code, detail=detail)
+        self.code = code
+
+
+def _invoke_error(status: int, code: str, message: str, **extra):
+    return JSONResponse(
+        status_code=status,
+        content={
+            "detail": message,
+            "error": code,
+            "message": message,
+            **extra,
+        },
+    )
+
+
+def _invoke_exc(exc: HTTPException):
+    """Map an HTTPException from a shared helper to the contract body —
+    a tagged _InvokeHTTPError keeps its code; anything else maps by
+    status so callers never see the bare {detail} shape on this route."""
+    code = getattr(exc, "code", None) or _INVOKE_STATUS_ERRORS.get(
+        exc.status_code, "invalid_request"
+    )
+    return _invoke_error(exc.status_code, code, str(exc.detail))
+
+
+def _request_fingerprint(
+    capability: str, form, uploads: dict[str, list[tuple[str, bytes]]]
+) -> str:
+    """sha256 over the semantic request: capability id + every non-file
+    form field (post-parse) + per-slot sorted (sha256, name) members.
+    Zip slots fingerprint their members, not the container bytes — the
+    same docs re-zipped bind the same key."""
+    fields: dict[str, list[str]] = {}
+    for k, v in form.multi_items():
+        if isinstance(v, UploadFile):
+            continue
+        fields.setdefault(k, []).append(str(v))
+    canon = {
+        "capability_id": capability,
+        "fields": {k: sorted(vs) for k, vs in sorted(fields.items())},
+        "files": {
+            slot: sorted(
+                [hashlib.sha256(d).hexdigest(), n]
+                for n, d in members
+            )
+            for slot, members in sorted(uploads.items())
+        },
+    }
+    return hashlib.sha256(
+        json.dumps(canon, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 logger = logging.getLogger(__name__)
@@ -883,6 +983,13 @@ def create_app(
         return out
 
     def _run_view(run) -> dict:
+        # WP-A5a correlation echo: the invoke route stamps this subtree
+        # at dispatch; on every other intake (/tasks, schedule, email)
+        # it is absent and the echo fields read None rather than
+        # leaking a stale caller claim
+        invoke_ctx = run.task.context.get("invoke")
+        if not isinstance(invoke_ctx, dict):
+            invoke_ctx = {}
         view = {
             "workrun_id": run.workrun_id,
             "tenant_id": run.task.tenant_id,
@@ -892,6 +999,10 @@ def create_app(
                 run.status.value, run.status.value
             ),
             "intent": run.task.intent,
+            "capability_id": invoke_ctx.get("capability_id"),
+            "contract_version": invoke_ctx.get("contract_version"),
+            "invocation_id": invoke_ctx.get("invocation_id"),
+            "execution_run_id": invoke_ctx.get("execution_run_id"),
             "thread_id": run.task.context.get("thread_id"),
             # G5: which optional inputs this attempt ran without
             "input_flags": list(run.task.context.get("input_flags") or ()),
@@ -1092,8 +1203,10 @@ def create_app(
             raw = out.get(f.name)
             if raw is None or raw == "":
                 if f.required:
-                    raise HTTPException(
-                        422, f"missing context field: {f.name}"
+                    raise _InvokeHTTPError(
+                        422,
+                        f"missing context field: {f.name}",
+                        code="missing_required_input",
                     )
                 if f.default is not None:
                     out[f.name] = f.default
@@ -1114,10 +1227,11 @@ def create_app(
                 else:
                     out[f.name] = str(raw)
             except (TypeError, ValueError):
-                raise HTTPException(
+                raise _InvokeHTTPError(
                     422,
                     f"context field {f.name} must be {f.type} "
                     f"(got {raw!r})",
+                    code="schema_invalid",
                 )
         return out
 
@@ -1140,10 +1254,11 @@ def create_app(
             if not files:
                 continue
             if len(files) > 1 and not req.multiple:
-                raise HTTPException(
+                raise _InvokeHTTPError(
                     422,
                     f"{name} chỉ nhận một file "
                     f"({len(files)} file được gửi)",
+                    code="schema_invalid",
                 )
             cap = max_zip_bytes if req.is_zip else max_books_bytes
             members: list[tuple[str, bytes]] = []
@@ -1151,17 +1266,22 @@ def create_app(
             for f in files:
                 data = await f.read(cap + 1)
                 if len(data) > cap:
-                    raise HTTPException(413, f"{name} exceeds {cap} bytes")
+                    raise _InvokeHTTPError(
+                        413,
+                        f"{name} exceeds {cap} bytes",
+                        code="payload_too_large",
+                    )
                 total += len(data)
                 if req.is_zip:
                     zip_fields.append(name)
                     if len(zip_fields) > 1:
                         # one zip archive per request — accepting two
                         # doubles the upload/disk allowance
-                        raise HTTPException(
+                        raise _InvokeHTTPError(
                             400,
                             "chỉ nhận một zip mỗi yêu cầu "
                             f"({' hoặc '.join(sorted(set(zip_fields)))})",
+                            code="schema_invalid",
                         )
                     members.extend(
                         _read_zip_payloads(
@@ -1171,8 +1291,10 @@ def create_app(
                 else:
                     members.append((f.filename or "", data))
             if len(files) > 1 and total > max_unpacked_bytes:
-                raise HTTPException(
-                    413, f"{name} combined upload exceeds cap"
+                raise _InvokeHTTPError(
+                    413,
+                    f"{name} combined upload exceeds cap",
+                    code="payload_too_large",
                 )
             uploads[name] = members
         return uploads
@@ -1733,21 +1855,54 @@ def create_app(
                     }
                     for f in s.context_schema
                 ],
+                # WP-A5a: the invoke contract's descriptor rides along
+                # so a consumer discovers callable shape and governance
+                # metadata in one listing (spec 006 §2)
+                "capability": descriptor_for(
+                    s, idempotency_ttl_s=idempotency_ttl_s
+                ),
             }
             for s in outcomes.specs()
         ]
 
-    @app.post("/outcomes/{outcome_type}/run")
-    @limiter.limit(run_rate_limit)
-    async def run_outcome(outcome_type: str, request: Request):
-        """Direct-run endpoint generated per registered outcome: upload
-        the spec's declared inputs + context fields -> one governed
-        run. A pack gets this endpoint for free at register() time."""
+    @app.get("/outcomes/{outcome_type}")
+    def get_outcome_descriptor(outcome_type: str, request: Request):
+        """WP-A5a: the CapabilityDescriptor for one outcome — the
+        machine-readable invoke contract (spec 006 §2)."""
+        try:
+            _auth_tenant(request)
+        except HTTPException as exc:
+            return _invoke_exc(exc)
         try:
             spec = outcomes.get(outcome_type)
         except Exception:
-            raise HTTPException(404, f"unknown outcome {outcome_type!r}")
-        tenant = _auth_tenant(request)
+            return _invoke_error(
+                404,
+                "unknown_capability",
+                f"unknown outcome {outcome_type!r}",
+            )
+        return descriptor_for(spec, idempotency_ttl_s=idempotency_ttl_s)
+
+    @app.post("/outcomes/{outcome_type}/run")
+    @limiter.limit(run_rate_limit)
+    async def run_outcome(outcome_type: str, request: Request):
+        """The governed invoke path (WP-A5a, spec 006 §3): upload the
+        spec's declared inputs + context fields -> one governed run.
+        `Idempotency-Key` replays are bound to a payload fingerprint —
+        same key + different request bytes is a 409 conflict. Every
+        failure carries the structured {detail,error,message} body."""
+        try:
+            spec = outcomes.get(outcome_type)
+        except Exception:
+            return _invoke_error(
+                404,
+                "unknown_capability",
+                f"unknown outcome {outcome_type!r}",
+            )
+        try:
+            tenant = _auth_tenant(request)
+        except HTTPException as exc:
+            return _invoke_exc(exc)
         _sweep_retention()
         # cheap pre-check before multipart parsing spools the body
         cl = request.headers.get("content-length")
@@ -1761,55 +1916,133 @@ def create_app(
                 )
                 + _MULTIPART_OVERHEAD
             ):
-                raise HTTPException(
-                    413, "request body exceeds upload caps"
+                return _invoke_error(
+                    413,
+                    "payload_too_large",
+                    "request body exceeds upload caps",
                 )
         except ValueError:
             pass
 
         form = await request.form()
+        # declared tenant must agree with the authenticated key before
+        # anything else honors the body (budget admit parity @2610);
+        # tenant_id is a kernel-owned ctx key — stripped from context
+        # regardless (never honored as caller state)
+        declared_tenant = form.get("tenant_id")
+        if (
+            tenant is not None
+            and declared_tenant
+            and str(declared_tenant) != tenant
+        ):
+            return _invoke_error(
+                403,
+                "tenant_mismatch",
+                "tenant_id does not match the authenticated key",
+            )
         if tenant is None:
-            tenant = form.get("tenant_id")
+            tenant = str(declared_tenant) if declared_tenant else ""
             if not tenant:
-                raise HTTPException(
+                return _invoke_error(
                     422,
+                    "missing_required_input",
                     "tenant_id required when no api keys are configured",
+                    missing=["tenant_id"],
                 )
-        # pack-owned context fields arrive as plain form fields
+
+        # contract version gate — v1 is the only wire; an explicit
+        # mismatch conflicts rather than silently degrades
+        contract_version = (str(form.get("contract_version") or "")).strip()
+        if contract_version and contract_version != CAPABILITY_CONTRACT_VERSION:
+            return _invoke_error(
+                409,
+                "unsupported_version",
+                f"contract_version {contract_version!r} unsupported "
+                f"(this kernel speaks {CAPABILITY_CONTRACT_VERSION!r})",
+                supported=[CAPABILITY_CONTRACT_VERSION],
+            )
+
+        # correlation fields — honored as opaque caller metadata,
+        # kernel-stamped into the reserved ctx["invoke"] subtree
+        invocation_id = (str(form.get("invocation_id") or "")).strip()
+        if len(invocation_id) > 255:
+            return _invoke_error(
+                422, "invalid_request", "invocation_id exceeds 255 chars"
+            )
+        if not invocation_id:
+            invocation_id = f"inv-{uuid.uuid4().hex}"
+        execution_run_id = (str(form.get("execution_run_id") or "")).strip()
+        if len(execution_run_id) > 255:
+            return _invoke_error(
+                422, "invalid_request", "execution_run_id exceeds 255 chars"
+            )
+        execution_run_id = execution_run_id or None
+
+        # pack-owned context fields arrive as plain form fields —
+        # kernel-reserved names are stripped before validation so a
+        # caller can never bind thread_id/intent/invoke/etc.
         ctx: dict = {}
         ctx_keys = set(spec.required_context)
         ctx_keys.update(f.name for f in spec.context_schema)
         if spec.route is not None:
             ctx_keys.update(spec.route.context_keys)
         for k in sorted(ctx_keys):
+            if k in _INVOKE_CTX_STRIP:
+                continue
             v = form.get(k)
             if v:
                 ctx[k] = str(v)
-        ctx = _validate_context(spec, ctx)
+        try:
+            ctx = _validate_context(spec, ctx)
+        except HTTPException as exc:
+            return _invoke_exc(exc)
         missing_ctx = [k for k in spec.required_context if k not in ctx]
         if missing_ctx:
-            raise HTTPException(
+            return _invoke_error(
                 422,
+                "missing_required_input",
                 "missing context fields: " + ", ".join(missing_ctx),
+                missing=missing_ctx,
             )
 
-        uploads = await _collect_uploads(request)
+        try:
+            uploads = await _collect_uploads(request)
+        except HTTPException as exc:
+            return _invoke_exc(exc)
         missing = [
             i
             for i in spec.requires_inputs
             if i.required and i.name not in uploads
         ]
         if missing:
-            raise HTTPException(
+            return _invoke_error(
                 422,
+                "missing_required_input",
                 "missing inputs: "
                 + ", ".join(i.label_vn for i in missing),
+                missing=[i.name for i in missing],
             )
+
+        idem_key = (request.headers.get("idempotency-key") or "").strip()
+        if len(idem_key) > 255:
+            return _invoke_error(
+                422, "invalid_request", "Idempotency-Key too long (max 255 chars)"
+            )
+
+        cap_id = capability_id(spec)
+        fingerprint = _request_fingerprint(cap_id, form, uploads)
 
         try:
             intent = spec.intent_template.format(**ctx)
         except Exception:
             intent = spec.intent_template or spec.description
+        ctx["invoke"] = {
+            "capability_id": cap_id,
+            "contract_version": CAPABILITY_CONTRACT_VERSION,
+            "invocation_id": invocation_id,
+            "execution_run_id": execution_run_id,
+            "fingerprint": fingerprint,
+        }
         task = TaskRequest(
             intent=intent,
             mode=TaskMode.GOVERNED_OUTCOME,
@@ -1817,6 +2050,38 @@ def create_app(
             tenant_id=tenant,
             context=ctx,
         )
+
+        # pre-allocate the run so the idempotency claim names it before
+        # dispatch — claim+stub persist atomically, then the engine
+        # reuses the workrun_id (/tasks parity @3032). A losing claim
+        # means the request is a replay: conflict on a mismatched
+        # fingerprint, else the stored run's view + Idempotent-Replay.
+        run = WorkRun(task=task)
+        if idem_key:
+            claimed_wid = store.claim_idempotency_key(
+                tenant, idem_key, run, idempotency_ttl_s
+            )
+            if claimed_wid != run.workrun_id:
+                existing = store.load_run(claimed_wid)
+                prior_ctx = existing.task.context.get("invoke")
+                prior = (
+                    prior_ctx.get("fingerprint")
+                    if isinstance(prior_ctx, dict)
+                    else None
+                )
+                if prior is not None and prior != fingerprint:
+                    return _invoke_error(
+                        409,
+                        "idempotency_payload_mismatch",
+                        "Idempotency-Key already used with a different "
+                        "payload",
+                        capability_id=cap_id,
+                    )
+                return JSONResponse(
+                    _run_view(existing),
+                    headers={"Idempotent-Replay": "true"},
+                )
+
         own_inputs = {r.name for r in spec.requires_inputs}
         _write_uploads(
             task.task_id,
@@ -1825,10 +2090,14 @@ def create_app(
         pipeline = _pipeline_for(task)
         try:
             # worker thread — ingest/analysis CPU must not stall the loop
-            run, pipeline = await run_in_threadpool(_sync_execute, task)
+            run, pipeline = await run_in_threadpool(
+                _sync_execute, task, run.workrun_id
+            )
         except Exception as exc:
-            raise HTTPException(
-                422, f"pipeline failed: {type(exc).__name__}"
+            return _invoke_error(
+                422,
+                "run_failed",
+                f"pipeline failed: {type(exc).__name__}",
             )
         finally:
             _write_summary(task.task_id, outcome_type, pipeline)

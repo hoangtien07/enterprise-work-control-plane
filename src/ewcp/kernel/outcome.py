@@ -61,6 +61,17 @@ GENERAL_OUTCOME_TYPE = "general"
 # Internal namespace — specs starting "__" are kernel-synthesized.
 _RESERVED_OUTCOME_PREFIX = "__"
 
+# Side-effect classes a capability may declare (WP-A5a descriptor):
+# `read_only` touches nothing outside compute, `workspace_write` (the
+# default) only writes the task's own inputs/work dir + store rows,
+# `external_write` reaches outside systems (ERP posts, emails). The
+# A5a contract admits the first two; `external_write` constructs fine
+# but register() rejects it — the unlock is a founder-gated A5b call.
+SIDE_EFFECT_CLASSES = frozenset(
+    {"read_only", "workspace_write", "external_write"}
+)
+SIDE_EFFECT_DENIED = frozenset({"external_write"})
+
 
 @dataclass(frozen=True)
 class InputReq:
@@ -242,6 +253,20 @@ class OutcomeSpec:
     # "interrupt" pauses the run INTERRUPTED so a later attempt can
     # re-drive it (the general-agent slice needs resumability)
     on_crash: str = "fail"
+    # declared blast radius (WP-A5a CapabilityDescriptor): see
+    # SIDE_EFFECT_CLASSES — "workspace_write" is the honest default for
+    # today's packs (their only effects are slot reads + workspace
+    # deliverables + store rows); "external_write" is rejected at
+    # register() until A5b
+    side_effect_class: str = "workspace_write"
+
+    def __post_init__(self) -> None:
+        if self.side_effect_class not in SIDE_EFFECT_CLASSES:
+            raise ValueError(
+                f"outcome {self.outcome_type}: bad side_effect_class "
+                f"{self.side_effect_class!r} "
+                f"(one of {sorted(SIDE_EFFECT_CLASSES)})"
+            )
 
 
 class OutcomeRegistry:
@@ -256,6 +281,13 @@ class OutcomeRegistry:
             raise KernelError(
                 f"outcome_type {name!r} is reserved — the kernel "
                 "owns the general lane and the '__' namespace"
+            )
+        if spec.side_effect_class in SIDE_EFFECT_DENIED:
+            raise KernelError(
+                f"outcome_type {name!r}: side_effect_class "
+                f"{spec.side_effect_class!r} is not invocable in A5a "
+                "— externally write-capable capabilities stay "
+                "unregistered until the founder-gated A5b unlock"
             )
         self._specs[name] = spec
 
