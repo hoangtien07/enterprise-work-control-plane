@@ -16,13 +16,17 @@ embedding adapter resolves the live broker via `get_broker()` —
 
 from __future__ import annotations
 
+import logging
 import secrets
 import threading
+import time
 from dataclasses import dataclass
 from decimal import Decimal
 
-from ewcp.kernel.errors import KernelError
+from ewcp.kernel.errors import KernelError, TenantBudgetExceeded
 from ewcp.runtime.llm_gateway import BudgetGuard, LLMGateway, ModelClient
+
+_log = logging.getLogger(__name__)
 
 _BROKER: "ModelBroker | None" = None
 _BROKER_LOCK = threading.Lock()
@@ -68,6 +72,7 @@ class ModelBroker:
         max_output_tokens: int,
         store=None,
         egress_policy=None,
+        window_caps: tuple = (),
     ) -> None:
         self._gw = LLMGateway(
             client=client,
@@ -77,6 +82,12 @@ class ModelBroker:
         self._cap = Decimal(cap_usd)
         self._max_output_tokens = int(max_output_tokens)
         self._store = store
+        # P1 tenant day/month ceilings: (name, window_seconds, cap)
+        # tuples checked per-call against the shared ledger. A real
+        # breach denies BEFORE the provider is invoked; a failed spend
+        # read is best-effort here (pane path) — the governed
+        # /budget/admissions endpoint fails closed instead.
+        self._window_caps = window_caps
         # Q38/M-EA5: per-tenant data-egress gate checked on every
         # governed call BEFORE the provider client is invoked. None
         # -> default policy (unlisted tenants refuse, fail-closed).
@@ -142,6 +153,37 @@ class ModelBroker:
             )
         return session
 
+    def _check_tenant_windows(self, tenant_id: str | None) -> None:
+        """P1 tenant day/month ceilings — deny BEFORE the provider
+        call when the tenant's rolling-window spend is at cap. The
+        pane path is best-effort on store errors (log + proceed):
+        the governed admission endpoint owns the fail-closed read."""
+        if not self._window_caps or tenant_id is None:
+            return
+        if self._store is None:
+            return
+        now = time.time()
+        for name, secs, cap in self._window_caps:
+            try:
+                spend = self._store.tenant_spend(tenant_id, now - secs)
+            except TenantBudgetExceeded:
+                raise
+            except Exception:
+                _log.warning(
+                    "tenant %s %s-window spend read failed — "
+                    "pane best-effort, call proceeds",
+                    tenant_id,
+                    name,
+                )
+                continue
+            if spend >= cap:
+                raise TenantBudgetExceeded(
+                    tenant_id=tenant_id,
+                    window=name,
+                    spend_usd=spend,
+                    cap_usd=cap,
+                )
+
     def complete(
         self,
         *,
@@ -154,14 +196,15 @@ class ModelBroker:
         max_output_tokens: int | None = None,
         **kwargs,
     ) -> dict:
-        """Governed completion: key -> egress check -> guard ->
-        gateway -> client."""
+        """Governed completion: key -> egress check -> tenant window
+        cap -> guard -> gateway -> client."""
         with self._lock:
             session = self._resolve(virtual_key, workrun_id)
         # Q38: tenant classified sensitive -> the whole turn payload
         # (messages + tool outputs) must not leave the runtime — deny
         # before the gateway/client ever sees it
         self._egress.check(session.tenant_id)
+        self._check_tenant_windows(session.tenant_id)
         bound = (
             max_output_tokens
             if max_output_tokens is not None

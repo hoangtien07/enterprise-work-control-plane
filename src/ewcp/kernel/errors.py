@@ -37,6 +37,30 @@ class BudgetExceeded(KernelError):
     """LLM gateway budget cap hit for a WorkRun."""
 
 
+class TenantBudgetExceeded(BudgetExceeded):
+    """Tenant window cap (day/month) denied spend — a BudgetExceeded
+    whose scope is the tenant's rolling window, not one run's account.
+    Carries the structured fields the API reports: which tenant, which
+    window, the spend measured inside it, and the configured cap."""
+
+    def __init__(
+        self,
+        *,
+        tenant_id: str,
+        window: str,
+        spend_usd,
+        cap_usd,
+    ) -> None:
+        self.tenant_id = tenant_id
+        self.window = window
+        self.spend_usd = spend_usd
+        self.cap_usd = cap_usd
+        super().__init__(
+            f"{tenant_id}: {window}-window tenant spend ${spend_usd}"
+            f" + new spend would breach cap ${cap_usd}"
+        )
+
+
 class BudgetCapMismatch(KernelError):
     """Declared cap differs from the budget account's pinned cap."""
 

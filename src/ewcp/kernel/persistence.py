@@ -33,6 +33,7 @@ from .errors import (
     BudgetExceeded,
     CapabilityDenied,
     KernelError,
+    TenantBudgetExceeded,
 )
 from .evidence import (
     CheckResult,
@@ -1127,6 +1128,52 @@ class SqliteStore:
                 tenant_id, execution_run_id, time.time()
             )
 
+    def _tenant_spend_usd(
+        self, tenant_id: str, since_ts: float, now: float
+    ) -> Decimal:
+        """Tenant spend inside the window [since_ts, now]: settled
+        ledger $ (denormalized tenant_id carries every lane — WP-01,
+        #115's intent:/admission-scoped rows included) PLUS pending
+        unexpired reservations — in-flight holds that may still settle
+        and must count toward the cap or a tenant could overspend by
+        multiplying concurrent runs. Lock-free core of `tenant_spend`;
+        callers inside `with self._lock` use this directly."""
+        spent = sum(
+            (
+                Decimal(r[0])
+                for r in self._conn.execute(
+                    "SELECT usd FROM ledger"
+                    " WHERE tenant_id=? AND at>=?",
+                    (tenant_id, since_ts),
+                ).fetchall()
+            ),
+            Decimal("0"),
+        )
+        reserved = sum(
+            (
+                Decimal(r[0])
+                for r in self._conn.execute(
+                    "SELECT reserve_usd FROM budget_admissions"
+                    " WHERE tenant_id=? AND status='pending'"
+                    " AND expires_at>? AND created_at>=?",
+                    (tenant_id, now, since_ts),
+                ).fetchall()
+            ),
+            Decimal("0"),
+        )
+        return spent + reserved
+
+    def tenant_spend(
+        self, tenant_id: str, since_ts: float
+    ) -> Decimal:
+        """Window spend for one tenant — the numerator tenant caps
+        compare against (rolling windows, not calendar). See
+        `_tenant_spend_usd` for the exact accounting."""
+        with self._lock:
+            return self._tenant_spend_usd(
+                tenant_id, since_ts, time.time()
+            )
+
     def admit_spend(
         self,
         *,
@@ -1136,6 +1183,8 @@ class SqliteStore:
         reserve_usd: Decimal,
         admission_key: str | None,
         ttl_s: float,
+        run_cap_usd: Decimal | None = None,
+        tenant_window_caps: tuple = (),
     ) -> dict:
         """Atomic precheck + reserve — deny BEFORE the call (invariant 7).
 
@@ -1146,7 +1195,17 @@ class SqliteStore:
         original reservation (`replayed=True`), never a second hold.
         Raises BudgetExceeded when spent + open reservations + this
         reserve would breach the cap — the caller must not invoke the
-        provider."""
+        provider.
+
+        `run_cap_usd` is a server-side floor on the run-level cap: the
+        effective ceiling is `min(pinned cap_usd, run_cap_usd)` — the
+        pinned account value never loosens, env only tightens.
+        `tenant_window_caps` = (name, window_seconds, cap_usd) entries
+        (rolling windows): when tenant spend in a window + this reserve
+        would breach the cap, TenantBudgetExceeded names the window.
+        Every configured ceiling is evaluated and the TIGHTEST breach
+        (lowest remaining headroom) names the denial — the lowest
+        applicable cap wins, per P1 cost control."""
         if cap_usd <= 0:
             raise KernelError("cap_usd must be positive")
         if reserve_usd < 0:
@@ -1197,11 +1256,45 @@ class SqliteStore:
             reserved = self._budget_reserved_usd(
                 tenant_id, execution_run_id, now
             )
-            if spent + reserved + reserve_usd > cap_usd:
-                raise BudgetExceeded(
-                    f"{execution_run_id}: spent ${spent} + reserved "
-                    f"${reserved} + reserve ${reserve_usd} would breach "
-                    f"cap ${cap_usd} — denied before the call"
+            cap_eff = (
+                min(recorded_cap, run_cap_usd)
+                if run_cap_usd is not None
+                else recorded_cap
+            )
+            # Every configured ceiling is evaluated and the TIGHTEST
+            # breach (lowest remaining headroom) names the denial — the
+            # lowest applicable cap wins (P1: run-level, then tenant
+            # day/month windows over the shared ledger).
+            run_headroom = cap_eff - spent - reserved
+            if reserve_usd > run_headroom:
+                breach: tuple | None = (
+                    "run",
+                    run_headroom,
+                    spent,
+                    cap_eff,
+                )
+            else:
+                breach = None
+            for name, secs, wcap in tenant_window_caps:
+                w_spend = self._tenant_spend_usd(
+                    tenant_id, now - secs, now
+                )
+                if w_spend + reserve_usd > wcap:
+                    headroom = wcap - w_spend
+                    if breach is None or headroom < breach[1]:
+                        breach = ("tenant", headroom, w_spend, wcap, name)
+            if breach is not None:
+                if breach[0] == "run":
+                    raise BudgetExceeded(
+                        f"{execution_run_id}: spent ${spent} + reserved "
+                        f"${reserved} + reserve ${reserve_usd} would "
+                        f"breach cap ${cap_eff} — denied before the call"
+                    )
+                raise TenantBudgetExceeded(
+                    tenant_id=tenant_id,
+                    window=breach[4],
+                    spend_usd=breach[2],
+                    cap_usd=breach[3],
                 )
             admission_id = f"adm-{uuid.uuid4().hex[:16]}"
             expires_at = now + ttl_s
