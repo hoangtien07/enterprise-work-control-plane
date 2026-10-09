@@ -80,17 +80,28 @@ def _pipeline_factory(task, run_input: Path, out_parent: Path, run_id=None):
     )
 
 
-def _summarize(result, _ctx=None) -> str:
+def _summarize(pipeline) -> dict:
+    """run_summary counters — kernel contract is
+    `summarize(pipeline) -> dict` (n_* int fields surface on the run
+    view's `counts` prefix-stripped). A wrong shape 500s the invoke
+    route AFTER the run completes."""
+    result = getattr(pipeline, "result", None)
     if not isinstance(result, dict):
-        return "erp read"
-    n = 0
+        return {}
     if "rows" in result:
-        n = len(result["rows"])
-    elif "report_result" in result:
-        n = len(result["report_result"])
-    elif "document" in result:
-        return "1 doc"
-    return f"{n} row(s)"
+        return {"n_rows": len(result["rows"])}
+    if "report_result" in result:
+        return {"n_rows": len(result["report_result"])}
+    if "document" in result:
+        return {"n_docs": 1}
+    if "meta" in result:
+        meta = result["meta"]
+        return {
+            "n_fields": len(
+                meta.get("fields") or [] if isinstance(meta, dict) else []
+            )
+        }
+    return {}
 
 
 def build_checks(
@@ -266,6 +277,6 @@ SPEC = OutcomeSpec(
     pipeline_factory=_pipeline_factory,
     build_checks=build_checks,
     summarize=_summarize,
-    result_basename="erp_read",
+    result_basename="erp_read_result.json",
     side_effect_class="read_only",
 )

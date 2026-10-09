@@ -106,12 +106,14 @@ def main() -> int:
     except Exception as e:
         check("meta", False, f"{type(e).__name__}: {e}")
 
-    # 5. deny case — B-owned doc must NOT leak (403 or empty)
+    # 5. deny case — an EXISTING B-owned doc must NOT leak. G1′ seeds
+    # no Company-B invoice, so the deny target is Customer B1 (UP-scoped
+    # out); a nonexistent name answers not_found and would prove nothing.
     try:
         p = run_pack("erp_read_doc", tmp,
-                     doctype="Sales Invoice", name="ACC-SINV-2026-00002")
+                     doctype="Customer", name="EWCP Dev Customer B1")
         check("B-owned doc denied", False,
-              f"LEAKED: {p.result['document'].get('company')}")
+              f"LEAKED: {p.result['document'].get('name')}")
     except ErpApiError as e:
         check("B-owned doc denied", e.error_class == "permission_denied",
               f"{e.error_class} ({e.status})")

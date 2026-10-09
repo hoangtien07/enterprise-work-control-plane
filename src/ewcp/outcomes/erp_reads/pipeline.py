@@ -3,8 +3,8 @@ result + evidence as deterministic steps.
 
 One fetch step (requires ("read", "erp/<capability>/<scope>") — minted
 by the engine like every pack grant) performs the capability's ERP
-call(s); the export step seals `result.json` + `evidence.json` naming
-source_doc_ids / principal / erp_snapshot_time / correlation ids.
+call(s); the export step seals `erp_read_result.json` + `evidence.json`
+naming source_doc_ids / principal / erp_snapshot_time / correlation ids.
 
 No file inputs — parameters arrive via task.context (typed
 context_schema fields); the ERP site itself is env config
@@ -236,7 +236,7 @@ class ErpReadsPipeline:
 
     def export(self) -> None:
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        result_path = self.out_dir / "result.json"
+        result_path = self.out_dir / "erp_read_result.json"
         result_path.write_text(
             json.dumps(self.result, ensure_ascii=False, default=str,
                        indent=2)
