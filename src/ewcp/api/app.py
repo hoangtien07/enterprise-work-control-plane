@@ -3,7 +3,8 @@
 Endpoints:
   GET    /outcomes                   registered outcome specs (wire view)
   POST   /outcomes/{type}/run        direct run — generated per spec
-  GET    /workruns                   list runs (tenant-scoped)
+  GET    /workruns                   workrun_status list projection
+                                     (tenant-scoped; ?workrun_ids=a,b)
   GET    /workruns/{id}              run status + deliverables + ingest errors
   GET    /workruns/{id}/deliverables/{did}  download a produced artifact
   POST   /workruns/{id}/decisions    human approval -> close -> manifest
@@ -2414,13 +2415,32 @@ def create_app(
         return _run_view(run)
 
     @app.get("/workruns")
-    def list_runs(request: Request, tenant_id: str | None = None):
+    def list_runs(
+        request: Request,
+        tenant_id: str | None = None,
+        workrun_ids: str | None = None,
+    ):
+        """A6-07 `workrun_status` list projection (founder-approved):
+        `{workrun_id, status, pending_decision, last_event_at}` per row
+        in ONE batched query — never the per-row `_run_view` fan-out.
+        `status` is the raw TaskStatus value; lifecycle vocabulary is
+        the consumer's projection (ewcp-product `lifecycleStatus`).
+        `?workrun_ids=a,b` scopes the projection to a bound id set.
+        `last_event_at` is the read-through freshness bound — kernel
+        truth at query time; a stale consumer reconciles by
+        `GET /workruns/{id}` on demand, not at list time.
+        Full truth stays on `GET /workruns/{id}`."""
         tenant = _auth_tenant(request) or tenant_id
         if not tenant:
             raise HTTPException(
                 422, "tenant_id required when no api keys are configured"
             )
-        return [_run_view(r) for r in store.list_runs(tenant)]
+        ids = (
+            [s.strip() for s in workrun_ids.split(",") if s.strip()]
+            if workrun_ids is not None
+            else None
+        )
+        return store.list_run_statuses(tenant, workrun_ids=ids)
 
     @app.get("/workruns/{workrun_id}")
     def get_run(workrun_id: str, request: Request):
