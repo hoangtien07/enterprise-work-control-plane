@@ -584,6 +584,11 @@ def create_app(
             )
             if r.status is TaskStatus.INTERRUPTED:
                 _post_resume_decision(r.workrun_id)
+        # #111: a run sealed VERIFIED under auto_accept policy but whose
+        # process died before the policy emit gets its RECORDED intent
+        # replayed here (via='policy-reconcile') — never a forged human
+        # acceptance, idempotent across restarts.
+        engine.reconcile_unaccepted_policy()
         # scheduler loop: one immediate tick catches up runs missed
         # while the process was down (catch-up-once policy), then polls.
         # The same loop drives the periodic retention sweep (M-EA5):

@@ -94,7 +94,11 @@ CREATE TABLE IF NOT EXISTS ledger (
     tokens INTEGER NOT NULL,
     usd TEXT NOT NULL,
     at REAL NOT NULL,
-    virtual_key TEXT NOT NULL DEFAULT ''
+    virtual_key TEXT NOT NULL DEFAULT '',
+    -- WP-01 retention-stable CpAO: tenant/outcome denormalized so the
+    -- row stays tenant-scoped after its workrun is deleted
+    tenant_id TEXT,
+    outcome_type TEXT
 );
 CREATE TABLE IF NOT EXISTS decisions (
     decision_id TEXT PRIMARY KEY,
@@ -401,6 +405,34 @@ class SqliteStore:
                 "ALTER TABLE ledger"
                 " ADD COLUMN virtual_key TEXT NOT NULL DEFAULT ''"
             )
+        # migration: ledger.{tenant_id,outcome_type} — WP-01 retention-
+        # stable cost accounting. Ledger rows are financial telemetry
+        # (model/tokens/usd/at/virtual_key — no PII) and outlive
+        # delete_run; tenancy must live ON the row or spend_since's
+        # workruns join silently drops deleted runs' cost while the
+        # acceptance denominator survives (CpAO drifts down = looks
+        # better = dishonest direction). Backfilled from the live
+        # workrun; rows whose workrun was already deleted by the old
+        # delete_run are gone — unrecoverable, documented there.
+        ledger_needs_backfill = False
+        for col in ("tenant_id", "outcome_type"):
+            if col not in ledger_cols:
+                ledger_needs_backfill = True
+                self._conn.execute(
+                    f"ALTER TABLE ledger ADD COLUMN {col} TEXT"
+                )
+        if ledger_needs_backfill:
+            self._conn.execute(
+                "UPDATE ledger SET"
+                " tenant_id=(SELECT w.tenant_id FROM workruns w"
+                "            WHERE w.workrun_id=ledger.workrun_id),"
+                " outcome_type=(SELECT"
+                "   json_extract(w.task_json,'$.outcome_type')"
+                "   FROM workruns w"
+                "   WHERE w.workrun_id=ledger.workrun_id)"
+                " WHERE tenant_id IS NULL"
+            )
+            self._conn.commit()
         # migration: A2′ semantic fix — outcome events written at seal
         # time used to carry resolution='accepted', but the seal is the
         # VERIFIED transition; acceptance is a separate user/policy
@@ -909,12 +941,31 @@ class SqliteStore:
 
     # --- Spend ledger ---
 
+    def _ledger_scope(self, workrun_id: str) -> tuple[Any, Any]:
+        """(tenant_id, outcome_type) for a ledger row — denormalized at
+        insert so the spend survives delete_run (WP-01). (None, None)
+        when the workrun row doesn't exist — e.g. an admission settle
+        keyed by a product execution_run_id rather than a kernel
+        workrun_id; the tenant column is then the caller's job (see
+        settle_admission)."""
+        row = self._conn.execute(
+            "SELECT tenant_id,"
+            " json_extract(task_json,'$.outcome_type')"
+            " FROM workruns WHERE workrun_id=?",
+            (workrun_id,),
+        ).fetchone()
+        return (row[0], row[1]) if row else (None, None)
+
     def save_spend(self, entry: SpendEntry) -> None:
         with self._lock, self._conn:
+            tenant_id, outcome_type = self._ledger_scope(
+                entry.workrun_id
+            )
             self._conn.execute(
                 "INSERT INTO ledger"
-                " (workrun_id, model, tokens, usd, at, virtual_key)"
-                " VALUES (?,?,?,?,?,?)",
+                " (workrun_id, model, tokens, usd, at, virtual_key,"
+                "  tenant_id, outcome_type)"
+                " VALUES (?,?,?,?,?,?,?,?)",
                 (
                     entry.workrun_id,
                     entry.model,
@@ -922,6 +973,8 @@ class SqliteStore:
                     str(entry.usd),
                     entry.at,
                     entry.virtual_key,
+                    tenant_id,
+                    outcome_type,
                 ),
             )
 
@@ -1169,10 +1222,12 @@ class SqliteStore:
                 usd=usd,
                 virtual_key=f"adm:{admission_id}",
             )
+            _, adm_outcome = self._ledger_scope(execution_run_id)
             self._conn.execute(
                 "INSERT INTO ledger"
-                " (workrun_id, model, tokens, usd, at, virtual_key)"
-                " VALUES (?,?,?,?,?,?)",
+                " (workrun_id, model, tokens, usd, at, virtual_key,"
+                "  tenant_id, outcome_type)"
+                " VALUES (?,?,?,?,?,?,?,?)",
                 (
                     entry.workrun_id,
                     entry.model,
@@ -1180,6 +1235,8 @@ class SqliteStore:
                     str(entry.usd),
                     entry.at,
                     entry.virtual_key,
+                    tenant_id,
+                    adm_outcome,
                 ),
             )
             self._conn.execute(
@@ -1516,6 +1573,26 @@ class SqliteStore:
         )
         return [dict(zip(cols, r)) for r in rows]
 
+    def unaccepted_policy_verified(self) -> list[tuple[str, str]]:
+        """(tenant_id, workrun_id) pairs whose verified event recorded
+        `auto_accept_pending: true` at seal time but no accepted event
+        exists — the crash window between the atomic seal commit and
+        the policy emit (issue #111). Used by boot reconciliation to
+        replay the RECORDED policy intent; never infers acceptance the
+        seal didn't record."""
+        with self._lock:
+            return self._conn.execute(
+                "SELECT v.tenant_id, v.workrun_id FROM metric_events v"
+                " WHERE v.kind='outcome' AND v.resolution='verified'"
+                " AND json_extract(v.detail_json,'$.auto_accept_pending')=1"
+                " AND NOT EXISTS ("
+                "   SELECT 1 FROM metric_events a"
+                "   WHERE a.kind='outcome' AND a.resolution='accepted'"
+                "     AND a.tenant_id=v.tenant_id"
+                "     AND a.workrun_id=v.workrun_id"
+                " ) ORDER BY v.id",
+            ).fetchall()
+
     def open_clarify_intake(
         self, tenant_id: str, min_ts: float
     ) -> tuple[int, str | None] | None:
@@ -1662,42 +1739,48 @@ class SqliteStore:
     def spend_since(
         self, tenant_id: str, since_ts: float
     ) -> list[dict]:
-        """Ledger rows for the tenant's runs with entry time inside the
+        """Ledger rows for the tenant with entry time inside the
         window — the $ numerator for /metrics/cost-per-accepted-outcome.
-        The ledger has no tenant column; the workruns join scopes the
-        partition (and drops spend of deleted runs, since delete_run
-        removes both sides). `usd` stays a Decimal string — callers
+        Scopes on the denormalized l.tenant_id (WP-01): ledger rows are
+        financial telemetry and survive delete_run, so a workruns join
+        would silently drop deleted runs' spend while the acceptance
+        denominator lives on. `usd` stays a Decimal string — callers
         sum in Decimal; money never goes through REAL."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT l.workrun_id, w.task_json, l.usd, l.tokens, l.at"
-                " FROM ledger l"
-                " JOIN workruns w ON w.workrun_id = l.workrun_id"
-                " WHERE w.tenant_id=? AND l.at>=? ORDER BY l.at",
+                "SELECT workrun_id, outcome_type, usd, tokens, at"
+                " FROM ledger WHERE tenant_id=? AND at>=? ORDER BY at",
                 (tenant_id, since_ts),
             ).fetchall()
         return [
             {
                 "workrun_id": wid,
-                "outcome_type": json.loads(task_json).get("outcome_type"),
+                "outcome_type": outcome_type,
                 "usd": usd,
                 "tokens": tokens,
                 "at": at,
             }
-            for wid, task_json, usd, tokens, at in rows
+            for wid, outcome_type, usd, tokens, at in rows
         ]
 
     def delete_run(self, workrun_id: str) -> None:
         """Remove a run and every dependent row (retention/delete).
 
         Tenant scoping is the caller's job — this deletes by id only.
-        metric_events rows deliberately survive: they hold hashes and
-        ids (no PII) and are the telemetry history retention is not
-        meant to rewrite."""
+        metric_events AND ledger rows deliberately survive: both are
+        financial/outcome telemetry — hashes, ids, model names, $ and
+        tokens only, no run content or PII — whose retention must
+        outlive the run's content/artifacts (WP-01: deleting ledger
+        here made CpAO silently lose the numerator while the acceptance
+        denominator survived). Time-window policy: run content +
+        artifacts expire at the sweep TTL; metric_events/ledger have no
+        TTL — they are the tenant's $ and outcome record for arbitrary
+        metrics windows, kept anonymized so a later retention cut
+        cannot skew already-reported cost accounting."""
         with self._lock, self._conn:
             for table in (
                 "workruns", "attempts", "bundles", "manifests",
-                "decisions", "ledger", "idempotency_keys",
+                "decisions", "idempotency_keys",
                 "acceptance_contracts",
             ):
                 self._conn.execute(

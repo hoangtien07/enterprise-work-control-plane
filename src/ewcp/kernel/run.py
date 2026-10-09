@@ -329,6 +329,36 @@ class WorkRunEngine:
             out.append(run)
         return out
 
+    def reconcile_unaccepted_policy(self) -> list[WorkRun]:
+        """Boot-time crash recovery for the auto-accept emit window
+        (issue #111): a run sealed with `auto_accept_pending` recorded
+        in its verified event but no accepted event means the process
+        died between the seal tx and the policy emit. Re-emits the
+        RECORDED intent — actor stays `policy:auto_accept_verified`,
+        via='policy-reconcile' marks it a replay, so no human
+        acceptance is ever forged and the event is distinguishable in
+        the audit trail. Idempotent across restarts via
+        uq_metric_events_outcome: a second call is a no-op replay.
+
+        The replay honors the intent recorded AT SEAL TIME, not the
+        engine's current `auto_accept_verified` setting — if the
+        operator disabled the policy since, a previously-sealed run is
+        still completed under the policy it was sealed with."""
+        if self._store is None:
+            return []
+        out = []
+        for _tenant_id, workrun_id in self._store.unaccepted_policy_verified():
+            run = self._store.load_run(workrun_id)
+            if run.status is not TaskStatus.VERIFIED:
+                continue
+            self._store.save_outcome_accepted(
+                run,
+                actor="policy:auto_accept_verified",
+                via="policy-reconcile",
+            )
+            out.append(run)
+        return out
+
     def recover(self, workrun_id: str) -> WorkRun:
         """Reload a persisted run (restart-safe) — KernelError if unknown.
         Restores the EvidenceBundle too when one was persisted at close."""
@@ -355,7 +385,12 @@ class WorkRunEngine:
                 detail={
                     "lane": "general"
                     if run.task.outcome_type == GENERAL_OUTCOME_TYPE
-                    else "pack"
+                    else "pack",
+                    # recorded INSIDE the seal tx: the crash window
+                    # between this commit and the policy emit below is
+                    # closed by boot-time reconcile_unaccepted_policy
+                    # replaying this exact recorded intent (issue #111)
+                    "auto_accept_pending": self._auto_accept_verified,
                 },
                 manifest=manifest,
             )
