@@ -129,9 +129,14 @@ def build_checks(
     )
 
     # evidence_join — per-call correlation ids (X-Frappe-Request-Id)
-    # present and monitor-joinable, and the ERP anchor fields named on
-    # the row: ewcp_idempotency_key + ewcp_payload_hash + docstatus 0.
-    events = write.get("events") if isinstance(write.get("events"), list) else []
+    # present and monitor-joinable, and the ERP anchor fields OBSERVED
+    # on the stored row (the `write.observed` read-back the dispatch
+    # recorded — never the proposal's expected values as a stand-in):
+    # ewcp_idempotency_key + ewcp_payload_hash bound to THIS proposal,
+    # docstatus 0, the named PO.
+    events = (
+        write.get("events") if isinstance(write.get("events"), list) else []
+    )
     create_ids = [
         e.get("request_id")
         for e in events
@@ -140,17 +145,36 @@ def build_checks(
     ids_ok = bool(create_ids) and all(
         _REQ_ID_RE.fullmatch(str(rid or "")) for rid in create_ids
     )
-    ok = bool(events) and ids_ok and bool(pa.get("idempotency_key"))
+    observed = (
+        write.get("observed")
+        if isinstance(write.get("observed"), dict)
+        else {}
+    )
+    obs_hash = observed.get("ewcp_payload_hash")
+    obs_key = observed.get("ewcp_idempotency_key")
+    obs_docstatus = observed.get("docstatus")
+    obs_po = observed.get("po_name") or observed.get("name")
+    ok = (
+        bool(events)
+        and ids_ok
+        and bool(pa.get("idempotency_key"))
+        and obs_hash == payload_hash
+        and bool(payload_hash)
+        and obs_key == pa.get("idempotency_key")
+        and obs_docstatus == 0
+        and bool(obs_po)
+        and obs_po == po_name
+    )
     checks.append(
         StateCheck(
             name="evidence_join",
             result=CheckResult.PASS if ok else CheckResult.FAIL,
             detail=json.dumps(
                 {
-                    "po_name": po_name,
-                    "ewcp_idempotency_key": pa.get("idempotency_key"),
-                    "ewcp_payload_hash": payload_hash,
-                    "docstatus": 0,
+                    "po_name": obs_po,
+                    "ewcp_idempotency_key": obs_key,
+                    "ewcp_payload_hash": obs_hash,
+                    "docstatus": obs_docstatus,
                     "requester": pa.get("requester"),
                     "company": pa.get("company"),
                     "supplier": pa.get("supplier"),

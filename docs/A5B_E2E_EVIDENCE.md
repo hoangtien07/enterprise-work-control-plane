@@ -202,6 +202,26 @@ hash-bound to a named approver, exactly-once under replay and key
 collision, and the sealed manifest joins the ERP record
 (`PUR-ORD-2026-00001`) to the kernel's write evidence.
 
+## Rework re-verify (2026-10-09, council P0 — observed-evidence hardening)
+
+After the council rework (required read-back anchors + `defect`
+verdict + `write.observed` in the manifest join), the live path was
+re-run end-to-end on a fresh G1′ boot (`erp_enterprise_app@ebc4140`,
+seed as above):
+
+- propose → approve (`user:op`) → execute → `PUR-ORD-2026-00001`
+  `docstatus=0` landed under key `gp03-rw-po-0001` (payload hash
+  `34277c45…ffa4`); `write.observed` carries the real read-back row
+  (key/hash/docstatus/company/supplier/grand_total) verbatim.
+- Direct `GET /api/resource/Purchase Order` confirms exactly one row,
+  `ewcp_payload_hash` == the bound proposal hash,
+  `ewcp_approved_by=user:op@tenant:tenant-a`.
+- Seal → `verified`; `evidence_join` detail reports the OBSERVED
+  anchors (po_name/key/hash/`docstatus:0` from the stored row).
+- Client-level replay on the same key+hash → `replayed` with observed
+  anchors intact; still exactly one PO.
+- Kernel: `.venv/bin/python -m pytest -q` → **1016 passed**.
+
 ## Follow-ups
 
 - `ewcp_workrun_id` un-stamped on these rows (payload didn't carry

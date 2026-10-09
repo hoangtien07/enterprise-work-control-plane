@@ -1210,9 +1210,11 @@ def create_app(
     def _pa_view(run) -> dict | None:
         """The run's governed-write proposal on the wire — None on
         non-write runs. `write.state` is the reconcile label (created/
-        replayed/mismatch/rejected/unknown) — `unknown` means the commit
-        status was indeterminate at last reconcile (plan §6), never a
-        silent success."""
+        replayed/mismatch/rejected/defect/unknown) — `unknown` means the
+        commit status was indeterminate at last reconcile (plan §6),
+        never a silent success; `defect` means the read-back violated
+        the write contract (missing anchors, non-draft, incoherent
+        binding) — a deterministic negative, not a success."""
         pa = run.task.context.get("proposed_action")
         if not isinstance(pa, dict):
             return None

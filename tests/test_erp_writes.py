@@ -407,6 +407,20 @@ def test_governed_write_e2e_stubbed_transport(tmp_path, monkeypatch):
     assert all(
         ch["result"] == "pass" for ch in man["checks"]
     )
+    # the sealed join reports the ERP-OBSERVED anchors (read-back row),
+    # never the expected/proposal values as a stand-in
+    ej = next(
+        json.loads(ch["detail"])
+        for ch in man["checks"]
+        if ch["name"] == "evidence_join"
+    )
+    run_pa = c.get(f"/workruns/{wid}", headers=H_A).json()[
+        "proposed_action"
+    ]
+    assert ej["docstatus"] == 0
+    assert ej["ewcp_payload_hash"] == run_pa["payload_hash"]
+    assert ej["ewcp_idempotency_key"] == run_pa["idempotency_key"]
+    assert ej["po_name"] == "PUR-ORD-2026-00001"
 
 
 def test_seal_refuses_unreconciled_write(tmp_path, monkeypatch):
@@ -464,6 +478,68 @@ def test_seal_refuses_unreconciled_write(tmp_path, monkeypatch):
     ] == "awaiting_input"
 
 
+def test_readback_missing_hash_fails_run_no_seal(tmp_path, monkeypatch):
+    """App-level defect: the bridge 'commits' but its read-back drops
+    `ewcp_payload_hash` — the run FAILS (never CANDIDATE_COMPLETE), and
+    a failed run can't be sealed."""
+    stub = _Stub()
+    monkeypatch.setattr(
+        ErpWriteClient,
+        "from_env",
+        classmethod(lambda cls, environ=None: stub),
+    )
+
+    def _incomplete(payload, *, request_id):
+        return {
+            "po_name": "PUR-ORD-2026-00099",
+            "docstatus": 0,
+            "ewcp_idempotency_key": payload["idempotency_key"],
+            # ewcp_payload_hash absent — proves nothing about binding
+        }
+
+    stub.create = _incomplete
+    app = create_app(
+        store_dir=tmp_path / "s",
+        work_dir=tmp_path / "w",
+        tenant_keys=dict(KEYS),
+        external_write_allowlist={"erp_write_po"},
+    )
+    c = TestClient(app)
+    wid = c.post(
+        "/outcomes/erp_write_po/run",
+        data={"proposed_action": json.dumps(_wire_pa())},
+        headers=H_A,
+    ).json()["workrun_id"]
+    did = next(
+        d["decision_id"]
+        for d in c.get(f"/workruns/{wid}", headers=H_A).json()[
+            "pending_questions"
+        ]
+        if d.get("payload_hash")
+    )
+    c.post(
+        f"/workruns/{wid}/decisions",
+        json={"decision_id": did, "answer": "approve"},
+        headers={**H_A, **APP_H},
+    )
+    r = c.post(f"/workruns/{wid}/execute", headers=H_A)
+    body = r.json()
+    write = body["proposed_action"]["write"]
+    assert write["state"] == "defect"
+    assert "ewcp_payload_hash" in write["error"]
+    assert body["status"] == "failed"
+    # a FAILED run takes no further decision — the write never seals
+    r = c.post(
+        f"/workruns/{wid}/decisions",
+        json={"decided_by": "op@x.vn", "answer": "approve"},
+        headers=H_A,
+    )
+    assert r.status_code == 409
+    assert c.get(f"/workruns/{wid}", headers=H_A).json()[
+        "status"
+    ] == "failed"
+
+
 # -- build_checks unit surface ----------------------------------------------
 
 
@@ -491,6 +567,12 @@ def _executed_pa(**over):
     pa["write"] = {
         "state": "created",
         "po_name": "PUR-ORD-2026-00001",
+        "observed": {
+            "po_name": "PUR-ORD-2026-00001",
+            "docstatus": 0,
+            "ewcp_idempotency_key": pa["idempotency_key"],
+            "ewcp_payload_hash": h,
+        },
         "events": [{"kind": "create", "request_id": "a1" * 16}],
     }
     pa.update(over)
@@ -523,3 +605,69 @@ def test_build_checks_fail_without_write_evidence():
     }
     assert checks["write_reconciled"].value == "fail"
     assert checks["evidence_join"].value == "fail"
+
+
+def test_evidence_join_fail_when_observed_hash_differs():
+    """Council rework — the join must report OBSERVED values: a stored
+    hash that isn't the bound proposal hash fails, never echoes the
+    expected value through."""
+    pa = _executed_pa()
+    pa["write"]["observed"]["ewcp_payload_hash"] = "0" * 64
+    checks = {
+        c.name: c.result
+        for c in build_checks(None, None, (), _ctx(pa))
+    }
+    assert checks["evidence_join"].value == "fail"
+
+
+def test_evidence_join_fail_when_observed_docstatus_nonzero():
+    """Observed docstatus=1 on the stored row → the join can't claim a
+    draft; it reports the observed 1 and fails."""
+    pa = _executed_pa()
+    pa["write"]["observed"]["docstatus"] = 1
+    res = {
+        c.name: c
+        for c in build_checks(None, None, (), _ctx(pa))
+    }["evidence_join"]
+    assert res.result.value == "fail"
+    assert json.loads(res.detail)["docstatus"] == 1
+
+
+def test_evidence_join_fail_without_observed_block():
+    """A 'created' verdict without the observed row can't seal — the
+    manifest has nothing OBSERVED to join."""
+    pa = _executed_pa()
+    del pa["write"]["observed"]
+    checks = {
+        c.name: c.result
+        for c in build_checks(None, None, (), _ctx(pa))
+    }
+    assert checks["evidence_join"].value == "fail"
+
+
+def test_evidence_join_fail_when_observed_key_differs():
+    pa = _executed_pa()
+    pa["write"]["observed"]["ewcp_idempotency_key"] = "other-key"
+    checks = {
+        c.name: c.result
+        for c in build_checks(None, None, (), _ctx(pa))
+    }
+    assert checks["evidence_join"].value == "fail"
+
+
+def test_evidence_join_reports_observed_values():
+    """The detail payload carries the ERP-observed anchors verbatim —
+    including a stored hash that happens to differ, it is never
+    substituted by the expected value."""
+    pa = _executed_pa()
+    pa["write"]["observed"]["ewcp_payload_hash"] = "c" * 64
+    detail = json.loads(
+        {
+            c.name: c
+            for c in build_checks(None, None, (), _ctx(pa))
+        }["evidence_join"].detail
+    )
+    assert detail["ewcp_payload_hash"] == "c" * 64
+    assert detail["docstatus"] == 0
+    assert detail["ewcp_idempotency_key"] == pa["idempotency_key"]
+    assert detail["po_name"] == "PUR-ORD-2026-00001"
