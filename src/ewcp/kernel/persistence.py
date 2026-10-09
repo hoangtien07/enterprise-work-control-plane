@@ -820,6 +820,58 @@ class SqliteStore:
             ]
         return self._load_each(ids)
 
+    def list_run_statuses(
+        self,
+        tenant_id: str,
+        workrun_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """A6-07 `workrun_status` list projection — ONE batched read.
+
+        Per row: `workrun_id`, `status` (raw TaskStatus value — wire
+        consumers project, the kernel never relabels),
+        `pending_decision` (a status='pending' decisions row exists —
+        any kind), `last_event_at` (freshness bound: max of the workrun
+        row's last write and any decision created_at/decided_at on the
+        run). `workrun_ids` scopes the projection to a caller's bound
+        set — still one query, never a per-row fetch.
+        """
+        sql = (
+            "SELECT w.workrun_id, w.status, w.updated_at,"
+            " EXISTS(SELECT 1 FROM decisions p"
+            "        WHERE p.workrun_id = w.workrun_id"
+            "          AND p.status = 'pending'),"
+            " (SELECT MAX(t) FROM ("
+            "   SELECT d.created_at AS t FROM decisions d"
+            "    WHERE d.workrun_id = w.workrun_id"
+            "   UNION ALL"
+            "   SELECT d2.decided_at FROM decisions d2"
+            "    WHERE d2.workrun_id = w.workrun_id"
+            "      AND d2.decided_at IS NOT NULL))"
+            " FROM workruns w WHERE w.tenant_id = ?"
+        )
+        params: list[Any] = [tenant_id]
+        if workrun_ids is not None:
+            if not workrun_ids:
+                return []
+            marks = ",".join("?" for _ in workrun_ids)
+            sql += f" AND w.workrun_id IN ({marks})"
+            params.extend(workrun_ids)
+        sql += " ORDER BY w.updated_at"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [
+            {
+                "workrun_id": wid,
+                "status": status,
+                "pending_decision": bool(pending),
+                # decision activity counts toward freshness: a decision
+                # posted/decided after the last workrun-row write is
+                # still kernel-side change the consumer should see
+                "last_event_at": max(updated_at, last_decision or 0.0),
+            }
+            for wid, status, updated_at, pending, last_decision in rows
+        ]
+
     # --- Idempotency keys (POST /tasks dedupe) ---
 
     def lookup_idempotency_key(
