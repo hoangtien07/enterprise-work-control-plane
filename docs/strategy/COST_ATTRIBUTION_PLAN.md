@@ -48,3 +48,24 @@ packs.
   exploratory tasks need no outcome type).
 - No retroactive attribution for runs already closed without a
   virtual key — they are unattributed spend, listed separately.
+
+## P1 cost caps are attribution caps, not billing
+
+`EWCP_TENANT_DAILY_CAP_USD` / `EWCP_TENANT_MONTHLY_CAP_USD` /
+`EWCP_RUN_CAP_USD` (P1, `docs/ops/ENV_VARS.md`) enforce spend ceilings
+over this same ledger attribution: `tenant_spend` sums the ledger's
+denormalized `tenant_id` rows inside rolling windows plus pending
+unexpired admissions. They cap **list-priced kernel-attributed spend** —
+the same numerator CpAO reports — not billing, not provider-invoiced
+truth:
+
+- Ledger `usd` is `tokens * EWCP_LLM_PRICE_PER_1K` (or the lane's
+  mtok price): a misconfigured price list skews what the cap measures.
+- Spend outside the ledger is invisible to the caps: unattributed rows
+  (`tenant_id IS NULL`, e.g. legacy spend the #115 backfill could not
+  scope), sandbox/API side-effects (`cost_coverage` is `llm_gateway`
+  only), and provider-side costs a failed call may still incur before
+  metering.
+- The caps are a control-plane guardrail (deny-before-call), not an
+  invoice: reconciliation against the provider's bill is a separate,
+  unbuilt surface.

@@ -81,6 +81,7 @@ from ewcp.kernel.errors import (
     BudgetCapMismatch,
     BudgetExceeded,
     KernelError,
+    TenantBudgetExceeded,
 )
 from ewcp.kernel.evidence import (
     compute_seal,
@@ -473,6 +474,9 @@ def create_app(
     llm_model: str = "gemini-3.5-flash",
     llm_budget_usd: float = 0.50,
     budget_admission_ttl_s: float = 300.0,
+    tenant_daily_cap_usd: Decimal | None = None,
+    tenant_monthly_cap_usd: Decimal | None = None,
+    run_cap_usd: Decimal | None = None,
     extra_specs: tuple[OutcomeSpec, ...] = (),
     foundation_port=None,
     foundation_cfg=None,
@@ -642,6 +646,42 @@ def create_app(
     # lane's ModelBroker — read once, used by both blocks below
     llm_key = llm_api_key or os.environ.get("EWCP_LLM_API_KEY")
 
+    # P1 cost controls: tenant day/month ceilings over the shared
+    # ledger + a server-side floor on every execution run's cap.
+    # Unset = no cap (pre-P1 behavior). An invalid value refuses boot
+    # — a malformed cap must never read as "unlimited".
+    def _cap_env(name: str, fallback: Decimal | None) -> Decimal | None:
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            return fallback
+        cap = Decimal(raw)
+        if cap < 0:
+            raise ValueError(f"{name} must be >= 0 (got {raw!r})")
+        return cap
+
+    run_cap = _cap_env("EWCP_RUN_CAP_USD", run_cap_usd)
+    tenant_window_caps: tuple[tuple[str, float, Decimal], ...] = tuple(
+        (name, secs, cap)
+        for name, secs, cap in (
+            (
+                "day",
+                86400.0,
+                _cap_env(
+                    "EWCP_TENANT_DAILY_CAP_USD", tenant_daily_cap_usd
+                ),
+            ),
+            (
+                "month",
+                30 * 86400.0,
+                _cap_env(
+                    "EWCP_TENANT_MONTHLY_CAP_USD",
+                    tenant_monthly_cap_usd,
+                ),
+            ),
+        )
+        if cap is not None
+    )
+
     foundation_ws_base = None
     foundation_broker = None
     if foundation_port is not None:
@@ -700,15 +740,22 @@ def create_app(
             # Q38/M-EA5: every governed call checks the tenant's
             # data-egress classification before payload leaves the
             # runtime — EWCP_TENANT_DATA_CLASS wires the map.
+            # P1: EWCP_RUN_CAP_USD floors the pane run cap too (env
+            # only tightens, never loosens) and tenant day/month
+            # ceilings check every governed call (best-effort reads).
+            _broker_cap = Decimal(str(foundation_cfg.budget_usd))
+            if run_cap is not None:
+                _broker_cap = min(_broker_cap, run_cap)
             foundation_broker = ModelBroker(
                 client=GeminiClient(api_key=llm_key),
                 price_per_mtok_usd=Decimal(
                     str(foundation_cfg.token_usd_per_mtok)
                 ),
-                cap_usd=Decimal(str(foundation_cfg.budget_usd)),
+                cap_usd=_broker_cap,
                 max_output_tokens=foundation_cfg.max_output_tokens,
                 store=store,
                 egress_policy=DataEgressPolicy.from_env(os.environ),
+                window_caps=tenant_window_caps,
             )
         foundation_executor = FoundationAgentExecutor(
             port=foundation_port,
@@ -3257,6 +3304,57 @@ def create_app(
     def _budget_detail(exc: KernelError, error: str, **extra) -> dict:
         return {"error": error, "message": str(exc), **extra}
 
+    def _tenant_window_breach(tenant_id: str):
+        """First breached tenant window as (name, spend, cap) — None
+        when no ceiling is configured or none is breached. Read-only:
+        callers pick the failure posture — the governed admission path
+        fails closed inside `admit_spend`'s transaction; the intake
+        lanes degrade to no-LLM routing on breach and stay best-effort
+        on store errors (pane convention)."""
+        now = time.time()
+        for name, secs, cap in tenant_window_caps:
+            spend = store.tenant_spend(tenant_id, now - secs)
+            if spend >= cap:
+                return (name, spend, cap)
+        return None
+
+    def _route_governed(tenant_id: str, intent: str):
+        """LLM intent routing behind the P1 tenant ceilings: a real
+        breach degrades to keyword routing (no paid call — the
+        fail-closed direction); a failed cap read stays best-effort
+        on these non-admission lanes, same convention as a provider
+        error below. The metered call itself is unchanged."""
+        if tenant_window_caps:
+            try:
+                breach = _tenant_window_breach(tenant_id)
+            except Exception:
+                breach = None  # best-effort read, proceed
+            if breach is not None:
+                logger.warning(
+                    "tenant %s %s-window spend $%s at cap $%s — "
+                    "keyword routing only (no paid call)",
+                    tenant_id,
+                    breach[0],
+                    breach[1],
+                    breach[2],
+                )
+                return route_intent(intent, outcomes)
+        guard = BudgetGuard(
+            workrun_id=f"intent:{tenant_id}:{time.time_ns()}",
+            cap_usd=llm_budget,
+        )
+        try:
+            return route_intent(
+                intent,
+                outcomes,
+                llm=llm_gateway,
+                guard=guard,
+                model=llm_model,
+            )
+        except Exception:
+            # budget exhausted / provider down — degrade to keyword
+            return route_intent(intent, outcomes)
+
     @app.post("/budget/admissions", status_code=201)
     @limiter.limit(rate_limit)
     def admit_budget(body: BudgetAdmissionIn, request: Request):
@@ -3290,6 +3388,20 @@ def create_app(
                 reserve_usd=body.reserve_usd,
                 admission_key=idem_key or None,
                 ttl_s=budget_admission_ttl_s,
+                run_cap_usd=run_cap,
+                tenant_window_caps=tenant_window_caps,
+            )
+        except TenantBudgetExceeded as exc:
+            raise HTTPException(
+                402,
+                _budget_detail(
+                    exc,
+                    "tenant_budget_exceeded",
+                    tenant_id=exc.tenant_id,
+                    window=exc.window,
+                    spend_usd=str(exc.spend_usd),
+                    cap_usd=str(exc.cap_usd),
+                ),
             )
         except BudgetExceeded as exc:
             view = store.budget_account_view(tenant, body.execution_run_id)
@@ -3576,21 +3688,7 @@ def create_app(
                     )
         _sweep_retention()
 
-        guard = BudgetGuard(
-            workrun_id=f"intent:{tenant}:{time.time_ns()}",
-            cap_usd=llm_budget,
-        )
-        try:
-            routed = route_intent(
-                intent,
-                outcomes,
-                llm=llm_gateway,
-                guard=guard,
-                model=llm_model,
-            )
-        except Exception:
-            # budget exhausted / provider down — degrade to keyword
-            routed = route_intent(intent, outcomes)
+        routed = _route_governed(tenant, intent)
         if routed.outcome_type is None:
             # demand telemetry stays either way (spec 005 §2.1)
             _record_clarify(tenant, intent, routed.via)
@@ -3989,21 +4087,7 @@ def create_app(
                 422, "email carries no intent (empty subject and body)"
             )
 
-        guard = BudgetGuard(
-            workrun_id=f"intent:{tenant}:{time.time_ns()}",
-            cap_usd=llm_budget,
-        )
-        try:
-            routed = route_intent(
-                intent,
-                outcomes,
-                llm=llm_gateway,
-                guard=guard,
-                model=llm_model,
-            )
-        except Exception:
-            # budget exhausted / provider down — degrade to keyword
-            routed = route_intent(intent, outcomes)
+        routed = _route_governed(tenant, intent)
         if routed.outcome_type is None:
             _record_clarify(tenant, intent, "email")
             return {
