@@ -25,6 +25,7 @@ Locked decisions (Batch 7–11) are NOT re-listed — see
 | C07 | External provider/egress allowlist + telemetry retention | Alpha | `local_only` deny by default for sensitive data |
 | C08 | ERP/Frappe app distribution license posture | Commercial | internal/staging only |
 | C09 | Alpha/pilot SLO numeric targets + support staffing | Alpha/Pilot | measure baselines first; no GO without threshold |
+| C10 | A5a contract design choices — 5 questions in `docs/program/plans/2026-10-09-A5a-capability-contract.md` §8 (idem-conflict 409 on `/tasks`, contract_version field vs header, `GET /outcomes` extension vs `/capabilities`, `timeout_s` unenforced, `X-Ewcp-Actor` optional) | A5a impl start | worker defaults documented in plan §8 |
 
 ## Answered this cycle
 

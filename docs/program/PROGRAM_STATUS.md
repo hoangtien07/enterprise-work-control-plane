@@ -23,11 +23,11 @@ _Last reconciled: 2026-10-09 (UTC) against live branch tips/PRs/CI._
 | ID | State | PR/commit | Test evidence | Next action | Blocker |
 |---|---|---|---|---|---|
 | WP-00 program sync | IN_PROGRESS | this PR | branch/PR/issue reconcile 2026-10-09 | A3 re-smoke on `product@50b0a7fc × kernel@d7dd11b` | model quota |
-| WP-01 retention/cost (#110/#111) | NOT_STARTED | — | — | pin invariants, retention red test, #111 crash-window red test | none |
-| WP-02 local/residency | NOT_STARTED | — | A3 negative egress proof only | inventory + mode matrix; positive local model needs hardware | GPU/Ollama absent → `LIVE_LOCAL_QUALITY=BLOCKED_ENV` |
+| WP-01 retention/cost (#110/#111) | PR_OPEN | #113 | 861 passed local; CI green; red→green retention + crash-reconcile tests | merge → close #110/#111 | merge approval |
+| WP-02 local/residency | IN_PROGRESS (non-GPU done) | ewcp-product #37 merged | 193 ext tests; restricted-mode per-destination egress gap found+fixed (TDD) | positive local-model run still needs GPU host | `LIVE_LOCAL_QUALITY=BLOCKED_ENV` → C03 |
 | WP-A4a ERP read contract + FAC verdict | BLOCKED_ENV | — | — | draft contract spec (no site needed) vs runtime tests | **G1 site absent** |
 | WP-A4b GP-02 E2E | BLOCKED_ENV | — | — | after A4a + WP-02 | G1 |
-| WP-A5a typed capability invoke | NOT_STARTED | — | — | contract-first descriptor + governed invocation path, synthetic tests | none (synthetic phase) |
+| WP-A5a typed capability invoke | REVIEW_REQUIRED | stage plan #114 | docs-only PR, anchors verified on `d7dd11b` | founder reviews plan §8 questions → impl workers | plan approval |
 | WP-A5b GP-03 draft PO | BLOCKED_ENV | — | — | after G1 + A4b + A5a | G1 |
 | WP-A6 unified UX | NOT_STARTED | — | — | UX map on fixtures may start concurrent | none (fixture phase) |
 | WP-A7a/b Alpha hardening + release | NOT_STARTED | — | — | after A4b+A5b+A6 | — |
@@ -40,8 +40,8 @@ _Last reconciled: 2026-10-09 (UTC) against live branch tips/PRs/CI._
 |---|---|---|
 | A3 Product Core port | VERIFIED_DONE | 8/8 tasks merged; live proof on kernel `9d26e54` — re-proof on `d7dd11b` pending (quota) |
 | A2′ CpAO semantics | VERIFIED_DONE | PR #109 merged; issue #105 closed; trust-level caveats documented |
-| Issue #110 retention-stable cost | OPEN | pre-Alpha production gate → WP-01 |
-| Issue #111 auto-accept recovery | OPEN | recovery milestone → WP-01 |
+| Issue #110 retention-stable cost | PR_OPEN | fix in #113 — close on merge |
+| Issue #111 auto-accept recovery | PR_OPEN | fix in #113 — close on merge |
 | GP-01 / GP-02 / GP-03 | NOT_STARTED | GP-02/03 blocked on G1 |
 | Alpha release | NOT_STARTED | all predecessors open |
 
@@ -49,4 +49,8 @@ _Last reconciled: 2026-10-09 (UTC) against live branch tips/PRs/CI._
 
 | PR | Repo | State | Action |
 |---|---|---|---|
-| #22 `pane-inputs-review-fixes` | ewcp-product | open since 2026-10-06, stale | review vs current `product/vnext`; merge or close — flag to founder |
+| #22 `pane-inputs-review-fixes` | ewcp-product | **closed 2026-10-09** | superseded: `inputsFor` is dead code on `product/vnext`, `task-thread.tsx` absent — disposition documented on PR |
+| #112 docs/program ledger | kernel | open, CI green | this file — merge to make canonical |
+| #113 WP-01 retention+reconcile | kernel | open, CI green | closes #110/#111 on merge |
+| #114 A5a stage plan | kernel | open, CI green | docs-only, review-gated §7.1 |
+| #37 WP-02 non-GPU | ewcp-product | **merged** `e8f12bab` | per-destination restricted egress fix + `docs/vnext/A4_RESIDENCY.md` |
