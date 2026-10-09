@@ -1,0 +1,578 @@
+"""WP-A5b wave 1 — kernel-side governed-write contract (plan §8 red matrix).
+
+An `external_write` outcome cannot be invoked without the deployment
+allowlist; a proposed write parks AWAITING_APPROVAL behind a
+payload-bound decision; `execute` re-verifies the binding (approval for
+H invalid for H′); the bridge boundary reconciles timeouts by
+idempotency-key lookup — never a blind retry; `UNKNOWN` is a reconcile
+outcome label, not a run state.
+"""
+
+import json
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from ewcp.api.app import create_app
+from ewcp.kernel.errors import KernelError
+from ewcp.kernel.outcome import OutcomeRegistry, OutcomeSpec
+from ewcp.kernel.persistence import SqliteStore
+from ewcp.kernel.proposed_action import (
+    canonical_json,
+    canonical_payload,
+    payload_hash_of,
+)
+from ewcp.kernel.write_dispatch import (
+    BridgeTimeout,
+    WriteRejected,
+)
+
+KEYS = {"key-a": "tenant-a", "key-b": "tenant-b"}
+H_A = {"X-Ewcp-Api-Key": "key-a"}
+H_B = {"X-Ewcp-Api-Key": "key-b"}
+# requester/approver principals — _actor() binds
+# `X-Ewcp-Actor: user:<name>` under the tenant key
+REQ = {"X-Ewcp-Actor": "user:req"}
+APP = {"X-Ewcp-Actor": "user:app"}
+
+
+class StubClient:
+    """In-process bridge stub the test spec supplies via
+    write_client_factory — scriptable create/lookup behavior with a
+    call log so tests prove reconcile ordering (never a blind retry)."""
+
+    def __init__(self):
+        self.calls = []          # ("create", request_id) / ("lookup", key)
+        self.create_plan = []    # outcomes consumed in order: resp dict | exception
+        self.lookup_plan = []    # same — consumed before lookup_rows
+        self.lookup_rows = {}    # key -> row | None
+
+    def create(self, payload, *, request_id):
+        self.calls.append(("create", request_id))
+        self.last_payload = payload
+        act = self.create_plan.pop(0) if self.create_plan else {
+            "po_name": "PO-0001",
+            "docstatus": 0,
+            "ewcp_idempotency_key": payload["idempotency_key"],
+            "ewcp_payload_hash": payload["payload_hash"],
+        }
+        if isinstance(act, Exception):
+            raise act
+        return act
+
+    def lookup(self, key):
+        self.calls.append(("lookup", key))
+        if self.lookup_plan:
+            act = self.lookup_plan.pop(0)
+            if isinstance(act, Exception):
+                raise act
+            return act
+        return self.lookup_rows.get(key)
+
+
+STUB = StubClient()
+
+WRITE_SPEC = OutcomeSpec(
+    outcome_type="erp_write_po",
+    description="governed draft-PO write probe",
+    intent_template="write draft po",
+    side_effect_class="external_write",
+    write_client_factory=lambda spec: STUB,
+)
+
+
+def _pa(**over):
+    pa = {
+        "version": "1",
+        "action_type": "erp.draft_po",
+        "capability_id": "pack:erp_write_po",
+        "method": "create_draft_po",
+        "tenant_id": "tenant-a",
+        "company": "Cty A",
+        "supplier": "NCC-01",
+        "items": [
+            {"item_code": "IT-1", "qty": "2", "rate": "1500000.00"}
+        ],
+        "currency": "VND",
+        "transaction_date": "2026-10-10",
+        "source_refs": {"source_doc_ids": ["doc-1"]},
+        "requester": "user:req@tenant:tenant-a",
+        "permission_policy": {
+            "role": "EWCP Write",
+            "user_permissions": {},
+            "strict_user_permissions": True,
+        },
+        "idempotency_key": "po-req-0001",
+        # pinned so two _pa() calls produce byte-identical canonical
+        # payloads — the default now+24h would differ across requests
+        "expires_at": 1893456000,  # 2030-01-01
+    }
+    pa.update(over)
+    return pa
+
+
+@pytest.fixture()
+def env(tmp_path):
+    STUB.calls.clear()
+    STUB.create_plan.clear()
+    STUB.lookup_plan.clear()
+    STUB.lookup_rows.clear()
+    store_dir = tmp_path / "store"
+    app = create_app(
+        store_dir=store_dir,
+        work_dir=tmp_path / "work",
+        tenant_keys=dict(KEYS),
+        extra_specs=[WRITE_SPEC],
+        external_write_allowlist={"erp_write_po"},
+    )
+    return {
+        "client": TestClient(app),
+        "store": SqliteStore(store_dir / "runs.db"),
+    }
+
+
+def _propose(client, pa=None, headers=None, idem=None, actor="user:req"):
+    h = dict(H_A)
+    if actor is not None:
+        h["X-Ewcp-Actor"] = actor
+    h.update(headers or {})
+    if idem:
+        h["Idempotency-Key"] = idem
+    return client.post(
+        "/outcomes/erp_write_po/run",
+        data={"proposed_action": json.dumps(pa or _pa())},
+        headers=h,
+    )
+
+
+def _write_decision_id(client, wid):
+    run = client.get(f"/workruns/{wid}", headers=H_A).json()
+    return next(
+        d["decision_id"]
+        for d in run["pending_questions"]
+        if d.get("payload_hash")
+    )
+
+
+def _decide(client, wid, answer, headers=None, did=None):
+    if did is None:
+        did = _write_decision_id(client, wid)
+    h = dict(H_A)
+    h.update(headers or {})
+    return client.post(
+        f"/workruns/{wid}/decisions",
+        json={"decision_id": did, "answer": answer},
+        headers=h,
+    )
+
+
+def _execute(client, wid, headers=None):
+    h = dict(H_A)
+    h.update(headers or {})
+    return client.post(f"/workruns/{wid}/execute", headers=h)
+
+
+# --- red matrix: registration gate -----------------------------------
+
+
+def test_external_write_denied_by_default(tmp_path):
+    """Regression (§8): without the allowlist, register() still refuses
+    — the SIDE_EFFECT_DENIED check is gated, not deleted."""
+    reg = OutcomeRegistry()
+    with pytest.raises(KernelError, match="not invocable"):
+        reg.register(WRITE_SPEC)
+    with pytest.raises(KernelError, match="not invocable"):
+        create_app(
+            store_dir=tmp_path / "s",
+            work_dir=tmp_path / "w",
+            extra_specs=[WRITE_SPEC],
+        )
+
+
+def test_allowlist_admits_only_named_outcome(tmp_path):
+    reg = OutcomeRegistry(external_write_allowlist={"erp_write_po"})
+    reg.register(WRITE_SPEC)
+    other = OutcomeSpec(
+        outcome_type="sneaky_write", side_effect_class="external_write"
+    )
+    with pytest.raises(KernelError):
+        reg.register(other)
+
+
+# --- propose ----------------------------------------------------------
+
+
+def test_propose_parks_awaiting_approval(env):
+    r = _propose(env["client"])
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["status"] == "awaiting_approval"
+    pa = body["proposed_action"]
+    assert pa["status"] == "proposed"
+    assert len(pa["payload_hash"]) == 64
+    # the bound decision carries the hash — the binding is the row,
+    # not just the context subtree
+    pd = body["pending_questions"]
+    assert len(pd) == 1 and pd[0]["payload_hash"] == pa["payload_hash"]
+
+
+def test_invoke_without_proposed_action_422(env):
+    r = env["client"].post("/outcomes/erp_write_po/run", headers=H_A)
+    assert r.status_code == 422
+    assert r.json()["error"] == "missing_required_input"
+
+
+def test_tenant_mismatch_403(env):
+    r = _propose(env["client"], pa=_pa(tenant_id="tenant-b"))
+    assert r.status_code == 403
+    assert r.json()["error"] == "tenant_mismatch"
+
+
+def test_requester_mismatch_403(env):
+    # caller asserts no X-Ewcp-Actor — principal is `tenant:tenant-a`,
+    # never the claimed requester string
+    r = _propose(env["client"], actor=None)
+    assert r.status_code == 403
+    assert r.json()["error"] == "requester_mismatch"
+
+
+def test_capability_mismatch_403(env):
+    r = _propose(env["client"], pa=_pa(capability_id="pack:other"), headers=REQ)
+    assert r.status_code == 403
+    assert r.json()["error"] == "capability_mismatch"
+
+
+def test_schema_allowlist_rejects_smuggled_fields(env):
+    r = _propose(
+        env["client"],
+        pa=_pa(items=[{"item_code": "X", "qty": "1", "rate": "1",
+                       "docstatus": 1}]),
+        headers=REQ,
+    )
+    assert r.status_code == 422
+    assert r.json()["error"] == "schema_invalid"
+
+
+def test_caller_supplied_hash_ignored(env):
+    """The kernel mints payload_hash — a caller's forged hash never
+    binds the approval to a payload it didn't cover."""
+    r = _propose(
+        env["client"], pa=_pa(payload_hash="f" * 64), headers=REQ
+    )
+    assert r.status_code == 200
+    pa = r.json()["proposed_action"]
+    assert pa["payload_hash"] != "f" * 64
+    # the view carries the hashed subtree verbatim — recomputing over it
+    # must reproduce the bound hash
+    assert pa["payload_hash"] == payload_hash_of(pa["payload"])
+
+
+def test_hash_covers_all_fields():
+    """Approval for H invalid for H′ — every §2.1 field is hashed, so
+    ANY post-approval mutation drifts the digest."""
+    a = canonical_payload(_pa() | {"expires_at": 1})
+    base = payload_hash_of(a)
+    for k in ("supplier", "currency", "transaction_date", "company"):
+        b = dict(a)
+        b[k] = f"MUTATED-{k}"
+        assert payload_hash_of(b) != base, k
+    b = dict(a)
+    b["items"] = [{"item_code": "IT-1", "qty": "3", "rate": "1500000.00"}]
+    assert payload_hash_of(b) != base
+
+
+def test_propose_replay_same_key(env):
+    """Same Idempotency-Key + same semantic payload → the SAME run
+    (canonical re-encode must not break the fingerprint)."""
+    r1 = _propose(env["client"], headers=REQ, idem="k-1")
+    # different whitespace / key order — semantically identical
+    raw = json.dumps(_pa(), indent=2, sort_keys=False)
+    h = dict(H_A)
+    h.update(REQ)
+    h["Idempotency-Key"] = "k-1"
+    r2 = env["client"].post(
+        "/outcomes/erp_write_po/run",
+        data={"proposed_action": raw},
+        headers=h,
+    )
+    assert r1.status_code == r2.status_code == 200
+    assert r1.json()["workrun_id"] == r2.json()["workrun_id"]
+    assert r2.headers.get("Idempotent-Replay") == "true"
+
+
+# --- approval ---------------------------------------------------------
+
+
+def test_self_approval_denied(env):
+    """§8 row: approver == requester is denied by default — policy
+    layer, not politeness."""
+    wid = _propose(env["client"], headers=REQ).json()["workrun_id"]
+    r = _decide(env["client"], wid, "approve", headers=REQ)
+    assert r.status_code == 403
+    assert "approver_is_requester" in r.text
+    # denied approver leaves the decision PENDING — it isn't burned
+    run = env["client"].get(f"/workruns/{wid}", headers=H_A).json()
+    assert run["status"] == "awaiting_approval"
+    assert run["pending_questions"]
+
+
+def test_approver_allowlist_denies_stranger(tmp_path):
+    store_dir = tmp_path / "store"
+    app = create_app(
+        store_dir=store_dir,
+        work_dir=tmp_path / "work",
+        tenant_keys=dict(KEYS),
+        extra_specs=[WRITE_SPEC],
+        external_write_allowlist={"erp_write_po"},
+        write_approvers={"user:boss@tenant:tenant-a"},
+    )
+    client = TestClient(app)
+    wid = _propose(client, headers=REQ).json()["workrun_id"]
+    # user:app is authenticated but NOT in the approver allowlist
+    r = _decide(client, wid, "approve", headers=APP)
+    assert r.status_code == 403
+    assert "approver_not_allowed" in r.text
+    r = _decide(client, wid, "approve",
+               headers={"X-Ewcp-Actor": "user:boss"})
+    assert r.status_code == 200
+    assert r.json()["proposed_action"]["status"] == "approved"
+
+
+def test_approval_replay_422(env):
+    wid = _propose(env["client"], headers=REQ).json()["workrun_id"]
+    did = _write_decision_id(env["client"], wid)
+    assert _decide(
+        env["client"], wid, "approve", headers=APP, did=did
+    ).status_code == 200
+    r = _decide(env["client"], wid, "approve", headers=APP, did=did)
+    assert r.status_code == 422  # decision already DECIDED
+
+
+def test_reject_cancels_run(env):
+    wid = _propose(env["client"], headers=REQ).json()["workrun_id"]
+    r = _decide(env["client"], wid, "reject", headers=APP)
+    assert r.status_code == 200
+    assert r.json()["status"] == "cancelled"
+    assert r.json()["proposed_action"]["status"] == "rejected"
+    # dead proposals never execute
+    assert _execute(env["client"], wid).status_code == 409
+
+
+def test_expired_proposal_cannot_be_approved(env):
+    """§8.8 expiry enforced at intake — a stale proposal never gets
+    a run at all."""
+    r = _propose(
+        env["client"], pa=_pa(expires_at=time.time() - 10)
+    )
+    assert r.status_code == 409
+    assert r.json()["error"] == "proposal_expired"
+
+
+def test_expiry_sweep_marks_dead(env, monkeypatch):
+    wid = _propose(env["client"], headers=REQ).json()["workrun_id"]
+    # age the proposal past expiry on the stored row
+    run = env["store"].load_run(wid)
+    pa = dict(run.task.context["proposed_action"])
+    pa["expires_at"] = time.time() - 5
+    ctx = dict(run.task.context)
+    ctx["proposed_action"] = pa
+    from dataclasses import replace as _repl
+
+    run.task = _repl(run.task, context=ctx)
+    env["store"].save_run(run)
+    # any invoke triggers the sweep → run cancelled + decision expired
+    env["client"].post(
+        "/outcomes/erp_write_po/run", headers=H_A,
+        data={"proposed_action": json.dumps(_pa(idempotency_key="x2"))},
+    )
+    run2 = env["client"].get(f"/workruns/{wid}", headers=H_A).json()
+    assert run2["status"] == "cancelled"
+    assert run2["proposed_action"]["status"] == "expired"
+
+
+# --- execute gate -----------------------------------------------------
+
+
+def _approved_wid(client):
+    wid = _propose(client, headers=REQ).json()["workrun_id"]
+    assert _decide(client, wid, "approve", headers=APP).status_code == 200
+    return wid
+
+
+def test_execute_without_approval_409(env):
+    """§8 row 12 — no bound approval, no dispatch."""
+    wid = _propose(env["client"], headers=REQ).json()["workrun_id"]
+    r = _execute(env["client"], wid)
+    assert r.status_code == 409
+    assert "proposal_not_approved" in r.text
+    assert not STUB.calls  # the bridge was never touched
+
+
+def test_mutated_payload_post_approval_409(env):
+    """§8.1 — approval for H invalid for H′: tamper the stored payload
+    after approval, execute recomputes and rejects."""
+    wid = _approved_wid(env["client"])
+    run = env["store"].load_run(wid)
+    pa = dict(run.task.context["proposed_action"])
+    pa["items"] = [
+        {"item_code": "IT-1", "qty": "999", "rate": "1500000.00"}
+    ]
+    ctx = dict(run.task.context)
+    ctx["proposed_action"] = pa
+    from dataclasses import replace as _repl
+
+    run.task = _repl(run.task, context=ctx)
+    env["store"].save_run(run)
+    r = _execute(env["client"], wid)
+    assert r.status_code == 409
+    assert "proposal_hash_mismatch" in r.text
+    assert not STUB.calls
+
+
+def test_execute_happy_path(env):
+    wid = _approved_wid(env["client"])
+    r = _execute(env["client"], wid)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    pa = body["proposed_action"]
+    assert pa["status"] == "executed"
+    assert pa["write"]["state"] == "created"
+    assert pa["write"]["po_name"] == "PO-0001"
+    assert body["status"] == "candidate_complete"
+    # bridge saw the bound payload + a hex request id
+    kinds = [c[0] for c in STUB.calls]
+    assert kinds == ["create"]
+    assert STUB.last_payload["payload_hash"] == pa["payload_hash"]
+    assert STUB.last_payload["approved_by"] == "user:app@tenant:tenant-a"
+
+
+# --- reconcile / UNKNOWN ----------------------------------------------
+
+
+def test_timeout_then_lookup_hit_is_replayed(env):
+    """§6 row 2 — timeout but the write committed: reconcile-by-key
+    returns the row; NEVER a second create."""
+    key = "po-req-0001"
+    STUB.create_plan.append(BridgeTimeout("t/o"))
+    STUB.lookup_rows[key] = {
+        "name": "PO-0009",
+        "docstatus": 0,
+        "ewcp_payload_hash": None,  # set below after propose
+    }
+    wid = _approved_wid(env["client"])
+    pa_hash = env["store"].load_run(wid).task.context[
+        "proposed_action"
+    ]["payload_hash"]
+    STUB.lookup_rows[key]["ewcp_payload_hash"] = pa_hash
+    r = _execute(env["client"], wid)
+    assert r.status_code == 200
+    pa = r.json()["proposed_action"]
+    assert pa["write"]["state"] == "replayed"
+    assert pa["write"]["po_name"] == "PO-0009"
+    kinds = [c[0] for c in STUB.calls]
+    assert kinds == ["create", "lookup"]  # exactly one create
+
+
+def test_timeout_empty_lookup_safe_retry(env):
+    """§6 row 1 — provably absent → second create under the same key
+    is safe (unique index guards); this is reconcile, not blind retry."""
+    STUB.create_plan.extend(
+        [
+            BridgeTimeout("t/o"),
+            {
+                "po_name": "PO-0010",
+                "docstatus": 0,
+                "ewcp_payload_hash": None,
+            },
+        ]
+    )
+    wid = _approved_wid(env["client"])
+    pa_hash = env["store"].load_run(wid).task.context[
+        "proposed_action"
+    ]["payload_hash"]
+    STUB.create_plan[1]["ewcp_payload_hash"] = pa_hash
+    r = _execute(env["client"], wid)
+    assert r.status_code == 200
+    pa = r.json()["proposed_action"]
+    assert pa["write"]["state"] == "created"
+    kinds = [c[0] for c in STUB.calls]
+    assert kinds == ["create", "lookup", "create"]
+
+
+def test_double_timeout_unreachable_lookup_is_unknown(env):
+    """§6 row 4 — cannot determine state → UNKNOWN with the attempt
+    evidence; the run PARKS for operator reconcile, it never claims
+    success and never retries blind."""
+    # t/o on create 1 → reconcile empty (provably absent → safe retry)
+    # → t/o on create 2 → reconcile itself unreachable → UNKNOWN
+    STUB.create_plan.extend([BridgeTimeout("1"), BridgeTimeout("2")])
+    STUB.lookup_plan.extend([None, BridgeTimeout("t/o")])
+    wid = _approved_wid(env["client"])
+    r = _execute(env["client"], wid)
+    assert r.status_code == 200
+    body = r.json()
+    pa = body["proposed_action"]
+    assert pa["status"] == "unknown"
+    assert pa["write"]["state"] == "unknown"
+    assert pa["write"]["error"] == "reconcile_unreachable"
+    # the run is NOT terminal — an operator reconcile is the missing
+    # input; UNKNOWN is a label on the write, never silent success
+    assert body["status"] == "awaiting_input"
+    kinds = [c[0] for c in STUB.calls]
+    assert kinds == ["create", "lookup", "create", "lookup"]
+    # every create attempt carried an ERP-monitor-joinable request id
+    req_ids = [c[1] for c in STUB.calls if c[0] == "create"]
+    assert all(len(rid) >= 8 for rid in req_ids)
+    assert len(set(req_ids)) == 2
+
+
+def test_key_mismatch_on_lookup_is_mismatch(env):
+    """§6 row 3 — our key carries a DIFFERENT hash: operator surface,
+    no retry."""
+    STUB.create_plan.append(BridgeTimeout("t/o"))
+    STUB.lookup_rows["po-req-0001"] = {
+        "name": "PO-0077",
+        "docstatus": 0,
+        "ewcp_payload_hash": "0" * 64,
+    }
+    wid = _approved_wid(env["client"])
+    r = _execute(env["client"], wid)
+    assert r.status_code == 200
+    body = r.json()
+    pa = body["proposed_action"]
+    assert pa["write"]["state"] == "mismatch"
+    assert pa["write"]["error"] == "idempotency_payload_mismatch"
+    assert body["status"] == "failed"
+    kinds = [c[0] for c in STUB.calls]
+    assert kinds == ["create", "lookup"]  # no blind retry
+
+
+def test_erp_reject_is_terminal(env):
+    STUB.create_plan.append(WriteRejected("permission_denied", "nope"))
+    wid = _approved_wid(env["client"])
+    r = _execute(env["client"], wid)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["proposed_action"]["write"]["state"] == "rejected"
+    assert body["status"] == "failed"
+    assert [c[0] for c in STUB.calls] == ["create"]  # no reconcile
+
+
+def test_non_draft_response_is_defect(env):
+    """§4.4.3 — a bridge answer with docstatus != 0 is a defect alarm,
+    never a success."""
+    wid = _approved_wid(env["client"])
+    pa_hash = env["store"].load_run(wid).task.context[
+        "proposed_action"
+    ]["payload_hash"]
+    STUB.create_plan.append(
+        {"po_name": "PO-X", "docstatus": 1, "ewcp_payload_hash": pa_hash}
+    )
+    r = _execute(env["client"], wid)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["proposed_action"]["write"]["state"] == "rejected"
+    assert body["proposed_action"]["write"]["error"] == "non_draft_write"
+    assert body["status"] == "failed"

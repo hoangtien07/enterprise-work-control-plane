@@ -111,7 +111,8 @@ CREATE TABLE IF NOT EXISTS decisions (
     created_at REAL NOT NULL,
     decided_at REAL,
     kind TEXT NOT NULL DEFAULT 'approval',
-    decider_label TEXT
+    decider_label TEXT,
+    payload_hash TEXT
 );
 CREATE TABLE IF NOT EXISTS idempotency_keys (
     tenant_id TEXT NOT NULL,
@@ -382,6 +383,13 @@ class SqliteStore:
         if "decider_label" not in cols:
             self._conn.execute(
                 "ALTER TABLE decisions ADD COLUMN decider_label TEXT"
+            )
+        # migration: decisions.payload_hash — the A5b write-approval
+        # binding (the ProposedAction hash the approval covers); NULL on
+        # every non-write decision
+        if "payload_hash" not in cols:
+            self._conn.execute(
+                "ALTER TABLE decisions ADD COLUMN payload_hash TEXT"
             )
         # migration: per-attempt lineage — deliverables/receipt/findings
         # moved from the workrun row onto each attempt (a resume must
@@ -1365,8 +1373,8 @@ class SqliteStore:
                 "INSERT OR REPLACE INTO decisions"
                 " (decision_id, workrun_id, prompt, options_json, status,"
                 "  decided_by, answer, created_at, decided_at, kind,"
-                "  decider_label)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "  decider_label, payload_hash)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     d.decision_id,
                     d.workrun_id,
@@ -1391,6 +1399,7 @@ class SqliteStore:
                     d.decided_at,
                     d.kind,
                     d.decider_label,
+                    d.payload_hash,
                 ),
             )
 
@@ -1407,6 +1416,7 @@ class SqliteStore:
             decided_at=row[8],
             kind=row[9] or "approval",
             decider_label=row[10] if len(row) > 10 else None,
+            payload_hash=row[11] if len(row) > 11 else None,
         )
 
     def load_decision(self, decision_id: str) -> HumanDecision:
@@ -1414,7 +1424,7 @@ class SqliteStore:
             row = self._conn.execute(
                 "SELECT decision_id, workrun_id, prompt, options_json, status,"
                 " decided_by, answer, created_at, decided_at, kind,"
-                " decider_label FROM decisions WHERE decision_id=?",
+                " decider_label, payload_hash FROM decisions WHERE decision_id=?",
                 (decision_id,),
             ).fetchone()
         if row is None:
@@ -1426,7 +1436,7 @@ class SqliteStore:
             rows = self._conn.execute(
                 "SELECT decision_id, workrun_id, prompt, options_json, status,"
                 " decided_by, answer, created_at, decided_at, kind,"
-                " decider_label FROM decisions"
+                " decider_label, payload_hash FROM decisions"
                 " WHERE workrun_id=? ORDER BY created_at",
                 (workrun_id,),
             ).fetchall()
@@ -1437,7 +1447,7 @@ class SqliteStore:
             rows = self._conn.execute(
                 "SELECT decision_id, workrun_id, prompt, options_json, status,"
                 " decided_by, answer, created_at, decided_at, kind,"
-                " decider_label FROM decisions"
+                " decider_label, payload_hash FROM decisions"
                 " WHERE workrun_id=? AND status=? ORDER BY created_at",
                 (workrun_id, DecisionStatus.PENDING.value),
             ).fetchall()
@@ -2034,6 +2044,18 @@ class SqliteStore:
                 for r in self._conn.execute(
                     "SELECT workrun_id FROM workruns WHERE status=?",
                     (TaskStatus.RUNNING.value,),
+                ).fetchall()
+            ]
+
+    def runs_with_status(self, status: str) -> list[str]:
+        """Ids of runs persisted in `status` — the expiry sweep's cheap
+        scan set (only parked runs can hold a live ProposedAction)."""
+        with self._lock:
+            return [
+                r[0]
+                for r in self._conn.execute(
+                    "SELECT workrun_id FROM workruns WHERE status=?",
+                    (status,),
                 ).fetchall()
             ]
 
