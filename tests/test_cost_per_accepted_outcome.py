@@ -1012,6 +1012,56 @@ def test_legacy_intent_ledger_rows_backfill(tmp_path):
     assert len(store2.spend_since("legacy", 0)) == 1
 
 
+def test_intent_spend_colon_tenant_not_split(tmp_path):
+    """SEC: a tenant named 'alpha:branch' produces
+    'intent:alpha:branch:<ns>' — the tenant is everything up to the
+    trailing ':<digits>', never truncated at the first colon."""
+    store = SqliteStore(tmp_path / "s.db")
+    store.save_spend(
+        SpendEntry(
+            workrun_id="intent:alpha:branch:123456789",
+            model="m",
+            tokens=10,
+            usd=Decimal("0.05"),
+            at=time.time(),
+        )
+    )
+    assert len(store.spend_since("alpha:branch", 0)) == 1
+    assert store.spend_since("alpha", 0) == []
+
+
+def test_ambiguous_execution_run_id_stays_unscoped(tmp_path):
+    """SEC: two tenants reusing the same execution_run_id — the
+    backfill must NOT attribute the charge to either one (COUNT
+    DISTINCT = 1 gate)."""
+    import sqlite3
+    import time as _time
+
+    db = tmp_path / "s.db"
+    SqliteStore(db).close()
+    conn = sqlite3.connect(str(db))
+    for adm, ten in (("adm-a", "alpha"), ("adm-b", "beta")):
+        conn.execute(
+            "INSERT INTO budget_admissions"
+            " (admission_id, tenant_id, execution_run_id, reserve_usd,"
+            "  status, created_at, expires_at)"
+            " VALUES (?,?,?,'1.0','settled',0,0)",
+            (adm, ten, "shared-exec"),
+        )
+    conn.execute(
+        "INSERT INTO ledger (workrun_id, model, tokens, usd, at,"
+        " virtual_key, tenant_id, outcome_type)"
+        " VALUES ('shared-exec','m',5,'0.25',?,'vk',NULL,NULL)",
+        (_time.time(),),
+    )
+    conn.commit()
+    conn.close()
+
+    store = SqliteStore(db)
+    assert store.spend_since("alpha", 0) == []
+    assert store.spend_since("beta", 0) == []
+
+
 class _Noop:
     def execute(self, ctx, task, complete):
         complete()

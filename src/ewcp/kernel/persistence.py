@@ -447,19 +447,34 @@ class SqliteStore:
             "   WHERE a.execution_run_id=ledger.workrun_id)) LIMIT 1"
         ).fetchone()
         if ledger_has_unscoped:
+            # only repair an admission-keyed row when its
+            # execution_run_id maps to exactly ONE tenant — a shared
+            # id would attribute the charge across the tenant
+            # boundary (SEC follow-up on #115)
             self._conn.execute(
                 "UPDATE ledger SET tenant_id=(SELECT a.tenant_id"
                 "   FROM budget_admissions a"
-                "   WHERE a.execution_run_id=ledger.workrun_id)"
-                " WHERE tenant_id IS NULL AND EXISTS (SELECT 1"
+                "   WHERE a.execution_run_id=ledger.workrun_id LIMIT 1)"
+                " WHERE tenant_id IS NULL"
+                " AND (SELECT COUNT(DISTINCT a.tenant_id)"
                 "   FROM budget_admissions a"
-                "   WHERE a.execution_run_id=ledger.workrun_id)"
+                "   WHERE a.execution_run_id=ledger.workrun_id) = 1"
             )
-            self._conn.execute(
-                "UPDATE ledger SET tenant_id="
-                " substr(workrun_id, 8, instr(substr(workrun_id,8),':')-1)"
+            # intent ids are parsed in Python, not SQL: the tenant is
+            # everything between 'intent:' and the trailing ':<ns>' so
+            # a tenant name containing ':' keeps its full name
+            intent_rows = self._conn.execute(
+                "SELECT workrun_id FROM ledger"
                 " WHERE tenant_id IS NULL AND workrun_id LIKE 'intent:%'"
-            )
+            ).fetchall()
+            for (wid,) in intent_rows:
+                parts = wid.split(":")
+                if len(parts) >= 3 and parts[-1].isdigit() and parts[1]:
+                    self._conn.execute(
+                        "UPDATE ledger SET tenant_id=?"
+                        " WHERE workrun_id=?",
+                        (":".join(parts[1:-1]), wid),
+                    )
             self._conn.commit()
         # migration: A2′ semantic fix — outcome events written at seal
         # time used to carry resolution='accepted', but the seal is the
@@ -988,10 +1003,13 @@ class SqliteStore:
             # intent-routing model charges carry their tenant in the
             # synthetic id `intent:<tenant>:<ns>` minted at the intake
             # BudgetGuard (app.py) — no workrun row ever exists for
-            # them, but the spend still belongs to the tenant's CpAO
-            parts = workrun_id.split(":", 2)
-            if len(parts) == 3 and parts[1]:
-                return (parts[1], None)
+            # them, but the spend still belongs to the tenant's CpAO.
+            # Tenant = between 'intent:' and the trailing ':<ns>' so a
+            # tenant name containing ':' is not split across the
+            # tenant boundary (SEC follow-up on #115)
+            parts = workrun_id.split(":")
+            if len(parts) >= 3 and parts[-1].isdigit() and parts[1]:
+                return (":".join(parts[1:-1]), None)
         return (None, None)
 
     def save_spend(self, entry: SpendEntry) -> None:
