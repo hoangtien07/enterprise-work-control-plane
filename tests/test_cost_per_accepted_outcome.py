@@ -706,6 +706,190 @@ def test_accept_concurrent_two_connections_single_event(tmp_path):
     assert results[0]["accepted_at"] == results[1]["accepted_at"]
 
 
+def test_retention_delete_run_preserves_cpao(client, store_dir):
+    """#110: run content deletion must not silently shrink the CpAO
+    numerator while the acceptance denominator survives — ledger rows
+    are telemetry and outlive the workrun row."""
+    wid = _sealed_run(client)  # dev-mode auto-accept: accepted event
+    _spend(store_dir, wid, "1.20")
+    before = _cpao(client, tenant_id="demo", days=7)
+    assert before["accepted_outcomes"] == 1
+    assert before["total_usd"] == pytest.approx(1.20)
+    assert before["productive_usd"] == pytest.approx(1.20)
+
+    _store(store_dir).delete_run(wid)
+
+    after = _cpao(client, tenant_id="demo", days=7)
+    # timestamps move between calls — compare the metric fields
+    for field in (
+        "accepted_outcomes", "verified_outcomes", "total_usd",
+        "productive_usd", "unproductive_usd",
+        "cost_per_accepted_outcome", "productive_cost_per_accepted",
+        "by_outcome_type",
+    ):
+        assert after[field] == before[field], field
+
+
+def test_failed_run_spend_survives_retention_delete(client, store_dir):
+    """#110: failed-run spend stays in the numerator even after its
+    run row is swept — the metric reports real cost, not survivor cost."""
+    wid = _open_run(client)
+    store = _store(store_dir)
+    run = store.load_run(wid)
+    run._transition(TaskStatus.FAILED)
+    store.save_run(run)
+    _spend(store_dir, wid, "0.75")
+
+    store.delete_run(wid)
+
+    s = _cpao(client, tenant_id="demo", days=7)
+    assert s["accepted_outcomes"] == 0
+    assert s["total_usd"] == pytest.approx(0.75)
+    assert s["unproductive_usd"] == pytest.approx(0.75)
+
+
+def test_deleted_run_spend_stays_tenant_scoped(client, store_dir):
+    """Cross-tenant: tenant B must never see tenant A's retained spend,
+    before or after the run row is deleted."""
+    wid_a = _sealed_run(client, tenant="tenantA")
+    _spend(store_dir, wid_a, "2.00")
+    _store(store_dir).delete_run(wid_a)
+
+    b = _cpao(client, tenant_id="tenantB", days=7)
+    assert b["total_usd"] == 0
+    assert b["accepted_outcomes"] == 0
+    a = _cpao(client, tenant_id="tenantA", days=7)
+    assert a["total_usd"] == pytest.approx(2.00)
+    assert a["accepted_outcomes"] == 1
+
+
+def test_legacy_ledger_rows_backfill_tenant_on_open(tmp_path):
+    """Migration: a DB written before ledger.tenant_id existed gets the
+    column + backfill on open, so already-live spend joins the window —
+    and opening the same file twice is safe (idempotent)."""
+    import sqlite3
+
+    db = tmp_path / "old.db"
+    # build the legacy shape: full schema first, then drop the new
+    # ledger cols so the store's migration exercises ALTER + backfill
+    store0 = SqliteStore(db)
+    store0.close()
+    conn = sqlite3.connect(str(db))
+    conn.execute("ALTER TABLE ledger DROP COLUMN tenant_id")
+    conn.execute("ALTER TABLE ledger DROP COLUMN outcome_type")
+    conn.execute(
+        "INSERT INTO workruns (workrun_id, tenant_id, task_json, status,"
+        " updated_at, created_at)"
+        " VALUES ('wr-old', 'demo',"
+        " '{\"outcome_type\": \"invoice_recon\"}', 'verified', 0, 0)"
+    )
+    conn.execute(
+        "INSERT INTO ledger (workrun_id, model, tokens, usd, at,"
+        " virtual_key) VALUES ('wr-old', 'm', 5, '0.30', ?, '')",
+        (time.time(),),
+    )
+    conn.commit()
+    conn.close()
+
+    store = SqliteStore(db)
+    rows = store.spend_since("demo", 0)
+    assert len(rows) == 1
+    assert rows[0]["workrun_id"] == "wr-old"
+    assert rows[0]["outcome_type"] == "invoice_recon"
+    assert Decimal(rows[0]["usd"]) == Decimal("0.30")
+
+    # second open: ALTER+backfill must be a no-op, row unchanged
+    store2 = SqliteStore(db)
+    assert len(store2.spend_since("demo", 0)) == 1
+
+
+def test_reconcile_unaccepted_policy_replays_pending(tmp_path):
+    """#111: crash between the seal commit and the auto-accept emit
+    leaves a VERIFIED run with `auto_accept_pending` recorded but no
+    accepted event. Boot reconcile re-emits the recorded intent —
+    actor stays the policy, via='policy-reconcile' marks the replay;
+    re-running reconcile is a no-op (uq index), and the seal itself
+    never forges human acceptance."""
+    import json
+    import sqlite3
+
+    db = tmp_path / "s.db"
+    store1 = SqliteStore(db)
+    engine1 = WorkRunEngine(
+        ExecutorRegistry(), store=store1, auto_accept_verified=True
+    )
+    engine1._registry.register(ExecutionStrategy.DETERMINISTIC, _Noop())
+    run = engine1.run(
+        TaskRequest(
+            intent="x",
+            mode=TaskMode.GOVERNED_WORKFLOW,
+            outcome_type="invoice_recon",
+            tenant_id="demo",
+        ),
+        ExecutionStrategy.DETERMINISTIC,
+    )
+    engine1.close(run, [StateCheck("ok", CheckResult.PASS)])
+    evs = store1.list_metric_events("demo", kind="outcome")
+    verified = [e for e in evs if e["resolution"] == "verified"][0]
+    assert json.loads(verified["detail_json"])["auto_accept_pending"] is True
+
+    # crash: the policy emit never landed — same state as a kill
+    # between the two commits, reproduced honestly by deleting the row
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "DELETE FROM metric_events WHERE resolution='accepted'"
+    )
+    conn.commit()
+    conn.close()
+
+    # new process: policy now OFF — the recorded intent still replays
+    store2 = SqliteStore(db)
+    engine2 = WorkRunEngine(
+        ExecutorRegistry(), store=store2, auto_accept_verified=False
+    )
+    replayed = engine2.reconcile_unaccepted_policy()
+    assert [r.workrun_id for r in replayed] == [run.workrun_id]
+
+    evs = store2.list_metric_events("demo", kind="outcome")
+    accepted = [e for e in evs if e["resolution"] == "accepted"]
+    assert len(accepted) == 1
+    detail = json.loads(accepted[0]["detail_json"])
+    assert detail["actor"] == "policy:auto_accept_verified"
+    assert detail["via"] == "policy-reconcile"
+
+    # idempotent: a second boot reconcile does not double-emit
+    assert engine2.reconcile_unaccepted_policy() == []
+    evs = store2.list_metric_events("demo", kind="outcome")
+    assert len([e for e in evs if e["resolution"] == "accepted"]) == 1
+
+
+def test_no_pending_flag_no_reconcile(tmp_path):
+    """A run sealed under a policy-off engine must never gain an
+    accepted event from reconcile — the seal recorded no such intent."""
+    store = SqliteStore(tmp_path / "s.db")
+    engine = WorkRunEngine(
+        ExecutorRegistry(), store=store, auto_accept_verified=False
+    )
+    engine._registry.register(ExecutionStrategy.DETERMINISTIC, _Noop())
+    run = engine.run(
+        TaskRequest(
+            intent="x",
+            mode=TaskMode.GOVERNED_WORKFLOW,
+            outcome_type="invoice_recon",
+            tenant_id="demo",
+        ),
+        ExecutionStrategy.DETERMINISTIC,
+    )
+    engine.close(run, [StateCheck("ok", CheckResult.PASS)])
+
+    engine2 = WorkRunEngine(
+        ExecutorRegistry(), store=store, auto_accept_verified=True
+    )
+    assert engine2.reconcile_unaccepted_policy() == []
+    evs = store.list_metric_events("demo", kind="outcome")
+    assert [e["resolution"] for e in evs] == ["verified"]
+
+
 class _Noop:
     def execute(self, ctx, task, complete):
         complete()
