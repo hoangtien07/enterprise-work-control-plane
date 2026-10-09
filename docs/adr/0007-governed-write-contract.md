@@ -92,3 +92,41 @@ records the shipped semantics.
 - Bridge lane owns: real `WriteClient` over the whitelisted
   `create_draft_po` method + `lookup` via resource GET; manifest
   evidence joining `decision_id`/po_name/request_ids.
+
+## Addendum 2026-10-09 (C10): `X-Ewcp-Actor` binding contract
+
+Founder decision: `X-Ewcp-Actor` is a **trusted M2M assertion** over the
+product boundary, not independently verified human identity. The binding
+contract:
+
+- The product gateway/extension mints the header from the AUTHENTICATED
+  session (`user:<id>`), server-side, on every kernel call that
+  creates or mutates (`/tasks`, `/outcomes/{type}/run`, `/decisions`).
+  A client-supplied `X-Ewcp-Actor` can never reach the kernel — the
+  extension's `KernelClient` builds request headers itself and drops
+  inbound request headers at its own route boundary.
+- The kernel reads it ONLY under tenant-key auth (`_actor`, app.py):
+  a well-formed `kind:name` value becomes the audit/identity principal
+  `<actor>@tenant:<tenant>` on invokes, decisions, accepts, and
+  `ProposedAction.requester`; malformed falls back to `tenant:<tenant>`
+  + warn. A request with the header but no valid `X-Api-Key` is 401 —
+  the header authenticates nothing by itself.
+- Dev mode (no tenant keys) has no trusted peer: the header is ignored
+  and principals stay `declared`/`dev:anonymous`. The format class is
+  trusted (`user:*`), not the identity — it is a convenience label
+  a hostile peer can mint, so it is only accepted where a
+  tenant credential already authenticates the caller.
+
+**Authorization surface — flagged, kept.** The asserted principal is
+not purely cosmetic: `validate_proposed_action` requires
+`proposed_action.requester == _actor(request)` (`requester_mismatch`)
+and `check_approval_allowed` enforces approver ≠ requester plus the
+optional `EWCP_WRITE_APPROVERS` allowlist against the same principal.
+That is *advisory-tier M2M authorization*: it binds a product-asserted
+identity to the approval chain, but it does NOT verify the human. The
+deployment still trusts the tenant key holder entirely — a compromised
+product service can mint any `user:*`. Before real ERP writes enable
+(C05), delegated end-user identity must be verified independently
+(signed token / user credential), not merely asserted. Pins:
+`tests/test_api.py::test_actor_header_ignored_in_dev_mode`,
+`test_actor_header_without_tenant_key_is_401`.

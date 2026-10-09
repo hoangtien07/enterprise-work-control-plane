@@ -802,6 +802,51 @@ def test_decision_actor_header_malformed_falls_back(keyed_client):
     assert got["decision"]["decided_by"] == "tenant:tenant-a"
 
 
+def test_actor_header_ignored_in_dev_mode(client):
+    """C10 impersonation boundary: dev mode has no trusted peer, so
+    X-Ewcp-Actor must not mint a `user:*` principal — the header is
+    ignored and the decision records the declared label / dev:anonymous,
+    never `<actor>@tenant:*`."""
+    invoices_zip = _zip_of(FIX / "invoices")
+    books = (FIX / "books" / "misa_export.csv").read_bytes()
+    r = client.post(
+        "/outcomes/invoice_recon/run",
+        data={"tenant_id": "dvkt", "mst_doanh_nghiep": "0300000001",
+              "ky": "2025-09"},
+        files={
+            "invoices_zip": ("z.zip", invoices_zip, "application/zip"),
+            "books": ("b.csv", books, "text/csv"),
+        },
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    wid = body["workrun_id"]
+    _answer_pending(client, body)
+    resp = client.post(
+        f"/workruns/{wid}/decisions",
+        headers={"X-Ewcp-Actor": "user:admin"},
+        json={"answer": "reject"},
+    )
+    assert resp.status_code == 200, resp.text
+    decided = client.get(f"/workruns/{wid}").json()["decision"]
+    assert "@tenant:" not in decided["decided_by"]
+    assert decided["decided_by"] != "user:admin"
+
+
+def test_actor_header_without_tenant_key_is_401(keyed_client):
+    """C10: the header is honored only alongside the tenant credential —
+    asserting an actor without a valid X-Api-Key authenticates nothing
+    and the request never reaches _actor."""
+    h = {"X-Ewcp-Actor": "user:admin"}
+    body = _post_run_keyed(keyed_client, "k-a").json()
+    wid = body["workrun_id"]
+    assert keyed_client.get(f"/workruns/{wid}", headers=h).status_code == 401
+    assert keyed_client.post(
+        f"/workruns/{wid}/decisions", headers=h,
+        json={"answer": "approve"},
+    ).status_code == 401
+
+
 def test_index_serves_demo_ui(client):
     r = client.get("/")
     assert r.status_code == 200
