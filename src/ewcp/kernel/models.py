@@ -183,6 +183,12 @@ class WorkRun:
         same run once inputs land (ask-back, not terminal)."""
         self._transition(TaskStatus.AWAITING_INPUT)
 
+    def mark_awaiting_approval(self) -> None:
+        """Pause on a human authority decision — A5b: a governed write
+        parks here until its ProposedAction approval binds; dispatch is
+        a separate act (`execute`), never part of the ask."""
+        self._transition(TaskStatus.AWAITING_APPROVAL)
+
     def _transition(self, to: TaskStatus) -> None:
         if self._status in TERMINAL_STATUSES:
             raise InvalidTransition(
@@ -334,6 +340,10 @@ class HumanDecision:
     # self-declared name is kept as `decider_label` (display text,
     # never the audit identity)
     decider_label: str | None = None
+    # A5b write-approval binding: the ProposedAction payload_hash this
+    # decision covers — NULL on every non-write decision; the execute
+    # gate recomputes the stored payload and compares against it
+    payload_hash: str | None = None
     answer: str | None = None
     created_at: float = field(default_factory=time.time)
     decided_at: float | None = None

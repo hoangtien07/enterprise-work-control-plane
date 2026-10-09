@@ -100,6 +100,7 @@ from ewcp.kernel.models import (
     DecisionOption,
     DecisionStatus,
     HumanDecision,
+    InvalidTransition,
     TaskMode,
     TaskRequest,
     TaskStatus,
@@ -122,6 +123,23 @@ from ewcp.kernel.email_ingest import (
     sender_hash,
 )
 from ewcp.kernel.persistence import SqliteStore
+from ewcp.kernel.proposed_action import (
+    ProposalError,
+    bind_approval,
+    canonical_json,
+    canonical_payload,
+    check_approval_allowed,
+    mark_invalid,
+    mark_rejected,
+    sweep_expired,
+    validate_proposed_action,
+    verify_executable,
+)
+from ewcp.kernel.write_dispatch import (
+    WriteBridgeError,
+    execute_governed_write,
+    record_write_outcome,
+)
 from ewcp.kernel.run import WorkRunEngine
 from ewcp.kernel.schedule import Schedule, Scheduler, next_fire, parse_cron
 from ewcp.kernel.strategy import ExecutionStrategy, ExecutorRegistry
@@ -166,6 +184,10 @@ _INVOKE_CTX_STRIP = _KERNEL_CTX_KEYS | frozenset(
         "granted_scopes",
         "grant",
         "capability_grant",
+        # A5b: the governed-write subtree is kernel-minted (validated +
+        # hashed by the invoke route) — a caller-supplied
+        # `proposed_action` context key is stripped, never bound
+        "proposed_action",
     }
 )
 
@@ -224,17 +246,24 @@ _FINGERPRINT_EXCLUDED_FIELDS = frozenset({"invocation_id", "execution_run_id"})
 
 
 def _request_fingerprint(
-    capability: str, form, uploads: dict[str, list[tuple[str, bytes]]]
+    capability: str,
+    form,
+    uploads: dict[str, list[tuple[str, bytes]]],
+    field_overrides: dict[str, str] | None = None,
 ) -> str:
     """sha256 over the semantic request: capability id + every non-file,
     non-correlation form field (post-parse) + per-slot sorted
     (sha256, name) members. Zip slots fingerprint their members, not the
-    container bytes — the same docs re-zipped bind the same key."""
+    container bytes — the same docs re-zipped bind the same key.
+    `field_overrides` replaces a field's raw text with its canonical
+    form (A5b: `proposed_action` binds its normalized payload, so a
+    replay re-encoded differently still matches)."""
+    overrides = field_overrides or {}
     fields: dict[str, list[str]] = {}
     for k, v in form.multi_items():
         if isinstance(v, UploadFile) or k in _FINGERPRINT_EXCLUDED_FIELDS:
             continue
-        fields.setdefault(k, []).append(str(v))
+        fields.setdefault(k, []).append(str(overrides.get(k, v)))
     canon = {
         "capability_id": capability,
         "fields": {k: sorted(vs) for k, vs in sorted(fields.items())},
@@ -395,6 +424,28 @@ def _tenant_keys_from_env() -> dict[str, str]:
     }
 
 
+def _external_write_allowlist_from_env() -> frozenset[str]:
+    """`EWCP_EXTERNAL_WRITE_ALLOWLIST` — comma-separated outcome_types
+    allowed to register as `external_write` (A5b plan §7). Unset/empty =
+    deny-all, exactly today's fail-closed behavior; the unlock is a
+    founder-set config surface, never a deleted check."""
+    raw = os.environ.get("EWCP_EXTERNAL_WRITE_ALLOWLIST", "")
+    return frozenset(
+        t.strip() for t in raw.split(",") if t.strip()
+    )
+
+
+def _write_approvers_from_env() -> frozenset[str]:
+    """`EWCP_WRITE_APPROVERS` — optional allowlist of principals
+    (`user:<u>@tenant:<t>`) permitted to approve governed writes. Empty
+    = any authenticated principal may approve (C05 policy surface —
+    plan §12 Q1 leaves the role shape to the founder)."""
+    raw = os.environ.get("EWCP_WRITE_APPROVERS", "")
+    return frozenset(
+        t.strip() for t in raw.split(",") if t.strip()
+    )
+
+
 def create_app(
     store_dir: Path | str = "var/ewcp",
     work_dir: Path | str = "var/work",
@@ -426,6 +477,9 @@ def create_app(
     foundation_port=None,
     foundation_cfg=None,
     auto_accept_verified: bool | None = None,
+    external_write_allowlist: frozenset[str] | set[str] | None = None,
+    write_approvers: frozenset[str] | set[str] | None = None,
+    write_allow_self_approval: bool | None = None,
 ) -> FastAPI:
     store_dir = Path(store_dir)
     work_dir = Path(work_dir)
@@ -452,6 +506,17 @@ def create_app(
         auto_accept_verified = (
             _auto_env in {"1", "true", "yes"} if _auto_env else not tenant_keys
         )
+    if external_write_allowlist is None:
+        external_write_allowlist = _external_write_allowlist_from_env()
+    if write_approvers is None:
+        write_approvers = _write_approvers_from_env()
+    if write_allow_self_approval is None:
+        # approver ≠ requester enforced BY DEFAULT (policy layer); the
+        # demo lane opts out explicitly — plan §12 Q1 records the demo
+        # self-approval default as a founder call
+        write_allow_self_approval = os.environ.get(
+            "EWCP_WRITE_ALLOW_SELF_APPROVAL", ""
+        ).lower() in {"1", "true", "yes"}
     if retention_days is None:
         retention_days = int(os.environ.get("EWCP_RETENTION_DAYS", "30"))
     if clarify_ttl_s is None:
@@ -551,7 +616,9 @@ def create_app(
             for _, k in seal_ring
         )
 
-    outcomes = OutcomeRegistry()
+    outcomes = OutcomeRegistry(
+        external_write_allowlist=external_write_allowlist
+    )
     outcomes.register(SPEC)
     outcomes.register(DOSSIER_SPEC)
     outcomes.register(THREE_WAY_SPEC)
@@ -993,6 +1060,127 @@ def create_app(
             out["cap_usd"] = float(foundation_broker.cap_usd)
         return out
 
+    def _decide_write(run, pending, body, opt, request):
+        """Answer a write-approval decision (A5b §3/§4). `approve`
+        enforces the approval policy at decision time — approver ≠
+        requester (unless the deployment opts out), the approver
+        allowlist when configured, and proposal freshness — so a denied
+        approver leaves the decision PENDING rather than burning it.
+        `reject` is the requester's or anyone's right (no role gate);
+        it cancels the run. The bound payload_hash rides on the decision
+        row AND into proposed_action.decision for the execute gate."""
+        pa = run.task.context.get("proposed_action")
+        if not isinstance(pa, dict):
+            raise HTTPException(
+                409, "run holds no proposed_action to bind"
+            )
+        if opt is None or opt.id not in {"approve", "reject"}:
+            raise HTTPException(
+                422,
+                f"answer {body.answer!r} not in declared options "
+                "['approve', 'reject']",
+            )
+        actor = _actor(request, body.decided_by)
+        now = time.time()
+        if opt.id == "approve":
+            try:
+                check_approval_allowed(
+                    pa,
+                    actor,
+                    allow_self_approval=write_allow_self_approval,
+                    approver_allowlist=write_approvers,
+                    now=now,
+                )
+            except ProposalError as exc:
+                raise HTTPException(
+                    exc.status, f"{exc.code}: {exc}"
+                )
+        try:
+            decided = pending.decide(
+                by=actor, answer=opt.id, label=body.decided_by
+            )
+        except (ValueError, InvalidTransition) as exc:
+            raise HTTPException(422, str(exc))
+        pa2 = (
+            bind_approval(
+                pa,
+                decision_id=decided.decision_id,
+                approved_by=decided.decided_by,
+                approved_at=decided.decided_at,
+            )
+            if opt.id == "approve"
+            else mark_rejected(run, pa)
+        )
+        run.task = replace(
+            run.task,
+            context={**run.task.context, "proposed_action": pa2},
+        )
+        if opt.id == "reject":
+            # the write is dead — CANCELLED with the rejection bound;
+            # no amount of later `execute` posts revives it (already
+            # terminal, e.g. an expiry sweep raced in, is fine)
+            try:
+                run._transition(TaskStatus.CANCELLED)
+            except InvalidTransition:
+                pass
+        store.save_run(run)
+        store.save_decision(decided)
+        return _run_view(run)
+
+    def _write_approval_prompt(pa: dict) -> str:
+        """The write-approval ask — the human-readable summary §2.3
+        requires (what the hash covers) plus the bound payload_hash."""
+        items = pa.get("items") or []
+        total = "?"
+        try:
+            from decimal import Decimal
+
+            total = str(
+                sum(
+                    Decimal(i["qty"]) * Decimal(i["rate"]) for i in items
+                )
+            )
+        except Exception:
+            pass
+        return (
+            f"Phê duyệt ghi draft Purchase Order vào ERP: "
+            f"{pa.get('supplier')} @ {pa.get('company')} — "
+            f"{len(items)} dòng, tổng ~{total} {pa.get('currency')} "
+            f"(method {pa.get('method')}, hết hạn "
+            f"{pa.get('expires_at'):.0f}) — payload_hash "
+            f"{pa.get('payload_hash')}"
+        )
+
+    def _pa_view(run) -> dict | None:
+        """The run's governed-write proposal on the wire — None on
+        non-write runs. `write.state` is the reconcile label (created/
+        replayed/mismatch/rejected/unknown) — `unknown` means the commit
+        status was indeterminate at last reconcile (plan §6), never a
+        silent success."""
+        pa = run.task.context.get("proposed_action")
+        if not isinstance(pa, dict):
+            return None
+        keys = (
+            "capability_id",
+            "action_type",
+            "method",
+            "tenant_id",
+            "requester",
+            "idempotency_key",
+            "payload_hash",
+            "expires_at",
+            "proposed_at",
+            "status",
+            "decision",
+            "write",
+            "last_error",
+        )
+        out = {k: pa.get(k) for k in keys if k in pa}
+        # the hashed subtree verbatim — any client can recompute
+        # sha256(canonical_json(payload)) and compare payload_hash
+        out["payload"] = canonical_payload(pa)
+        return out
+
     def _run_view(run) -> dict:
         # WP-A5a correlation echo: the invoke route stamps this subtree
         # at dispatch; on every other intake (/tasks, schedule, email)
@@ -1027,6 +1215,10 @@ def create_app(
             "sandbox_fs": (
                 run.task.context.get("general") or {}
             ).get("sandbox_fs"),
+            # A5b governed write: the ProposedAction subtree compact —
+            # payload stays in context (evidence join); the view shows
+            # binding + lifecycle + the UNKNOWN reconcile label (plan §6)
+            "proposed_action": _pa_view(run),
             # M-EA3: $ visibility — ledger-derived spend for the pane
             "spend": _spend_view(run),
             "pending_questions": [
@@ -1034,6 +1226,9 @@ def create_app(
                     "decision_id": d.decision_id,
                     "kind": d.kind,
                     "prompt": d.prompt,
+                    # A5b: the bound payload_hash marks a write-approval
+                    # (None on ordinary ask-back questions)
+                    "payload_hash": d.payload_hash,
                     # wire labels — legacy panes post the label string
                     # back verbatim as `answer` (mapped to the option id)
                     "options": [o.label for o in d.options],
@@ -1804,6 +1999,43 @@ def create_app(
             except OSError:
                 continue
 
+    def _sweep_expired_proposals(now: float | None = None) -> None:
+        """A5b stale-proposal sweep (plan §12 Q2: die visibly, not just
+        reject at execute): a ProposedAction past `expires_at` cancels
+        its run and expires the pending write-approval decision — the
+        dead state is a stored verdict, not a read-time guess. Only
+        AWAITING_APPROVAL runs can hold a live proposal, so the scan
+        stays cheap."""
+        now = time.time() if now is None else now
+        for wid in store.runs_with_status(TaskStatus.AWAITING_APPROVAL.value):
+            try:
+                run = store.load_run(wid)
+            except KernelError:
+                continue
+            pa = run.task.context.get("proposed_action")
+            if not isinstance(pa, dict):
+                continue
+            dead = sweep_expired(run, pa, now)
+            if dead is None:
+                continue
+            run.task = replace(
+                run.task,
+                context={**run.task.context, "proposed_action": dead},
+            )
+            run._transition(TaskStatus.CANCELLED)
+            store.save_run(run)
+            for d in store.list_pending_decisions(wid):
+                if d.payload_hash is not None:
+                    store.save_decision(
+                        replace(
+                            d,
+                            status=DecisionStatus.EXPIRED,
+                            decided_by="system:expiry",
+                            answer="expired",
+                            decided_at=now,
+                        )
+                    )
+
     def _sweep_retention() -> None:
         """Demo/public instances have no operator to empty the volume —
         sweep DEAD runs past retention so uploads can never fill the
@@ -1915,6 +2147,7 @@ def create_app(
         except HTTPException as exc:
             return _invoke_exc(exc)
         _sweep_retention()
+        _sweep_expired_proposals()
         # cheap pre-check before multipart parsing spools the body
         cl = request.headers.get("content-length")
         try:
@@ -2041,12 +2274,60 @@ def create_app(
             )
 
         cap_id = capability_id(spec)
-        fingerprint = _request_fingerprint(cap_id, form, uploads)
+
+        # --- A5b governed write: propose, never direct-dispatch -------
+        # an external_write invoke carries `proposed_action` (JSON) —
+        # the kernel validates it against THIS capability + tenant +
+        # caller principal, mints the payload hash, and parks the run
+        # behind a bound write-approval decision instead of running the
+        # pipeline (red matrix row 12: no bound approval, no dispatch)
+        pa_ctx = None
+        fp_overrides = None
+        if spec.side_effect_class == "external_write":
+            raw_pa = form.get("proposed_action")
+            if raw_pa is None or isinstance(raw_pa, UploadFile):
+                return _invoke_error(
+                    422,
+                    "missing_required_input",
+                    "external_write invoke requires a proposed_action "
+                    "payload",
+                    missing=["proposed_action"],
+                )
+            try:
+                raw_pa = json.loads(str(raw_pa))
+            except (ValueError, TypeError):
+                return _invoke_error(
+                    422, "schema_invalid", "proposed_action is not valid JSON"
+                )
+            try:
+                pa_ctx = validate_proposed_action(
+                    raw_pa,
+                    capability_id=cap_id,
+                    tenant_id=tenant,
+                    requester=_actor(request, None),
+                    now=time.time(),
+                )
+            except ProposalError as exc:
+                return _invoke_error(
+                    exc.status, exc.code, str(exc), **exc.extra
+                )
+            # replay binds the CANONICAL payload — a re-encoded but
+            # semantically identical proposed_action still matches
+            fp_overrides = {
+                "proposed_action": canonical_json(
+                    canonical_payload(pa_ctx)
+                )
+            }
+        fingerprint = _request_fingerprint(
+            cap_id, form, uploads, field_overrides=fp_overrides
+        )
 
         try:
             intent = spec.intent_template.format(**ctx)
         except Exception:
             intent = spec.intent_template or spec.description
+        if pa_ctx is not None:
+            ctx["proposed_action"] = pa_ctx
         ctx["invoke"] = {
             "capability_id": cap_id,
             "contract_version": CAPABILITY_CONTRACT_VERSION,
@@ -2098,6 +2379,22 @@ def create_app(
             task.task_id,
             {k: v for k, v in uploads.items() if k in own_inputs},
         )
+        if pa_ctx is not None:
+            # the write parks AWAITING_APPROVAL behind a payload-bound
+            # decision — dispatch is the separate `POST …/execute` act,
+            # which re-verifies the binding before any pipeline step runs
+            run.mark_awaiting_approval()
+            store.save_run(run)
+            store.save_decision(
+                HumanDecision(
+                    workrun_id=run.workrun_id,
+                    prompt=_write_approval_prompt(pa_ctx),
+                    options=("approve", "reject"),
+                    kind="approval",
+                    payload_hash=pa_ctx["payload_hash"],
+                )
+            )
+            return _run_view(run)
         pipeline = _pipeline_for(task)
         try:
             # worker thread — ingest/analysis CPU must not stall the loop
@@ -2469,7 +2766,9 @@ def create_app(
                     answer=body.answer,
                     label=body.decided_by,
                 )
-            except ValueError as exc:
+            except (ValueError, InvalidTransition) as exc:
+                # 422: answer outside declared options; replaying an
+                # already-DECIDED row is a caller conflict, not a crash
                 raise HTTPException(422, str(exc))
             if opt is not None and body.answer != opt.id:
                 logger.warning(
@@ -2478,6 +2777,14 @@ def create_app(
                     pending.decision_id,
                     body.answer,
                     opt.id,
+                )
+            if pending.payload_hash is not None:
+                # A5b governed write — the decision IS the binding:
+                # answering binds approver + payload_hash onto the
+                # stored proposal; the separate `execute` act
+                # re-verifies before dispatch
+                return _decide_write(
+                    run, pending, body, opt, request
                 )
             store.save_decision(decided)
             spec = _spec_view(run)
@@ -2767,6 +3074,81 @@ def create_app(
         out = _run_view(run)
         out["manifest_hash"] = manifest.manifest_hash
         return out
+
+    @app.post("/workruns/{workrun_id}/execute")
+    async def execute_write(workrun_id: str, request: Request):
+        """A5b governed-write dispatch — the SEPARATE act after the
+        approval binds (§2.3: dispatch is a separate act, never part of
+        the ask). Re-verifies the whole chain against the stored row:
+        proposal alive + approved, decision covers this payload_hash,
+        payload unchanged (approval for H invalid for H′), not expired.
+        Dispatch goes through the bridge client with reconcile-by-key
+        semantics (§6): timeout → lookup → bounded second attempt →
+        lookup → UNKNOWN, never a blind retry."""
+        _sweep_expired_proposals()
+        run = _load_scoped(workrun_id, request)
+        pa = run.task.context.get("proposed_action")
+        if not isinstance(pa, dict):
+            raise HTTPException(
+                409, "run holds no proposed_action to execute"
+            )
+        spec = outcomes.get(run.task.outcome_type)
+        if spec is None or spec.side_effect_class != "external_write":
+            raise HTTPException(
+                409,
+                "execute applies to external_write runs only — "
+                "governed outcomes run their pipeline on invoke",
+            )
+        dec = next(
+            (
+                d
+                for d in store.list_decisions(workrun_id)
+                if d.payload_hash is not None
+            ),
+            None,
+        )
+        try:
+            verify_executable(pa, dec, now=time.time())
+        except ProposalError as exc:
+            if exc.code in {"proposal_hash_mismatch", "approval_invalid"}:
+                # a drifted or forged binding is terminal — the proposal
+                # can never execute; fail the run honestly, don't park it
+                run.task = replace(
+                    run.task,
+                    context={
+                        **run.task.context,
+                        "proposed_action": mark_invalid(
+                            run, pa, exc.code
+                        ),
+                    },
+                )
+                try:
+                    run._transition(TaskStatus.FAILED)
+                except InvalidTransition:
+                    pass
+                store.save_run(run)
+            raise HTTPException(exc.status, f"{exc.code}: {exc}")
+        factory = getattr(spec, "write_client_factory", None)
+        if not callable(factory):
+            raise HTTPException(
+                422,
+                "invalid_request: spec has no write_client_factory — "
+                "the bridge client the pack calls is not wired",
+            )
+        client = factory(spec)
+        run.start_attempt()
+        store.save_run(run)
+        try:
+            out = await run_in_threadpool(
+                execute_governed_write, client, pa
+            )
+        except WriteBridgeError as exc:
+            raise HTTPException(
+                502, f"bridge_unavailable: {exc}"
+            )
+        run = record_write_outcome(run, out)
+        store.save_run(run)
+        return _run_view(run)
 
     @app.post("/workruns/{workrun_id}/accept")
     def accept_outcome(workrun_id: str, body: AcceptIn, request: Request):

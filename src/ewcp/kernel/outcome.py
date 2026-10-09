@@ -66,7 +66,9 @@ _RESERVED_OUTCOME_PREFIX = "__"
 # default) only writes the task's own inputs/work dir + store rows,
 # `external_write` reaches outside systems (ERP posts, emails). The
 # A5a contract admits the first two; `external_write` constructs fine
-# but register() rejects it — the unlock is a founder-gated A5b call.
+# but register() rejects it unless the spec's outcome_type is on the
+# deployment's external-write allowlist (A5b §7 — a founder-set config
+# gate, fail-closed by default, never a deleted check).
 SIDE_EFFECT_CLASSES = frozenset(
     {"read_only", "workspace_write", "external_write"}
 )
@@ -257,8 +259,15 @@ class OutcomeSpec:
     # SIDE_EFFECT_CLASSES — "workspace_write" is the honest default for
     # today's packs (their only effects are slot reads + workspace
     # deliverables + store rows); "external_write" is rejected at
-    # register() until A5b
+    # register() unless the outcome_type sits on the deployment's
+    # external-write allowlist (A5b)
     side_effect_class: str = "workspace_write"
+    # A5b governed write: callable(spec) -> WriteClient — the thin
+    # bridge boundary the pack supplies (a stub in tests, the Frappe
+    # bridge in the deployment). The kernel calls it ONLY on the
+    # execute path, after the bound approval re-verifies; a spec
+    # without it may propose but cannot dispatch
+    write_client_factory: Callable | None = None
 
     def __post_init__(self) -> None:
         if self.side_effect_class not in SIDE_EFFECT_CLASSES:
@@ -270,8 +279,15 @@ class OutcomeSpec:
 
 
 class OutcomeRegistry:
-    def __init__(self) -> None:
+    def __init__(
+        self, external_write_allowlist: frozenset[str] | set[str] = ()
+    ) -> None:
         self._specs: dict[str, OutcomeSpec] = {}
+        # the A5b unlock (plan §7): a deployment-set admission list of
+        # outcome_types allowed to register as external_write. Empty =
+        # today's deny-all; revoking the env re-denies at next boot
+        # because specs register at construction (kill-switch).
+        self._external_write_allowlist = frozenset(external_write_allowlist)
 
     def register(self, spec: OutcomeSpec) -> None:
         name = spec.outcome_type
@@ -282,12 +298,16 @@ class OutcomeRegistry:
                 f"outcome_type {name!r} is reserved — the kernel "
                 "owns the general lane and the '__' namespace"
             )
-        if spec.side_effect_class in SIDE_EFFECT_DENIED:
+        if (
+            spec.side_effect_class in SIDE_EFFECT_DENIED
+            and name not in self._external_write_allowlist
+        ):
             raise KernelError(
                 f"outcome_type {name!r}: side_effect_class "
-                f"{spec.side_effect_class!r} is not invocable in A5a "
+                f"{spec.side_effect_class!r} is not invocable "
                 "— externally write-capable capabilities stay "
-                "unregistered until the founder-gated A5b unlock"
+                "unregistered unless the deployment allowlists them "
+                "(EWCP_EXTERNAL_WRITE_ALLOWLIST, founder-gated)"
             )
         self._specs[name] = spec
 
