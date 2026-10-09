@@ -407,3 +407,52 @@ def test_build_checks_missing_evidence_dir(tmp_path):
         for c in build_checks({}, {}, (), ctx)
     }
     assert checks["evidence_sealed"] == CheckResult.FAIL
+
+
+# -- governed invoke path (HTTP) ----------------------------------------------
+
+
+def test_invoke_run_survives_summarize(tmp_path, monkeypatch):
+    """POST /outcomes/erp_reads/run -> 200 + run view — the pack's
+    summarize() must satisfy the kernel contract
+    `summarize(pipeline) -> dict` (run_summary.json counters), or the
+    invoke route 500s AFTER the run completes."""
+    from fastapi.testclient import TestClient
+
+    from ewcp.api.app import create_app
+
+    site = _FakeSite()
+    monkeypatch.setattr(
+        ErpClient,
+        "from_env",
+        classmethod(lambda cls, environ=None: _client(site)),
+    )
+    app = create_app(
+        store_dir=tmp_path / "store", work_dir=tmp_path / "work"
+    )
+    client = TestClient(app)
+    r = client.post(
+        "/outcomes/erp_reads/run",
+        data={
+            "tenant_id": "demo",
+            "contract_version": "1",
+            "invocation_id": "inv-test-1",
+            "execution_run_id": "erun-test-1",
+            "capability": CAP_READ_DOC,
+            "doctype": "Sales Invoice",
+            "name": "ACC-SINV-2026-00001",
+        },
+        headers={"Idempotency-Key": "tt-invoke-1"},
+    )
+    assert r.status_code == 200, r.text
+    view = r.json()
+    assert view["status"] == "candidate_complete"
+    assert view["capability_id"] == "pack:erp_reads"
+    assert view["invocation_id"] == "inv-test-1"
+    assert view["execution_run_id"] == "erun-test-1"
+    assert view["counts"] == {"docs": 1}
+    # the result is fetchable through the declared-deliverable route —
+    # result_basename must name the file the pipeline actually wrote
+    r2 = client.get(f"/workruns/{view['workrun_id']}/outcome")
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["result"]["document"]["name"] == "ACC-SINV-2026-00001"
