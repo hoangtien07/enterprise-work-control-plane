@@ -61,6 +61,9 @@ context extract (reserved-key strip) → validate → inputs → idempotency
   `fingerprint = sha256(capability_id ‖ canonical(form fields + file
   sha256s))` persisted in `ctx["invoke"]["fingerprint"]`; same key +
   different fingerprint → `409 idempotency_payload_mismatch`.
+  Correlation fields `invocation_id`/`execution_run_id` are per-attempt
+  metadata (stripped from run context, kernel-stamped) and are excluded
+  from the fingerprint — ADR 0006.
 - **Structured errors:** every failure emits `{detail, error, message,
   ...}` — `detail` preserves the plain-HTTP contract.
 

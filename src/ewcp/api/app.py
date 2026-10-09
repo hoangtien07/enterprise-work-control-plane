@@ -214,16 +214,25 @@ def _invoke_exc(exc: HTTPException):
     return _invoke_error(exc.status_code, code, str(exc.detail))
 
 
+# Correlation ids are per-attempt metadata, not semantic payload: the
+# kernel stamps them on the run and strips them from run context
+# (_INVOKE_CTX_STRIP), so a retried attempt that mints a fresh
+# invocation_id is the SAME request for dedup purposes — otherwise any
+# client that generates per-attempt correlation ids could never replay
+# (ADR 0006).
+_FINGERPRINT_EXCLUDED_FIELDS = frozenset({"invocation_id", "execution_run_id"})
+
+
 def _request_fingerprint(
     capability: str, form, uploads: dict[str, list[tuple[str, bytes]]]
 ) -> str:
-    """sha256 over the semantic request: capability id + every non-file
-    form field (post-parse) + per-slot sorted (sha256, name) members.
-    Zip slots fingerprint their members, not the container bytes — the
-    same docs re-zipped bind the same key."""
+    """sha256 over the semantic request: capability id + every non-file,
+    non-correlation form field (post-parse) + per-slot sorted
+    (sha256, name) members. Zip slots fingerprint their members, not the
+    container bytes — the same docs re-zipped bind the same key."""
     fields: dict[str, list[str]] = {}
     for k, v in form.multi_items():
-        if isinstance(v, UploadFile):
+        if isinstance(v, UploadFile) or k in _FINGERPRINT_EXCLUDED_FIELDS:
             continue
         fields.setdefault(k, []).append(str(v))
     canon = {

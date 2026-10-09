@@ -324,6 +324,38 @@ def test_idem_conflict_409(env):
     assert r.json()["workrun_id"] == r1.json()["workrun_id"]
 
 
+# row 8b — correlation ids are not payload (ADR 0006) ------------------
+def test_idem_replay_ignores_correlation_ids(env):
+    """A retry that mints fresh invocation_id/execution_run_id is the
+    SAME semantic request — correlation fields are per-attempt metadata
+    stripped from run context, so they must not break the dedup binding.
+    Clients that mint per-attempt correlation ids (the product lane's
+    ewcp_invoke) could otherwise never replay."""
+    client = env["client"]
+    r1 = _invoke(
+        client,
+        headers=H_A,
+        data={"free_ctx": "same", "invocation_id": "inv-first",
+              "execution_run_id": "erun-1"},
+        idem="invk-4",
+    )
+    assert r1.status_code == 200, r1.text
+    r2 = _invoke(
+        client,
+        headers=H_A,
+        data={"free_ctx": "same", "invocation_id": "inv-second",
+              "execution_run_id": "erun-2"},
+        idem="invk-4",
+    )
+    assert r2.status_code == 200
+    assert r2.headers.get("idempotent-replay") == "true"
+    assert r2.json()["workrun_id"] == r1.json()["workrun_id"]
+    # the stored run keeps its ORIGINAL correlation ids on replay
+    assert r2.json()["invocation_id"] == "inv-first"
+    runs = client.get("/workruns", headers=H_A).json()
+    assert len(runs) == 1
+
+
 # row 10 — unsupported contract_version -------------------------------
 def test_unsupported_version_409(env):
     client = env["client"]
