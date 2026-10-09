@@ -20,7 +20,7 @@ Locked decisions (Batch 7–11) are NOT re-listed — see
 | C02 | Accounting policy/entity/CoA source + responsible accountant | G1/G2 pilot | synthetic accounting only, no compliance claims |
 | C03 | Local inference GPU + approved provider/model for residency | GP-02 real data | fail-closed sensitive data; synthetic only |
 | C04 | FAC licensing + read transport REUSE/SKIP after runtime audit | A4a | whitelisted bridge reads only |
-| C05 | Who may approve governed ERP writes (roles/delegation/expiry) | A5b | demo-only draft PO under scoped test identity |
+| C05 | Governed-write policy bundle — 8 questions in `docs/program/plans/2026-10-08-A5b-governed-write.md` open-questions (approver roles/quorum, expiry default+sweep, G1′-vs-G1 sufficiency, `EWCP Write` role vs stock, Supplier allowlist, trusted-channel actor vs delegated-identity, principal-key bypass residual risk, decimal canonicalization) | A5b | demo-only draft PO under scoped test identity |
 | C06 | Pilot design partner + data sharing consent | Pilot | internal/synthetic alpha |
 | C07 | External provider/egress allowlist + telemetry retention | Alpha | `local_only` deny by default for sensitive data |
 | C08 | ERP/Frappe app distribution license posture | Commercial | internal/staging only |
