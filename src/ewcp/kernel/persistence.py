@@ -193,12 +193,18 @@ CREATE TABLE IF NOT EXISTS budget_accounts (
     PRIMARY KEY (tenant_id, execution_run_id)
 );
 -- One row per admitted physical call: pending -> settled (ledger charge
--- written) | released (call failed before metering). `expires_at` bounds
--- the leak window when a caller dies between admit and settle/release —
--- expiry is evaluated lazily on read (expired pendings stop counting
--- toward reserved), never by a sweeper. `admission_key` is the client's
--- Idempotency-Key: a retried POST replays the same reservation row
--- instead of double-reserving.
+-- written) | released (call failed before metering) | expired (TTL
+-- lapsed unclosed — a retried call's orphaned hold ends terminally, not
+-- zombie-pending; a late settle on it still lands real spend).
+-- `expires_at` bounds the leak window when a caller dies between admit
+-- and settle/release — the pending -> expired transition is applied
+-- lazily on the next admission touch (expired pendings already stopped
+-- counting toward reserved at expires_at), never by a sweeper.
+-- `admission_key` is the client's Idempotency-Key: a retried POST
+-- replays the same live reservation row instead of double-reserving;
+-- replaying a key whose row is released/expired REVIVES that row
+-- through the normal precheck, so one logical call carries a single
+-- reservation across its attempts.
 CREATE TABLE IF NOT EXISTS budget_admissions (
     admission_id TEXT PRIMARY KEY,
     tenant_id TEXT NOT NULL,
@@ -1122,13 +1128,30 @@ class SqliteStore:
     # cap. NOTE: `self._lock` is NOT reentrant — never call the public
     # load_* helpers from inside these blocks; inline the SQL instead.
 
+    def _expire_pending(self, now: float) -> None:
+        """Lazy pending -> expired transition — callers must already be
+        inside `self._lock` + `self._conn`. A reservation whose caller
+        never settled/released (crashed client, lost RPC — e.g. a
+        retried model call's orphaned hold) stops being 'pending' at
+        `expires_at`: the row already stopped counting toward the cap at
+        that instant; the status flip makes the audit honest. `expired`
+        is settleable like `pending` — money actually spent must still
+        be recorded — but never revive-eligible on its own; the revive
+        path is admission_key replay in `admit_spend`."""
+        self._conn.execute(
+            "UPDATE budget_admissions SET status='expired'"
+            " WHERE status='pending' AND expires_at<=?",
+            (now,),
+        )
+
     def _budget_reserved_usd(
         self, tenant_id: str, execution_run_id: str, now: float
     ) -> Decimal:
         """Sum of pending, unexpired reservations for the run — the
-        in-flight hold on the cap. Expired rows stop counting here but
-        stay 'pending' until settled/released (money already spent by
-        the call they covered must still settle into the ledger)."""
+        in-flight hold on the cap. Past `expires_at` a row stops counting
+        here and transitions to 'expired' on the next admission touch —
+        money already spent by the call it covered must still settle
+        into the ledger (expired stays settleable)."""
         rows = self._conn.execute(
             "SELECT reserve_usd FROM budget_admissions"
             " WHERE tenant_id=? AND execution_run_id=?"
@@ -1175,9 +1198,11 @@ class SqliteStore:
     ) -> dict | None:
         """Audit view: pinned cap + ledger spend + open reservations.
         None when the run has no budget account yet."""
-        with self._lock:
+        with self._lock, self._conn:
+            now = time.time()
+            self._expire_pending(now)
             return self._budget_account_view(
-                tenant_id, execution_run_id, time.time()
+                tenant_id, execution_run_id, now
             )
 
     def _tenant_spend_usd(
@@ -1221,10 +1246,10 @@ class SqliteStore:
         """Window spend for one tenant — the numerator tenant caps
         compare against (rolling windows, not calendar). See
         `_tenant_spend_usd` for the exact accounting."""
-        with self._lock:
-            return self._tenant_spend_usd(
-                tenant_id, since_ts, time.time()
-            )
+        with self._lock, self._conn:
+            now = time.time()
+            self._expire_pending(now)
+            return self._tenant_spend_usd(tenant_id, since_ts, now)
 
     def admit_spend(
         self,
@@ -1244,7 +1269,13 @@ class SqliteStore:
         the declared `cap_usd`; later admissions declaring a different
         cap get BudgetCapMismatch (the recorded cap is authoritative).
         `admission_key` dedupes retries: a replayed key returns the
-        original reservation (`replayed=True`), never a second hold.
+        original live reservation (`replayed=True`), never a second
+        hold. Replaying a key whose row already closed (released —
+        the attempt failed — or expired — the hold lapsed unclosed)
+        REVIVES that same row through the normal precheck: a retried
+        call re-presents its call identity and carries one reservation
+        across attempts instead of minting a second row or running
+        unreserved and failing its settle at 409.
         Raises BudgetExceeded when spent + open reservations + this
         reserve would breach the cap — the caller must not invoke the
         provider.
@@ -1263,16 +1294,22 @@ class SqliteStore:
         if reserve_usd < 0:
             raise KernelError("reserve_usd cannot be negative")
         with self._lock, self._conn:
+            now = time.time()
+            self._expire_pending(now)
+            revive_id: str | None = None
             if admission_key:
                 replay = self._conn.execute(
-                    "SELECT admission_id, reserve_usd, expires_at"
+                    "SELECT admission_id, reserve_usd, expires_at, status"
                     " FROM budget_admissions"
                     " WHERE tenant_id=? AND admission_key=?",
                     (tenant_id, admission_key),
                 ).fetchone()
-                if replay is not None:
+                if replay is not None and replay[3] in (
+                    "pending",
+                    "settled",
+                ):
                     view = self._budget_account_view(
-                        tenant_id, execution_run_id, time.time()
+                        tenant_id, execution_run_id, now
                     )
                     return {
                         "replayed": True,
@@ -1285,7 +1322,12 @@ class SqliteStore:
                             view["reserved_usd"] if view else Decimal("0")
                         ),
                     }
-            now = time.time()
+                if replay is not None:
+                    # released/expired: this key's logical call is being
+                    # retried — fall through and revive THAT row under the
+                    # same precheck instead of returning a dead
+                    # reservation or minting a second hold.
+                    revive_id = replay[0]
             self._conn.execute(
                 "INSERT OR IGNORE INTO budget_accounts"
                 " (tenant_id, execution_run_id, cap_usd, created_at)"
@@ -1350,22 +1392,36 @@ class SqliteStore:
                 )
             admission_id = f"adm-{uuid.uuid4().hex[:16]}"
             expires_at = now + ttl_s
-            self._conn.execute(
-                "INSERT INTO budget_admissions"
-                " (admission_id, tenant_id, execution_run_id,"
-                " reserve_usd, status, created_at, expires_at,"
-                " admission_key)"
-                " VALUES (?,?,?,?, 'pending', ?,?,?)",
-                (
-                    admission_id,
-                    tenant_id,
-                    execution_run_id,
-                    str(reserve_usd),
-                    now,
-                    expires_at,
-                    admission_key,
-                ),
-            )
+            if revive_id is not None:
+                # Re-hold the call's own reservation row: one row per
+                # logical call across its attempts (unique index keeps
+                # the key 1:1 — revive re-pends the row in place rather
+                # than inserting a twin).
+                admission_id = revive_id
+                self._conn.execute(
+                    "UPDATE budget_admissions SET status='pending',"
+                    " reserve_usd=?, created_at=?, expires_at=?,"
+                    " settled_usd=NULL, settled_tokens=NULL"
+                    " WHERE admission_id=?",
+                    (str(reserve_usd), now, expires_at, revive_id),
+                )
+            else:
+                self._conn.execute(
+                    "INSERT INTO budget_admissions"
+                    " (admission_id, tenant_id, execution_run_id,"
+                    " reserve_usd, status, created_at, expires_at,"
+                    " admission_key)"
+                    " VALUES (?,?,?,?, 'pending', ?,?,?)",
+                    (
+                        admission_id,
+                        tenant_id,
+                        execution_run_id,
+                        str(reserve_usd),
+                        now,
+                        expires_at,
+                        admission_key,
+                    ),
+                )
             return {
                 "replayed": False,
                 "admission_id": admission_id,
@@ -1387,8 +1443,8 @@ class SqliteStore:
         """Record the metered charge and close the reservation.
 
         Idempotent: replay on a settled admission returns the recorded
-        charge without double-writing the ledger. Settling an expired-
-        pending reservation still charges — money already spent must be
+        charge without double-writing the ledger. Settling an expired
+        reservation still charges — money already spent must be
         accounted. The ledger records the ACTUAL usd even past the cap
         (provider-side truth; `overshoot` flags the breach). A released
         admission cannot settle."""
@@ -1397,6 +1453,7 @@ class SqliteStore:
         if tokens < 0:
             raise KernelError("settle tokens cannot be negative")
         with self._lock, self._conn:
+            self._expire_pending(time.time())
             row = self._conn.execute(
                 "SELECT tenant_id, execution_run_id, status,"
                 " settled_usd, settled_tokens"
@@ -1424,6 +1481,8 @@ class SqliteStore:
                 raise BudgetAdmissionStateError(
                     f"{admission_id}: released reservations cannot settle"
                 )
+            # pending|expired -> settle: an expired hold's late charge is
+            # still real spend — always account it.
             entry = SpendEntry(
                 workrun_id=execution_run_id,
                 model=model,
@@ -1488,9 +1547,11 @@ class SqliteStore:
 
     def release_admission(self, *, admission_id: str) -> dict:
         """Close a pending reservation with no charge (the call failed
-        before metering). Idempotent on released rows; a settled
-        reservation cannot be released."""
+        before metering). Idempotent on released rows; an expired row is
+        already closed uncharged so a late release is a no-op success; a
+        settled reservation cannot be released."""
         with self._lock, self._conn:
+            self._expire_pending(time.time())
             row = self._conn.execute(
                 "SELECT status FROM budget_admissions WHERE admission_id=?",
                 (admission_id,),
@@ -1499,6 +1560,8 @@ class SqliteStore:
                 raise BudgetAdmissionStateError(
                     f"unknown admission {admission_id!r}"
                 )
+            if row[0] == "expired":
+                return {"admission_id": admission_id, "released": True}
             if row[0] == "settled":
                 raise BudgetAdmissionStateError(
                     f"{admission_id}: settled reservations cannot release"

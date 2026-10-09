@@ -15,6 +15,8 @@ cap` or the provider is never called. Money always lands as Decimal —
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -299,6 +301,176 @@ class TestExpiry:
         )
         assert r.status_code == 200
         assert r.json()["spent_usd"] == "0.07"
+
+
+class TestRetryReservationLifecycle:
+    """GP-01 re-eval follow-up (`ewcp-product` `docs/vnext/GP01_REEVAL.md`
+    finding 3): a retried model call must not leave unsettled reservation
+    rows behind. The product mints one admission per physical attempt
+    (host retries re-enter MODEL_PHYSICAL); a failed attempt's hold has
+    to close — by the client's release, or terminally as `expired` —
+    and a retried attempt that re-presents the same call key must get a
+    LIVE reservation, not the released corpse of the previous one."""
+
+    def test_released_row_revives_under_same_call_key(self, client):
+        """One logical call retried after a failed attempt re-presents
+        its Idempotency-Key. The previous attempt's reservation is
+        `released`; replaying the key must re-hold it (subject to the
+        same precheck), not return a dead row — otherwise the retried
+        provider call runs unreserved and its settle then 409s (the
+        measured spend leak)."""
+        adm = _admit(client, key="call-1", reserve="0.02").json()
+        adm_id = adm["admission_id"]
+        client.post(f"/budget/admissions/{adm_id}/release", headers=H)
+
+        r = _admit(client, key="call-1", reserve="0.02")
+        assert r.status_code == 201, r.text
+        # the call's single reservation row is carried across attempts —
+        # not replayed as a dead row, not doubled into a second hold
+        assert r.json()["admission_id"] == adm_id
+        view = client.get("/budget/accounts/erun-1", headers=H).json()
+        assert view["reserved_usd"] == "0.02"
+
+        # second transient failure -> release again -> third attempt
+        client.post(f"/budget/admissions/{adm_id}/release", headers=H)
+        r = _admit(client, key="call-1", reserve="0.02")
+        assert r.status_code == 201
+        assert r.json()["admission_id"] == adm_id
+
+        # success -> exactly ONE admission outstanding->settled
+        r = client.post(
+            f"/budget/admissions/{adm_id}/settle",
+            json={"tokens": 100, "usd": "0.015", "model": "m"},
+            headers=H,
+        )
+        assert r.status_code == 200, r.text
+        view = client.get("/budget/accounts/erun-1", headers=H).json()
+        assert view["spent_usd"] == "0.015"
+        assert view["reserved_usd"] == "0"
+
+    def test_revive_still_runs_the_cap_precheck(self, client):
+        """Revival is a re-hold, not a free pass: spend booked between
+        attempts is counted before the reservation re-opens."""
+        adm = _admit(client, cap="0.05", reserve="0.02").json()
+        adm_id = adm["admission_id"]
+        client.post(f"/budget/admissions/{adm_id}/release", headers=H)
+        # another call spends most of the cap meanwhile
+        other = _admit(client, key="other", cap="0.05", reserve="0.04").json()
+        client.post(
+            f"/budget/admissions/{other['admission_id']}/settle",
+            json={"tokens": 1, "usd": "0.04", "model": "m"},
+            headers=H,
+        )
+        r = _admit(client, cap="0.05", reserve="0.02")
+        assert r.status_code == 402
+        # and the retried call under its old key denies the same way —
+        # no unreserved bypass
+        r = client.post(
+            "/budget/admissions",
+            json={
+                "tenant_id": "acme",
+                "execution_run_id": "erun-1",
+                "cap_usd": "0.05",
+                "reserve_usd": "0.02",
+            },
+            headers={**H, "Idempotency-Key": "call-1"},
+        )
+        assert r.status_code == 402
+
+    def test_orphaned_pending_reservations_expire_terminal(self, tmp_path):
+        """2 transient failures then success, where the failed attempts'
+        releases never arrived (process died / RPC lost — the measured
+        leak): their rows must not stay `pending` forever. At expiry
+        they transition to terminal `expired` — exactly one admission
+        outstanding->settled, spend counted once."""
+        import sqlite3
+
+        from ewcp.kernel.persistence import SqliteStore
+
+        db = tmp_path / "s.db"
+        store = SqliteStore(db)
+        for key in ("attempt-1", "attempt-2", "attempt-3"):
+            store.admit_spend(
+                tenant_id="acme",
+                execution_run_id="erun-retry",
+                cap_usd=Decimal("0.10"),
+                reserve_usd=Decimal("0.02"),
+                admission_key=key,
+                ttl_s=0,  # expires immediately
+            )
+        rows = {
+            r[0]: r[1]
+            for r in store._conn.execute(
+                "SELECT admission_key, admission_id"
+                " FROM budget_admissions"
+            ).fetchall()
+        }
+        # attempt 3 succeeds -> settles
+        store.settle_admission(
+            admission_id=rows["attempt-3"],
+            usd=Decimal("0.015"),
+            tokens=100,
+            model="m",
+        )
+        # a later admission touch lazily closes the orphans
+        store.budget_account_view("acme", "erun-retry")
+        statuses = dict(
+            store._conn.execute(
+                "SELECT status, COUNT(*) FROM budget_admissions"
+                " GROUP BY status"
+            ).fetchall()
+        )
+        # not 3 pending: attempts 1-2 expired, attempt 3 settled
+        assert statuses == {"expired": 2, "settled": 1}
+        # tenant spend counts the charge exactly once
+        assert store.tenant_spend("acme", 0) == Decimal("0.015")
+        store.close()
+        # persisted, not just in-memory state
+        conn = sqlite3.connect(str(db))
+        persisted = dict(
+            conn.execute(
+                "SELECT status, COUNT(*) FROM budget_admissions"
+                " GROUP BY status"
+            ).fetchall()
+        )
+        conn.close()
+        assert persisted == {"expired": 2, "settled": 1}
+
+    def test_expired_reservation_still_settles_and_releases_idempotent(
+        self, tmp_path
+    ):
+        """The `expired` terminal is audit-honest, not charge-blocking:
+        a late settle on an expired reservation still records real spend
+        (money spent is always accounted) and a late release on it is a
+        safe idempotent close."""
+        from ewcp.kernel.persistence import SqliteStore
+
+        store = SqliteStore(tmp_path / "s.db")
+        adm = store.admit_spend(
+            tenant_id="acme",
+            execution_run_id="erun-x",
+            cap_usd=Decimal("0.10"),
+            reserve_usd=Decimal("0.05"),
+            admission_key="call-x",
+            ttl_s=0,
+        )
+        # force the transition, then confirm both terminal paths
+        store.budget_account_view("acme", "erun-x")
+        row = store._conn.execute(
+            "SELECT status FROM budget_admissions WHERE admission_id=?",
+            (adm["admission_id"],),
+        ).fetchone()
+        assert row[0] == "expired"
+        r = store.release_admission(admission_id=adm["admission_id"])
+        assert r["released"] is True
+        r = store.settle_admission(
+            admission_id=adm["admission_id"],
+            usd=Decimal("0.04"),
+            tokens=10,
+            model="m",
+        )
+        assert r["charged_usd"] == Decimal("0.04")
+        store.close()
 
 
 class TestRestart:
