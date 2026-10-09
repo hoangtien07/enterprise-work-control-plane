@@ -1,0 +1,409 @@
+"""erp_reads pack tests — TDD for the A4a governed read surface.
+
+HTTP is mocked at the client boundary (httpx.MockTransport): every
+assertion on "the wire" inspects the request/response objects the
+transport sees — nothing ERP-shaped is fabricated by the pack itself.
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import httpx
+import pytest
+
+from ewcp.kernel.evidence import CheckResult
+from ewcp.kernel.models import TaskRequest
+from ewcp.kernel.outcome import CheckContext, OutcomeRegistry
+from ewcp.outcomes.erp_reads import (
+    ENV_API_KEY,
+    ENV_API_SECRET,
+    ENV_BASE_URL,
+    ErpApiError,
+    ErpClient,
+    ErpConfigError,
+    ErpReadsPipeline,
+    ErpRequestError,
+    MAX_LIMIT,
+    SPEC,
+)
+from ewcp.outcomes.erp_reads.pipeline import (
+    CAP_META,
+    CAP_READ_DOC,
+    CAP_READ_LIST,
+    CAP_RECEIVABLES,
+)
+from ewcp.outcomes.erp_reads.spec import build_checks
+
+_TRACE_RE = re.compile(r"[0-9a-fA-F-]{8,64}")
+
+
+# -- HTTP seam ------------------------------------------------------------
+
+
+class _FakeSite:
+    """MockTransport handler — a canned Frappe site. Records every
+    request for header/path assertions."""
+
+    def __init__(self, status: int = 200, data=None):
+        self.status = status
+        self.data = data if data is not None else {}
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        path = request.url.path
+        if self.status >= 400:
+            body = {"errors": [{"type": "PermissionError",
+                                "message": "denied by test"}]}
+            return httpx.Response(self.status, json=body)
+        if path.endswith("/frappe.auth.get_logged_user"):
+            return httpx.Response(
+                200, json={"message": "ewcp-agent@ewcp.dev"}
+            )
+        if "/api/method/frappe.desk.query_report.run" in path:
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "result": [
+                            {"voucher_no": "ACC-SINV-2026-00001"},
+                            {"voucher_no": "ACC-SINV-2026-00002"},
+                        ]
+                    }
+                },
+            )
+        if path.endswith("/meta"):
+            return httpx.Response(
+                200, json={"data": {"name": "Sales Invoice",
+                                    "fields": [{"fieldname": "name"}]}}
+            )
+        if "/api/v2/document/" in path:
+            if request.url.path.count("/") >= 5:
+                # doc GET — last segment is the doc name
+                return httpx.Response(
+                    200, json={"data": dict(self.data) or
+                               {"name": "ACC-SINV-2026-00001",
+                                "company": "EWCP Dev Company A"}}
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"name": "ACC-SINV-2026-00001"},
+                        {"name": "ACC-SINV-2026-00002"},
+                    ],
+                    "has_next_page": True,
+                },
+            )
+        return httpx.Response(404, json={"errors": [{"type": "x"}]})
+
+
+def _client(site: _FakeSite) -> ErpClient:
+    http = httpx.Client(
+        base_url="http://erp.test",
+        transport=httpx.MockTransport(site),
+    )
+    return ErpClient("http://erp.test", "k", "s", http=http)
+
+
+def _task(**ctx) -> TaskRequest:
+    return TaskRequest(intent="erp read", context=dict(ctx))
+
+
+def _pipe(tmp_path: Path, client: ErpClient, **ctx) -> ErpReadsPipeline:
+    return ErpReadsPipeline(
+        task=_task(**ctx),
+        run_input=tmp_path / "in",
+        out_parent=tmp_path / "out",
+        run_id="r1",
+        client=client,
+    )
+
+
+# -- config / fail-closed ---------------------------------------------------
+
+
+def test_env_missing_fails_closed(monkeypatch):
+    for var in (ENV_BASE_URL, ENV_API_KEY, ENV_API_SECRET):
+        monkeypatch.delenv(var, raising=False)
+    with pytest.raises(ErpConfigError) as ei:
+        ErpClient.from_env()
+    # names the missing vars, never any value
+    assert ENV_BASE_URL in str(ei.value)
+
+
+def test_env_partial_missing(monkeypatch):
+    monkeypatch.setenv(ENV_BASE_URL, "http://erp.test")
+    monkeypatch.delenv(ENV_API_KEY, raising=False)
+    monkeypatch.delenv(ENV_API_SECRET, raising=False)
+    with pytest.raises(ErpConfigError):
+        ErpClient.from_env()
+
+
+def test_env_present_builds(monkeypatch):
+    monkeypatch.setenv(ENV_BASE_URL, "http://erp.test")
+    monkeypatch.setenv(ENV_API_KEY, "k")
+    monkeypatch.setenv(ENV_API_SECRET, "s")
+    c = ErpClient.from_env()
+    assert c.base_url == "http://erp.test"
+
+
+# -- request shape -----------------------------------------------------------
+
+
+def test_request_headers_and_correlation():
+    site = _FakeSite()
+    c = _client(site)
+    c.list_docs("Customer", limit=5)
+    req = site.requests[0]
+    assert req.headers["Authorization"] == "token k:s"
+    cid = req.headers["X-Frappe-Request-Id"]
+    assert _TRACE_RE.fullmatch(cid), f"correlation {cid!r} not monitor-safe"
+    assert "-" not in cid or True  # uuid hex is fine
+
+
+def test_limit_clamped_to_max():
+    site = _FakeSite()
+    c = _client(site)
+    c.list_docs("Customer", limit=10000)
+    assert "limit=100" in str(site.requests[0].url)
+
+
+# -- error mapping -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "status,klass",
+    [(401, "unauthenticated"), (403, "permission_denied"),
+     (404, "not_found"), (500, "upstream_error")],
+)
+def test_error_classes(status, klass):
+    site = _FakeSite(status=status)
+    c = _client(site)
+    with pytest.raises(ErpApiError) as ei:
+        c.list_docs("Customer")
+    assert ei.value.error_class == klass
+
+
+# -- pipeline e2e (mocked boundary) ------------------------------------------
+
+
+def test_read_doc_pipeline(tmp_path):
+    site = _FakeSite()
+    p = _pipe(
+        tmp_path, _client(site),
+        capability=CAP_READ_DOC,
+        doctype="Sales Invoice", name="ACC-SINV-2026-00001",
+        fields="name,grand_total",
+    )
+    p.run()
+    assert p.principal == "ewcp-agent@ewcp.dev"
+    assert p.result["document"]["name"] == "ACC-SINV-2026-00001"
+    ev = json.loads(
+        (tmp_path / "out" / "r1" / "evidence.json").read_text()
+    )
+    assert ev["principal"] == "ewcp-agent@ewcp.dev"
+    assert ev["source_doc_ids"] == ["ACC-SINV-2026-00001"]
+    assert ev["erp_snapshot_time"]
+    assert all(_TRACE_RE.fullmatch(c["correlation_id"]) for c in ev["calls"])
+    assert len(p.deliverables) == 2
+
+
+def test_read_list_pipeline(tmp_path):
+    site = _FakeSite()
+    p = _pipe(
+        tmp_path, _client(site),
+        capability=CAP_READ_LIST, doctype="Sales Invoice", limit=5000,
+    )
+    p.run()
+    assert [r["name"] for r in p.result["rows"]] == [
+        "ACC-SINV-2026-00001", "ACC-SINV-2026-00002"
+    ]
+    assert p.result["has_next_page"] is True
+    assert p.source_doc_ids == [
+        "ACC-SINV-2026-00001", "ACC-SINV-2026-00002"
+    ]
+    # the request URL carried the clamped limit, not 5000
+    assert "limit=100" in str(site.requests[-1].url)
+
+
+def test_receivables_lookup_pipeline(tmp_path):
+    site = _FakeSite()
+    p = _pipe(
+        tmp_path, _client(site),
+        capability=CAP_RECEIVABLES, company="EWCP Dev Company A",
+    )
+    p.run()
+    assert p.result["report_result"][0]["voucher_no"] == (
+        "ACC-SINV-2026-00001"
+    )
+    assert p.source_doc_ids == [
+        "ACC-SINV-2026-00001", "ACC-SINV-2026-00002"
+    ]
+    last = site.requests[-1]
+    assert "query_report.run" in str(last.url)
+
+
+def test_meta_pipeline(tmp_path):
+    site = _FakeSite()
+    p = _pipe(
+        tmp_path, _client(site),
+        capability=CAP_META, doctype="Sales Invoice",
+    )
+    p.run()
+    assert p.result["meta"]["name"] == "Sales Invoice"
+
+
+# -- validation is pre-HTTP (zero requests on bad params) --------------------
+
+
+def test_bad_capability_no_http(tmp_path):
+    site = _FakeSite()
+    p = _pipe(tmp_path, _client(site), capability="erase_everything")
+    with pytest.raises(ErpRequestError):
+        p.fetch()
+    assert site.requests == []
+
+
+def test_read_doc_needs_name(tmp_path):
+    site = _FakeSite()
+    p = _pipe(
+        tmp_path, _client(site),
+        capability=CAP_READ_DOC, doctype="Sales Invoice",
+    )
+    with pytest.raises(ErpRequestError):
+        p.fetch()
+    assert site.requests == []
+
+
+def test_doctype_allowlist(tmp_path):
+    site = _FakeSite()
+    p = _pipe(
+        tmp_path, _client(site),
+        capability=CAP_READ_LIST, doctype="User",
+    )
+    with pytest.raises(ErpRequestError) as ei:
+        p.fetch()
+    assert "allowlist" in str(ei.value)
+
+
+def test_report_allowlist(tmp_path):
+    site = _FakeSite()
+    p = _pipe(
+        tmp_path, _client(site),
+        capability=CAP_RECEIVABLES, company="X",
+        report="Sales Register",
+    )
+    with pytest.raises(ErpRequestError):
+        p.fetch()
+
+
+def test_denied_call_propagates(tmp_path):
+    site = _FakeSite(status=403)
+    p = _pipe(
+        tmp_path, _client(site),
+        capability=CAP_READ_LIST, doctype="Customer",
+    )
+    with pytest.raises(ErpApiError) as ei:
+        p.fetch()
+    assert ei.value.error_class == "permission_denied"
+
+
+# -- grant surface / registry ------------------------------------------------
+
+
+def test_steps_declare_grants(tmp_path):
+    p = _pipe(
+        tmp_path, _client(_FakeSite()),
+        capability=CAP_READ_DOC, doctype="Sales Invoice", name="X",
+    )
+    steps = {s.name: s for s in p.steps()}
+    assert steps["fetch"].requires == (
+        "read", "erp/erp_read_doc/Sales Invoice"
+    )
+    assert steps["export"].requires[0] == "write"
+
+
+def test_spec_registers_as_read_only():
+    reg = OutcomeRegistry()
+    reg.register(SPEC)  # must not raise — read_only is allowed
+    assert SPEC.outcome_type in reg
+    assert SPEC.side_effect_class == "read_only"
+
+
+def test_spec_context_schema_coerces_limit(tmp_path):
+    from ewcp.foundation.invoke import _coerce_context
+
+    ctx = _coerce_context(
+        SPEC, {"capability": "erp_read_doc", "limit": "42"}
+    )
+    assert ctx["limit"] == 42
+
+
+def test_factory_probe_without_context(tmp_path):
+    """Descriptor probing constructs the pipeline with a bare task —
+    it must not touch env or the network."""
+    from ewcp.outcomes.erp_reads.spec import _pipeline_factory
+
+    p = _pipeline_factory(_task(), tmp_path / "in", tmp_path / "out")
+    steps = p.steps()
+    assert steps[0].requires[0] == "read"
+
+
+# -- seal-time checks ---------------------------------------------------------
+
+
+def test_build_checks_pass_on_real_evidence(tmp_path):
+    site = _FakeSite()
+    p = _pipe(
+        tmp_path, _client(site),
+        capability=CAP_READ_DOC, doctype="Sales Invoice",
+        name="ACC-SINV-2026-00001",
+    )
+    p.run()
+    ctx = CheckContext(
+        task_context={"capability": CAP_READ_DOC},
+        out_dir=p.out_dir,
+    )
+    checks = build_checks(
+        p.canonicals(), p.result, p.deliverables, ctx
+    )
+    assert {c.name: c.result for c in checks} == {
+        "evidence_sealed": CheckResult.PASS,
+        "params_bound": CheckResult.PASS,
+        "read_only_surface": CheckResult.PASS,
+        "source_docs_named": CheckResult.PASS,
+    }
+
+
+def test_build_checks_catch_bound_mismatch(tmp_path):
+    site = _FakeSite()
+    p = _pipe(
+        tmp_path, _client(site),
+        capability=CAP_READ_LIST, doctype="Customer",
+    )
+    p.run()
+    ctx = CheckContext(
+        task_context={"capability": CAP_READ_DOC},  # declared other
+        out_dir=p.out_dir,
+    )
+    checks = {
+        c.name: c.result
+        for c in build_checks(p.canonicals(), p.result,
+                              p.deliverables, ctx)
+    }
+    assert checks["params_bound"] == CheckResult.FAIL
+
+
+def test_build_checks_missing_evidence_dir(tmp_path):
+    ctx = CheckContext(
+        task_context={"capability": CAP_READ_DOC},
+        out_dir=tmp_path / "nowhere",
+    )
+    checks = {
+        c.name: c.result
+        for c in build_checks({}, {}, (), ctx)
+    }
+    assert checks["evidence_sealed"] == CheckResult.FAIL

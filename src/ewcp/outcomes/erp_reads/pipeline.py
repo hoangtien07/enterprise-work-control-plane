@@ -1,0 +1,320 @@
+"""erp_reads pipeline — fetch governed read(s) over HTTP -> export
+result + evidence as deterministic steps.
+
+One fetch step (requires ("read", "erp/<capability>/<scope>") — minted
+by the engine like every pack grant) performs the capability's ERP
+call(s); the export step seals `result.json` + `evidence.json` naming
+source_doc_ids / principal / erp_snapshot_time / correlation ids.
+
+No file inputs — parameters arrive via task.context (typed
+context_schema fields); the ERP site itself is env config
+(EWCP_ERP_*), absent env -> ErpConfigError (fail-closed).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable
+
+from ewcp.kernel.models import Deliverable, TaskRequest
+
+from .client import ErpClient, ErpConfigError, ErpApiError
+
+CAP_READ_DOC = "erp_read_doc"
+CAP_READ_LIST = "erp_read_list"
+CAP_RECEIVABLES = "erp_receivables_lookup"
+CAP_META = "erp_meta"
+CAPABILITIES = (CAP_READ_DOC, CAP_READ_LIST, CAP_RECEIVABLES, CAP_META)
+
+# A4a surface: only these DocTypes are read-listable / doc-readable in
+# the skeleton. The allowlist is a *pack* choice (matches the contract's
+# read surface); ERP-side role perms still apply underneath.
+_DOC_ALLOWLIST = frozenset(
+    {"Sales Invoice", "Purchase Invoice", "Payment Ledger Entry",
+     "Customer", "Supplier", "Item", "Company"}
+)
+_REPORT_ALLOWLIST = frozenset({"Accounts Receivable"})
+
+_ERP_TS_RE = re.compile(r"[0-9a-fA-F-]{8,64}")
+
+
+class ErpRequestError(Exception):
+    """Invalid capability params — the caller's schema problem, not
+    ERP's. Raised before any HTTP so a bad call costs zero requests."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.error_class = "schema_invalid"
+
+
+def _res(p: Path) -> str:
+    return str(p).lstrip("/")
+
+
+def _sha(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+@dataclass
+class PipelineStep:
+    name: str
+    fn: Callable[[], None]
+    requires: tuple[str, str] | None = None
+    deliverables: tuple[Deliverable, ...] = ()
+
+    def run(self, task: TaskRequest) -> None:
+        self.fn()
+
+
+@dataclass
+class ErpReadsPipeline:
+    """Deterministic governed read. `client`/`client_factory` are the
+    HTTP seam — tests inject a MockTransport-backed ErpClient at the
+    boundary; production resolves `ErpClient.from_env` lazily in
+    fetch() so a pack instance built for descriptor probing never
+    touches env or the network."""
+
+    task: TaskRequest
+    run_input: Path
+    out_parent: Path
+    run_id: str | None = None
+    client: ErpClient | None = None
+    client_factory: Callable[[], ErpClient] | None = None
+
+    capability: str = ""
+    doctype: str = ""
+    name: str = ""
+    fields: list[str] = field(default_factory=list)
+    filters: dict = field(default_factory=dict)
+    limit: int = 20
+    report: str = ""
+    company: str = ""
+
+    def __post_init__(self) -> None:
+        ctx = dict(getattr(self.task, "context", {}) or {})
+        # in-process invoker stamps context["invoke"]; top-level ctx
+        # fields are the spec's context_schema values
+        self.capability = str(ctx.get("capability") or "")
+        self.doctype = str(ctx.get("doctype") or "")
+        self.name = str(ctx.get("name") or "")
+        self.report = str(ctx.get("report") or "")
+        self.company = str(ctx.get("company") or "")
+        self.limit = int(ctx.get("limit") or 20)
+        self.fields = _as_list(ctx.get("fields"))
+        self.filters = _as_dict(ctx.get("filters"))
+
+        self.run_id = self.run_id or "erp-read"
+        self.out_dir = self.out_parent / self.run_id
+        self.result: dict | None = None
+        self.principal = ""
+        self.source_doc_ids: list[str] = []
+        self.evidence: dict = {}
+        self.deliverables: tuple[Deliverable, ...] = ()
+        self.ingest_errors: list[str] = []
+        self.skipped: list[str] = []
+
+    # -- validation (pre-HTTP) ----------------------------------------------
+    def _validate(self) -> None:
+        if self.capability not in CAPABILITIES:
+            raise ErpRequestError(
+                f"capability must be one of {CAPABILITIES} "
+                f"(got {self.capability!r})"
+            )
+        if self.capability == CAP_READ_DOC:
+            self._need_doctype()
+            if not self.name:
+                raise ErpRequestError("erp_read_doc requires `name`")
+        elif self.capability == CAP_READ_LIST:
+            self._need_doctype()
+        elif self.capability == CAP_META:
+            self._need_doctype()
+        elif self.capability == CAP_RECEIVABLES:
+            report = self.report or "Accounts Receivable"
+            if report not in _REPORT_ALLOWLIST:
+                raise ErpRequestError(
+                    f"report {report!r} not in allowlist "
+                    f"{sorted(_REPORT_ALLOWLIST)} (F7)"
+                )
+            if not self.company:
+                raise ErpRequestError(
+                    "erp_receivables_lookup requires `company`"
+                )
+
+    def _need_doctype(self) -> None:
+        if not self.doctype:
+            raise ErpRequestError(f"{self.capability} requires `doctype`")
+        if self.doctype not in _DOC_ALLOWLIST:
+            raise ErpRequestError(
+                f"doctype {self.doctype!r} not in read allowlist "
+                f"{sorted(_DOC_ALLOWLIST)}"
+            )
+
+    def _scope(self) -> str:
+        """Grant resource — `erp/<cap>/<target>`; spaces are legal in
+        canonical resources (only * ? \\ are banned)."""
+        target = self.doctype or self.report or "-"
+        return f"erp/{self.capability or '-'}/{target}"
+
+    # -- the HTTP seam --------------------------------------------------------
+    def _client(self) -> ErpClient:
+        if self.client is not None:
+            return self.client
+        factory = self.client_factory or ErpClient.from_env
+        self.client = factory()
+        return self.client
+
+    # -- stage callables ------------------------------------------------------
+    def fetch(self) -> None:
+        """Run the capability. Raises ErpConfigError / ErpApiError /
+        ErpRequestError — fail-closed, never a fabricated payload."""
+        self._validate()
+        client = self._client()
+        self.principal = client.whoami()
+        cap = self.capability
+
+        if cap == CAP_READ_DOC:
+            doc = client.read_doc(self.doctype, self.name, self.fields or None)
+            self.result = {"document": doc}
+            self.source_doc_ids = [doc.get("name") or self.name]
+        elif cap == CAP_READ_LIST:
+            page = client.list_docs(
+                self.doctype,
+                fields=self.fields or ["name"],
+                filters=self.filters or None,
+                limit=self.limit,
+            )
+            rows = page.get("data") or []
+            self.result = {"rows": rows, "has_next_page": bool(
+                page.get("has_next_page"))}
+            self.source_doc_ids = [
+                r.get("name") for r in rows if isinstance(r, dict) and r.get("name")
+            ]
+        elif cap == CAP_RECEIVABLES:
+            filters = dict(self.filters)
+            filters["company"] = self.company
+            rep = client.run_report(
+                self.report or "Accounts Receivable", filters
+            )
+            # /api/method wraps return under "message"; the report's
+            # rows sit at message.result
+            res = ((rep or {}).get("message") or {}).get("result") or []
+            self.result = {"report_result": res}
+            # AR report rows use 'voucher_no'/'name' per section
+            self.source_doc_ids = [
+                str(r.get("voucher_no") or r.get("name"))
+                for r in res
+                if isinstance(r, dict) and (r.get("voucher_no") or r.get("name"))
+            ]
+        else:  # CAP_META
+            meta = client.get_meta(self.doctype)
+            self.result = {"meta": meta.get("data", meta)}
+            self.source_doc_ids = []
+
+        self.evidence = {
+            "capability": cap,
+            "principal": self.principal,
+            "erp_snapshot_time": datetime.now(timezone.utc).isoformat(),
+            "source_doc_ids": self.source_doc_ids,
+            "doctype": self.doctype,
+            "report": self.report,
+            "calls": [
+                {
+                    "method": c.method,
+                    "path": c.path,
+                    "status": c.status,
+                    "correlation_id": c.correlation_id,
+                }
+                for c in client.calls
+            ],
+            "workrun_id": getattr(self.task, "context", {}).get("workrun_id")
+            or getattr(self.task, "task_id", ""),
+        }
+
+    def export(self) -> None:
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        result_path = self.out_dir / "result.json"
+        result_path.write_text(
+            json.dumps(self.result, ensure_ascii=False, default=str,
+                       indent=2)
+        )
+        evidence_path = self.out_dir / "evidence.json"
+        evidence_path.write_text(
+            json.dumps(self.evidence, ensure_ascii=False, default=str,
+                       indent=2)
+        )
+        self.deliverables = (
+            Deliverable(
+                "erp-read-result", _sha(result_path), "result_json",
+                str(result_path),
+            ),
+            Deliverable(
+                "erp-read-evidence", _sha(evidence_path), "evidence_json",
+                str(evidence_path),
+            ),
+        )
+
+    # -- pipeline protocol ----------------------------------------------------
+    def ingest(self) -> None:
+        """No file inputs — params live in context; validation happens
+        in fetch() (pre-HTTP). Kept for the protocol."""
+        self.ingest_errors = []
+
+    def analyze(self) -> None:
+        """The fetch IS the analysis for a read pack — protocol no-op
+        when the executor drives steps() instead."""
+
+    def canonicals(self) -> dict:
+        return {"evidence": self.evidence, "result": self.result}
+
+    def steps(self) -> list[PipelineStep]:
+        export_step = PipelineStep(
+            "export", self.export, requires=("write", _res(self.out_dir))
+        )
+        base_export = self.export
+
+        def run_and_declare() -> None:
+            base_export()
+            export_step.deliverables = self.deliverables
+
+        export_step.fn = run_and_declare
+        return [
+            PipelineStep(
+                "fetch", self.fetch, requires=("read", self._scope())
+            ),
+            export_step,
+        ]
+
+    def run(self) -> None:
+        self.ingest()
+        self.fetch()
+        self.export()
+
+
+def _as_list(v) -> list[str]:
+    if v is None or v == "":
+        return []
+    if isinstance(v, (list, tuple)):
+        return [str(x) for x in v]
+    s = str(v).strip()
+    if s.startswith("["):
+        try:
+            return [str(x) for x in json.loads(s)]
+        except ValueError:
+            pass
+    return [x.strip() for x in s.split(",") if x.strip()]
+
+
+def _as_dict(v) -> dict:
+    if v is None or v == "":
+        return {}
+    if isinstance(v, dict):
+        return dict(v)
+    try:
+        d = json.loads(str(v))
+        return d if isinstance(d, dict) else {}
+    except ValueError:
+        return {}
