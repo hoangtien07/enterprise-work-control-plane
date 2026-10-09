@@ -27,7 +27,7 @@ _Last reconciled: 2026-10-09 (UTC) against live branch tips/PRs/CI._
 | WP-02 local/residency | IN_PROGRESS (non-GPU done) | ewcp-product #37 merged | 193 ext tests; restricted-mode per-destination egress gap found+fixed (TDD) | positive local-model run still needs GPU host | `LIVE_LOCAL_QUALITY=BLOCKED_ENV` → C03 |
 | WP-A4a ERP read contract + FAC verdict | BLOCKED_ENV | — | — | draft contract spec (no site needed) vs runtime tests | **G1 site absent** |
 | WP-A4b GP-02 E2E | BLOCKED_ENV | — | — | after A4a + WP-02 | G1 |
-| WP-A5a typed capability invoke | IN_PROGRESS | plan #114 merged → impl worker `c661aceb` | stage plan anchors verified on `154eb0e`; kernel-side Wave-1 impl in flight | worker PR → review → Wave 2 consumer | §8 defaults in use; C10 still open for Wave 2 |
+| WP-A5a typed capability invoke | IN_PROGRESS | plan #114 merged → impl worker `c661aceb` | stage plan anchors verified on `154eb0e`; spec 006 + descriptor + invoke extensions landed; 14-row matrix green | worker PR → review → Wave 2 consumer | §8 defaults in use; C10 still open for Wave 2 |
 | WP-A5b GP-03 draft PO | BLOCKED_ENV | — | — | after G1 + A4b + A5a | G1 |
 | WP-A6 unified UX | IN_PROGRESS | ewcp-product #38 merged | `A6_UX_MAP.md`: 11 surfaces verified, 8 divergences, 14 ranked proposals ([implementation]/[decision-needed]/[blocked]) | triage proposals → impl slices | decision on top-3 gaps |
 | WP-A7a/b Alpha hardening + release | NOT_STARTED | — | — | after A4b+A5b+A6 | — |
