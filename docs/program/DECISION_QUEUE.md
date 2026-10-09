@@ -22,6 +22,7 @@ Locked decisions (Batch 7–11) are NOT re-listed — see
 | C07 | External provider/egress allowlist + telemetry retention | Alpha | `local_only` deny by default for sensitive data |
 | C08 | ERP/Frappe app distribution license posture | Commercial | internal/staging only |
 | C09 | Alpha/pilot SLO numeric targets + support staffing | Alpha/Pilot | measure baselines first; no GO without threshold |
+| A7a-Q | Alpha hardening decisions — 9 items: tenant shape, approver roster, model provider, F2 depth, manifest retention, `/verify` scoping, CF domain, auto-accept, alpha user list | Alpha | index: `docs/program/plans/A7A_ALPHA_HARDENING_PLAN.md` §8 (each option + safe default listed there) |
 
 ## Answered this cycle
 
