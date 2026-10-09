@@ -12,10 +12,10 @@ _Last reconciled: 2026-10-09 (UTC) against live branch tips/PRs/CI._
 
 | Repo | Base branch | HEAD | Evidence |
 |---|---|---|---|
-| `hoangtien07/enterprise-work-control-plane` | `main` | `794c2a9` | merge of PR #115 |
-| `hoangtien07/ewcp-product` | `product/vnext` | `4af5f155` | merge of PR #38 (A6 UX map) |
-| `hoangtien07/erp-enterprise-app` | `main` | `963ba13` | skeleton; `authorization.py`/`idempotency.py` TBD stubs |
-| `hoangtien07/erp-platform-deploy` | `main` | `871c826` | seed only; `bootstrap.yaml` has `TBD` refs |
+| `hoangtien07/enterprise-work-control-plane` | `main` | `5a79f8f` | merge of PR #121 (A4b evidence) |
+| `hoangtien07/ewcp-product` | `product/vnext` | `0351f24f` | merge of PR #40 (governed-create) |
+| `hoangtien07/erp-enterprise-app` | `main` | `697415c` | merge of PR #2 (A4a runtime evidence) |
+| `hoangtien07/erp-platform-deploy` | `main` | `9f04be2` | merge of PR #1 (G1′ local site) |
 | `hoangtien07/erpnext` | mirror | upstream v16 pin `7474d9e` | vendor mirror — verify compat in G1 |
 
 ## Work-package ledger
@@ -31,7 +31,8 @@ _Last reconciled: 2026-10-09 (UTC) against live branch tips/PRs/CI._
 | WP-A5b GP-03 draft PO | BLOCKED_ENV | — | — | after G1 + A4b + A5a | G1 |
 | WP-A6 unified UX | IN_PROGRESS | ewcp-product #38 merged | `A6_UX_MAP.md`: 11 surfaces verified, 8 divergences, 14 ranked proposals ([implementation]/[decision-needed]/[blocked]) | triage proposals → impl slices | decision on top-3 gaps |
 | WP-A7a/b Alpha hardening + release | NOT_STARTED | — | — | after A4b+A5b+A6 | — |
-| B-G1 ERPNext site | **BLOCKED_FOUNDER** | — | — | needs VM/domain/TLS/credentials (decision C01) | founder infra |
+| B-G1′ local ERPNext site | VERIFIED_DONE | erp-platform-deploy #1 merged | ERPNext v16.50.0 + app installed; scoped-UP filtering proven live; seed fixtures | serves all contract work until real G1 | — |
+| B-G1 ERPNext staging site | **BLOCKED_FOUNDER** | — | — | needs VM/domain/TLS/credentials (decision C01) | founder infra |
 | B-G2..G9 | NOT_STARTED | — | — | after G1 | accountant for CoA decisions |
 
 ## Gate status
