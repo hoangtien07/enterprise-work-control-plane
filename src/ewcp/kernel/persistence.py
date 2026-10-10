@@ -2055,16 +2055,21 @@ class SqliteStore:
           draft PO) lives on elsewhere (plan R6). The decision row is
           the approver record the seal's ``human_approval`` check
           evidence_hash commits to; together they answer "who approved
-          what" after the run's content is gone. Like ledger these are
-          small content-light rows (hashes, principals, $, question
-          text) — the tenant's audit record, kept past content TTL so
-          a retention cut cannot erase proof-of-approval. Orphaned
+          what" after the run's content is gone. Unlike ledger these
+          rows are NOT content-free: ``decisions.prompt`` and
+          ``options_json`` can embed business terms (a write-approval
+          prompt carries supplier/company/item totals; spec options
+          can carry ``follow_up_prompt``/``context_patch``), and
+          manifests carry approver principals + artifact names — the
+          tenant's audit record, kept verbatim past content TTL so a
+          retention cut cannot erase proof-of-approval. Orphaned
           rows are unreachable through the API (every decision/manifest
           read scopes through a live run row) and are never re-queried.
 
         Time-window policy: run content + artifacts expire at the
-        sweep TTL; the four surviving tables have no TTL — a later
-        retention cut can still anonymize them."""
+        sweep TTL; the four surviving tables have no TTL. No redaction
+        or anonymization job exists today — see
+        docs/ops/RETENTION_POLICY.md for the limitations."""
         with self._lock, self._conn:
             for table in (
                 "workruns", "attempts", "bundles",

@@ -54,7 +54,7 @@ belongs to another tenant → **404**, hiding existence
 | Schedules | `POST/GET /schedules` :3552/:3635, `GET/DELETE /schedules/{id}` :3644/:3650 | victim's recurring intakes | create: auth ‖ body (same silent-bind as /tasks); list: `WHERE tenant_id=?`; get/delete: `_load_schedule_scoped` → 404 | **ENFORCED** |
 | Email intake | `POST /intake/email` :3979 | inject mail into victim tenant | separate token→tenant map + per-tenant sender allowlist; both fail closed; 404 when unconfigured | **ENFORCED** |
 | Idempotency | `Idempotency-Key` on POST surfaces | replay/collide victim's key | keys are `(tenant_id, key)` PK — cross-tenant lookup resolves nothing | **ENFORCED** |
-| Seal permalink | `GET /verify/{manifest_hash}` :4377 | existence + content of victim manifest | **none — public by design** (hash = capability): reveals workrun_id, checks, `decided_by` principals, artifact names to any hash holder | **PARTIAL — by design** (P-1) |
+| Seal permalink | `GET /verify/{manifest_hash}` :4377 | existence + content of victim manifest | **none — public by design** (hash = capability): reveals workrun_id, `checks_json` (incl. `decided_by` principals + verdict detail), `deliverables_json` artifact names to any hash holder | **PARTIAL — by design** (P-1) |
 | Verify upload | `POST /verify` :4402 | — | public; recomputes caller-supplied bytes against the uploaded manifest — serves nothing the caller didn't supply | **ENFORCED (by design)** |
 | Demo fixtures | `GET /demo/fixtures/{name}` :4640 | — | public; allowlisted repo-bundled files only, zero tenant data | **N/A** |
 | Static UI | `GET /` :924 | — | public `index.html`; carries no tenant data (API calls still need the key) | **N/A** |
@@ -64,14 +64,14 @@ belongs to another tenant → **404**, hiding existence
 ## PARTIAL / ABSENT rows + minimal patches
 
 - **P-1 — `GET /verify/{hash}` public-by-design (PARTIAL).** A leaked
-  manifest hash discloses run existence + manifest contents (incl.
-  approver principal and artifact names) to anyone. Founder decision
-  pending (plan §8 Q6; recommend keep + document — the hash is
-  already the capability: its holder can recompute it). *Patch if the
-  decision flips:* one env flag `EWCP_VERIFY_REQUIRE_KEY` → call
-  `_auth_tenant` in the permalink handler and compare the manifest's
-  owner tenant (requires denormalizing `tenant_id` onto `manifests`,
-  ~10 lines + migration).
+  manifest hash discloses run existence + the stored manifest
+  (`workrun_id`, `checks_json` — incl. approver principal + verdict
+  detail — `deliverables_json` artifact names/kinds/sha256, `seal`,
+  `key_id`) to anyone. Options + tradeoffs in "Founder decision
+  required" below (plan §8 Q6). *Patch if the decision flips:* one
+  env flag `EWCP_VERIFY_REQUIRE_KEY` → call `_auth_tenant` in the
+  permalink handler and compare the manifest's owner tenant (requires
+  denormalizing `tenant_id` onto `manifests`, ~10 lines + migration).
 - **P-2 — `X-Ewcp-Actor` is assertion-based (PARTIAL).** A tenant-key
   holder may assert any `user:<u>` **within its own tenant** — forged
   approvals/requesters in the audit chain (advisory-tier M2M authz,
@@ -112,6 +112,40 @@ belongs to another tenant → **404**, hiding existence
   leaves no metric. *Patch (optional):* one `metric_events` row on
   `_load_scoped` denials (~5 lines); useful signal for A7b ops, not
   required for Alpha.
+
+## Founder decision required — plan §8 Q5/Q6
+
+Two option sets need a founder call. This PR records the question and
+the implemented status quo; it does not pick.
+
+- **Q5 — audit-spine retention** (status quo post-A7a-8: `manifests`
+  + `decisions` are never swept, alongside ledger/metric_events):
+  - *(implemented)* **Never-swept audit spine** — strongest integrity:
+    `/verify` permanence + proof-of-approval guaranteed. Cost: the
+    sensitive fields (decision prompts/options, principals) persist
+    verbatim forever — no redaction today (see
+    `docs/ops/RETENTION_POLICY.md` limitations).
+  - **Export-on-seal, then delete rows** — same permalink permanence
+    via an external evidence store; adds a second source of truth and
+    an export path to secure — more code for the same guarantee.
+  - **Longer TTL / sealed-only carve-out** — shrinks the exposure
+    window; `/verify` dies eventually for swept manifests — weakest
+    integrity, smallest residual footprint.
+- **Q6 — `GET /verify/{manifest_hash}` scoping** (status quo: public —
+  hash-as-capability):
+  - *(status quo)* **Public, anyone with the hash** — keeps "verify
+    without trusting the operator" for external auditors; a leaked
+    hash leaks the manifest contents (workrun_id, approver
+    principals, artifact names) unbounded by tenant.
+  - **Tenant-keyed verify** — `_auth_tenant` + `tenant_id`
+    denormalized onto `manifests` (~10 lines + migration): bounds
+    disclosure to the owning tenant; external parties can no longer
+    verify — weakens the seal's purpose.
+  - **Redacted public view** — permalink returns only existence/validity
+    fields (`manifest_hash`, `seal_ok`, verdict counts, `created_at`),
+    stripping principals/artifact names/check detail (~15-20 lines +
+    a field policy): keeps hash-capability proof, caps content
+    disclosure; needs agreement on the redacted field set.
 
 ## Honest summary
 
