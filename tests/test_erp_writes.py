@@ -315,16 +315,29 @@ def test_pack_registered_when_allowlisted(tmp_path, monkeypatch):
 
 
 class _Stub:
-    """Post-factory stub — same shape the kernel's WriteClient expects."""
+    """Post-factory stub — same shape the kernel's WriteClient expects.
+    Mini-ERP: `create` lands the stamped row (queried back via `lookup`,
+    like the real bridge) and returns the bridge's minimal read-back —
+    which does NOT echo `ewcp_workrun_id` (write.py::_response)."""
 
     def __init__(self, rows=None):
         self.rows = rows or {}
 
     def create(self, payload, *, request_id):
+        key = payload["idempotency_key"]
+        self.rows[key] = {
+            "name": "PUR-ORD-2026-00001",
+            "docstatus": 0,
+            "ewcp_idempotency_key": key,
+            "ewcp_payload_hash": payload["payload_hash"],
+            "ewcp_workrun_id": (payload.get("source_refs") or {}).get(
+                "workrun_id"
+            ),
+        }
         return {
             "po_name": "PUR-ORD-2026-00001",
             "docstatus": 0,
-            "ewcp_idempotency_key": payload["idempotency_key"],
+            "ewcp_idempotency_key": key,
             "ewcp_payload_hash": payload["payload_hash"],
         }
 
@@ -421,6 +434,10 @@ def test_governed_write_e2e_stubbed_transport(tmp_path, monkeypatch):
     assert ej["ewcp_payload_hash"] == run_pa["payload_hash"]
     assert ej["ewcp_idempotency_key"] == run_pa["idempotency_key"]
     assert ej["po_name"] == "PUR-ORD-2026-00001"
+    # W3 — the observed row's stamp equals the kernel-stamped
+    # source_refs.workrun_id, i.e. this run's own id
+    assert ej["ewcp_workrun_id"] == ej["workrun_id"] == wid
+    assert run_pa["payload"]["source_refs"]["workrun_id"] == wid
 
 
 def test_seal_refuses_unreconciled_write(tmp_path, monkeypatch):
@@ -550,6 +567,10 @@ def _ctx(pa):
 def _executed_pa(**over):
     pa = _wire_pa()
     pa["status"] = "executed"
+    # W3 — the kernel stamps source_refs.workrun_id BEFORE hashing:
+    # the bound approval covers the stamp, so it must land inside the
+    # subtree the canonical hash covers
+    pa["source_refs"] = {"workrun_id": "wr-w3-stamp"}
     # the hash the check recomputes must be the real canonical hash
     from ewcp.kernel.proposed_action import (
         canonical_payload,
@@ -572,6 +593,7 @@ def _executed_pa(**over):
             "docstatus": 0,
             "ewcp_idempotency_key": pa["idempotency_key"],
             "ewcp_payload_hash": h,
+            "ewcp_workrun_id": "wr-w3-stamp",
         },
         "events": [{"kind": "create", "request_id": "a1" * 16}],
     }
@@ -671,3 +693,60 @@ def test_evidence_join_reports_observed_values():
     assert detail["docstatus"] == 0
     assert detail["ewcp_idempotency_key"] == pa["idempotency_key"]
     assert detail["po_name"] == "PUR-ORD-2026-00001"
+
+
+# -- W3: ewcp_workrun_id seal-join --------------------------------------------
+
+
+def test_evidence_join_fail_when_observed_stamp_absent():
+    """W3 — a stored row the bridge left un-stamped (no
+    ewcp_workrun_id) can't seal: the correlation anchor is missing."""
+    pa = _executed_pa()
+    del pa["write"]["observed"]["ewcp_workrun_id"]
+    checks = {
+        c.name: c.result
+        for c in build_checks(None, None, (), _ctx(pa))
+    }
+    assert checks["evidence_join"].value == "fail"
+
+
+def test_evidence_join_fail_when_stamp_differs():
+    """A row stamped for ANOTHER workrun is not this run's write —
+    the join fails on the observed mismatch."""
+    pa = _executed_pa()
+    pa["write"]["observed"]["ewcp_workrun_id"] = "wr-other-run"
+    res = {
+        c.name: c
+        for c in build_checks(None, None, (), _ctx(pa))
+    }["evidence_join"]
+    assert res.result.value == "fail"
+    detail = json.loads(res.detail)
+    assert detail["ewcp_workrun_id"] == "wr-other-run"
+    assert detail["workrun_id"] == "wr-w3-stamp"
+
+
+def test_evidence_join_fail_when_source_refs_unstamped():
+    """A proposal whose source_refs carries no workrun_id can't seal
+    even when the observed row has one — the bound approval never
+    covered a stamp."""
+    pa = _executed_pa()
+    pa["source_refs"] = {"source_doc_ids": ["doc-1"]}
+    checks = {
+        c.name: c.result
+        for c in build_checks(None, None, (), _ctx(pa))
+    }
+    assert checks["evidence_join"].value == "fail"
+
+
+def test_evidence_join_reports_workrun_ids():
+    """Detail reports both sides of the join: the kernel-stamped
+    workrun_id and the ERP-observed ewcp_workrun_id."""
+    pa = _executed_pa()
+    res = {
+        c.name: c
+        for c in build_checks(None, None, (), _ctx(pa))
+    }["evidence_join"]
+    assert res.result.value == "pass"
+    detail = json.loads(res.detail)
+    assert detail["workrun_id"] == "wr-w3-stamp"
+    assert detail["ewcp_workrun_id"] == "wr-w3-stamp"

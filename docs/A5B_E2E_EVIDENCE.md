@@ -224,12 +224,62 @@ seed as above):
 
 ## Follow-ups
 
-- `ewcp_workrun_id` un-stamped on these rows (payload didn't carry
-  `source_refs.workrun_id`); whether the kernel should inject the
-  workrun_id into `source_refs` at invoke time is a W3 decision.
+- ~~`ewcp_workrun_id` un-stamped on these rows~~ — resolved by W3
+  (kernel stamps `source_refs.workrun_id` at invoke; see the W3
+  re-verify below).
 - Live timeout row used transport failure (backend down), not a
   committed-then-timeout race — that window is covered by unit-level
   `BridgeTimeout`→lookup→retry→`replayed` tests; a fault-injection
   mid-commit demo needs a slower bridge hook, out of scope here.
 - `EWCP_WRITE_APPROVERS` must be set in prod or any tenant principal can
   approve (C05 policy surface — plan §12 Q1 still founder-open).
+- The G1' bridge's create read-back (`_response`) does not echo
+  `ewcp_workrun_id` — the kernel dispatch re-reads the stored row via
+  the reconcile oracle (one extra `lookup` per landed write) so
+  `write.observed` carries the stamp. Echoing the field in the bridge
+  response would save that call; an ERP-app-lane choice, not required
+  by the contract.
+
+## W3 re-verify (2026-10-10 — `ewcp_workrun_id` stamp, post-#127)
+
+W3 as specced (plan §2.1/§5.1 + this doc's follow-up): the kernel
+injects its own `workrun_id` into `proposed_action.source_refs` at
+invoke time — kernel-authoritative (a caller value is overwritten),
+inside the hashed subtree so the bound approval covers the stamp, and
+AFTER the replay fingerprint is computed (which binds the un-stamped
+caller payload, so same-key replays still converge). The bridge
+(`erp_enterprise_app@ebc4140`) already writes
+`payload.source_refs.workrun_id` → `Purchase Order.ewcp_workrun_id`.
+The seal's `evidence_join` requires the OBSERVED `ewcp_workrun_id` to
+equal the stamped `source_refs.workrun_id`.
+
+Re-run of the GP-03 path on live G1′ (`ewcp-erp-dev`, site
+`ewcp-dev.localhost`, same env/approver surface; traces under
+`a5b-w3-live/traces/`):
+
+- **Propose** → `wr-b96488d7c1a8` parked `awaiting_approval`; the
+  view's `payload.source_refs.workrun_id="wr-b96488d7c1a8"` (caller
+  sent only `source_doc_ids`); `payload_hash=879ec5a5…1d8d` covers the
+  stamp (r1-propose.log).
+- **Approve** (`user:op`) → **execute** → `write.state=created`,
+  `po_name=PUR-ORD-2026-00001`; events `create → lookup:hit` — the
+  deployed bridge's create read-back does not echo the field, so the
+  dispatch's W3 enrichment re-read the row through the oracle;
+  `write.observed.ewcp_workrun_id="wr-b96488d7c1a8"` (r3-execute.log).
+- **Seal** → `verified`,
+  `manifest_hash=bea5bfd5…8864`; `evidence_join` detail:
+  `workrun_id == ewcp_workrun_id == wr-b96488d7c1a8`,
+  `ewcp_payload_hash`, `docstatus:0`, key + request-ids all joined
+  (r6-manifest-full.log).
+- **`GET /verify/{hash}`** → `seal_ok:true`, `key_id=k2026-10`, all
+  four checks `pass` (r5-verify.log).
+- **Independent ERP read-back** — `GET /api/resource/Purchase
+  Order/PUR-ORD-2026-00001` shows the stamp on the document itself:
+  `ewcp_workrun_id="wr-b96488d7c1a8"`, `docstatus=0` (draft),
+  `grand_total=900000 VND`, `ewcp_approved_by=user:op@tenant:tenant-a`
+  (r8-erp-doc-full.log).
+
+Measured verdict: **GP-03 PASS post-W3** — the ERP row provably names
+the run that wrote it, end-to-end. Kernel:
+`.venv/bin/python -m pytest -q` → **1028 passed** (was 1016 at #127;
++7 new W3 tests, +5 fixtures/assertion updates).

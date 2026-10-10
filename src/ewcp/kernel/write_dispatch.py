@@ -259,6 +259,69 @@ def _from_lookup_row(
     )
 
 
+def _observe_stamp(
+    client: WriteClient,
+    out: WriteOutcome,
+    key: str,
+    payload_hash: str,
+    events: list[dict],
+    now,
+) -> WriteOutcome:
+    """W3 — enrich `write.observed` with the `ewcp_workrun_id` stamp.
+
+    The contract bridges the create read-back to a subset of the stored
+    row, and the deployed G1' bridge's `_response` does not echo
+    `ewcp_workrun_id` (it lands on the row but never on the create
+    answer). When a landed verdict lacks the stamp, re-read the row
+    through the reconcile oracle so the observed evidence carries the
+    correlation the seal joins. A lookup that errors or misses keeps
+    the original verdict untouched — the un-stamped observed is left
+    honest and the seal's evidence_join fails on the missing anchor,
+    never filled from the proposal's expected value."""
+    if out.state not in (WRITE_CREATED, WRITE_REPLAYED):
+        return out
+    if (
+        out.observed is not None
+        and out.observed.get("ewcp_workrun_id") is not None
+    ):
+        return out
+    events.append({"at": now(), "kind": "lookup", "detail": key})
+    try:
+        row = client.lookup(key)
+    except WriteBridgeError as exc:
+        events[-1]["outcome"] = "error"
+        events[-1]["error"] = type(exc).__name__
+        return WriteOutcome(
+            out.state,
+            po_name=out.po_name,
+            error=out.error,
+            observed=out.observed,
+            events=tuple(events),
+        )
+    if row is None:
+        events[-1]["outcome"] = "empty"
+        return WriteOutcome(
+            out.state,
+            po_name=out.po_name,
+            error=out.error,
+            observed=out.observed,
+            events=tuple(events),
+        )
+    events[-1]["outcome"] = "hit"
+    verdict = _validate_readback(row, payload_hash, key)
+    if verdict is not None:
+        return WriteOutcome(
+            verdict.state,
+            po_name=verdict.po_name,
+            error=verdict.error,
+            observed=verdict.observed,
+            events=tuple(events),
+        )
+    return WriteOutcome(
+        out.state, po_name=out.po_name, observed=row, events=tuple(events)
+    )
+
+
 def execute_governed_write(
     client: WriteClient, pa: Mapping[str, Any], *, now=time.time
 ) -> WriteOutcome:
@@ -276,13 +339,20 @@ def execute_governed_write(
     payload_hash = pa["payload_hash"]
     events: list[dict] = [_create_event(now, "attempt 1")]
     try:
-        return _from_create_response(
-            client.create(
-                payload, request_id=events[-1]["request_id"]
+        return _observe_stamp(
+            client,
+            _from_create_response(
+                client.create(
+                    payload, request_id=events[-1]["request_id"]
+                ),
+                payload_hash,
+                key,
+                events,
             ),
-            payload_hash,
             key,
+            payload_hash,
             events,
+            now,
         )
     except WriteRejected as exc:
         events[-1]["outcome"] = "rejected"
@@ -311,13 +381,20 @@ def execute_governed_write(
     # provably absent — safe retry under the same key
     events.append(_create_event(now, "attempt 2"))
     try:
-        return _from_create_response(
-            client.create(
-                payload, request_id=events[-1]["request_id"]
+        return _observe_stamp(
+            client,
+            _from_create_response(
+                client.create(
+                    payload, request_id=events[-1]["request_id"]
+                ),
+                payload_hash,
+                key,
+                events,
             ),
-            payload_hash,
             key,
+            payload_hash,
             events,
+            now,
         )
     except WriteRejected as exc:
         events[-1]["outcome"] = "rejected"

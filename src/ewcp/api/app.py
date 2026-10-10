@@ -133,6 +133,7 @@ from ewcp.kernel.proposed_action import (
     check_approval_allowed,
     mark_invalid,
     mark_rejected,
+    payload_hash_of,
     sweep_expired,
     validate_proposed_action,
     verify_executable,
@@ -2450,6 +2451,20 @@ def create_app(
                     _run_view(existing),
                     headers={"Idempotent-Replay": "true"},
                 )
+
+        if pa_ctx is not None:
+            # W3 — stamp the kernel's own workrun_id into the hashed
+            # `source_refs`: the ERP row's `ewcp_workrun_id` then names
+            # THIS run. Kernel-authoritative — a caller-supplied value
+            # is overwritten; the stamp lands inside the hashed subtree
+            # so the bound approval covers it. It happens AFTER the
+            # replay fingerprint was computed (which binds the
+            # un-stamped caller payload) and only on the claim winner —
+            # a same-key replay keeps the first run's stamp.
+            pa_ctx["source_refs"]["workrun_id"] = run.workrun_id
+            pa_ctx["payload_hash"] = payload_hash_of(
+                canonical_payload(pa_ctx)
+            )
 
         own_inputs = {r.name for r in spec.requires_inputs}
         _write_uploads(
