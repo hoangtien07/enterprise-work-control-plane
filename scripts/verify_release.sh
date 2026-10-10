@@ -41,10 +41,10 @@ want() { case ",$ONLY," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 
 # --- pinned set (docs/ops/RELEASE_REPRO.md §1 — update together) ----------
 KERNEL_REPO=https://github.com/hoangtien07/enterprise-work-control-plane.git
-KERNEL_SHA=e71f841791c9a48ad14e7689207c647eb6f43ff7          # main
+KERNEL_SHA=1705536437cdc77bd33fb76b7da6ac6c338ec99f          # main (post #137-#143)
 KERNEL_REF=main
 PRODUCT_REPO=https://github.com/hoangtien07/ewcp-product.git
-PRODUCT_SHA=0b5df5935ee71376b026e2fb7821e4ef921ea20d        # product/vnext
+PRODUCT_SHA=75a2b31fb3c382f429ac219d660ae997cad7b802        # product/vnext (post #65/#66)
 PRODUCT_REF=product/vnext
 DEPLOY_REPO=https://github.com/hoangtien07/erp-platform-deploy.git
 DEPLOY_SHA=10361ce4b0ea94b52befe36132232c34a1a90c78         # main
@@ -130,6 +130,11 @@ if want g1; then
   elif [ ! -f "$D/.env" ]; then
     skip "g1" "$D/.env missing — cp .env.example .env (secrets stay local)"
   else
+    # vendor submodule is a bind-mounted source for the custom app — a
+    # fresh clone carries no working tree for it; init before compose up.
+    git -C "$D" submodule update --init vendor/erp-enterprise-app >>"$WORKDIR/g1-up.log" 2>&1 \
+      || fail "g1:submodule" "submodule init failed — see $WORKDIR/g1-up.log"
+    mkdir -p "$D/secrets"   # docker would create it root-owned; seed writes ewcp-agent.env there
     ( cd "$D" && docker compose up -d ) >"$WORKDIR/g1-up.log" 2>&1 \
       || fail "g1:up" "compose up failed — see $WORKDIR/g1-up.log"
     # wait for ping (site boot ≈5-6 min warm) then seeded credentials
@@ -144,9 +149,39 @@ if want g1; then
     if [ ! -f "$D/secrets/ewcp-agent.env" ]; then
       fail "g1:seed" "secrets/ewcp-agent.env never appeared"
     else
-      # shellcheck disable=SC1091
-      . "$D/secrets/ewcp-agent.env"
-      B=http://localhost:8080; A="Authorization: token $ERPNEXT_API_KEY:$ERPNEXT_API_SECRET"
+      # Credential stability gate. api_secret sits in `__Auth` Fernet-
+      # encrypted under the site encryption_key; any process whose
+      # frappe.init reads site_config.json mid-write auto-heals a NEW key
+      # (frappe.utils.password.get_encryption_key) and kills the seeded
+      # secret — observed live 2026-10-10 as deterministic authed 401s
+      # ("Failed to decrypt ... api_secret") after earlier checks passed.
+      # seed_dev.py is idempotent and regenerates creds under the live
+      # key, so `docker compose up -d` (which re-runs one-shot seed) is
+      # the remediation; verify before trusting the creds below.
+      B=http://localhost:8080; creds_ok=0; reruns=0
+      for attempt in 1 2 3 4; do
+        # shellcheck disable=SC1091
+        . "$D/secrets/ewcp-agent.env"
+        A="Authorization: token $ERPNEXT_API_KEY:$ERPNEXT_API_SECRET"
+        code=$(curl -s -o /dev/null -w '%{http_code}' -H "$A" \
+          "$B/api/resource/Customer?limit_page_length=1")
+        [ "$code" = "200" ] && { creds_ok=1; break; }
+        [ "$attempt" -ge 4 ] && break
+        m0=$(stat -c %Y "$D/secrets/ewcp-agent.env" 2>/dev/null || echo 0)
+        ( cd "$D" && docker compose up -d ) >>"$WORKDIR/g1-up.log" 2>&1
+        reruns=$((reruns+1))
+        t0=$(date +%s)
+        while [ $(( $(date +%s) - t0 )) -lt 120 ]; do
+          [ -f "$D/secrets/ewcp-agent.env" ] && \
+            [ "$(stat -c %Y "$D/secrets/ewcp-agent.env" 2>/dev/null || echo 0)" -gt "$m0" ] && break
+          sleep 5
+        done
+      done
+      if [ "$creds_ok" = 1 ]; then
+        pass "g1:creds" "token auth stable (reseed reruns: $reruns)"
+      else
+        fail "g1:creds" "token auth still failing after $reruns reseed(s) — site encryption_key instability"
+      fi
       n=$(curl -s -H "$A" "$B/api/resource/Customer?limit_page_length=5" | python3 -c 'import sys,json;print(len(json.load(sys.stdin).get("data",[])))' 2>/dev/null)
       [ "$n" = "1" ] && pass "g1:up-scope" "scoped user sees exactly 1 customer" || fail "g1:up-scope" "customer rows=$n expected 1"
       code=$(curl -s -o /dev/null -w '%{http_code}' -H "$A" "$B/api/resource/Customer/EWCP%20Dev%20Customer%20B1")
