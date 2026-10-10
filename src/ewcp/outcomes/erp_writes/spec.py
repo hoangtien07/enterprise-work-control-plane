@@ -154,6 +154,13 @@ def build_checks(
     obs_key = observed.get("ewcp_idempotency_key")
     obs_docstatus = observed.get("docstatus")
     obs_po = observed.get("po_name") or observed.get("name")
+    # W3 — the stored row's `ewcp_workrun_id` must equal the
+    # kernel-stamped `source_refs.workrun_id`: the ERP record then
+    # provably names THIS run. Both sides are reported — the stamped
+    # expectation and the observed value, never averaged.
+    src = pa.get("source_refs") if isinstance(pa.get("source_refs"), dict) else {}
+    stamped_wid = src.get("workrun_id")
+    obs_wid = observed.get("ewcp_workrun_id")
     ok = (
         bool(events)
         and ids_ok
@@ -164,6 +171,8 @@ def build_checks(
         and obs_docstatus == 0
         and bool(obs_po)
         and obs_po == po_name
+        and bool(stamped_wid)
+        and obs_wid == stamped_wid
     )
     checks.append(
         StateCheck(
@@ -175,6 +184,8 @@ def build_checks(
                     "ewcp_idempotency_key": obs_key,
                     "ewcp_payload_hash": obs_hash,
                     "docstatus": obs_docstatus,
+                    "workrun_id": stamped_wid,
+                    "ewcp_workrun_id": obs_wid,
                     "requester": pa.get("requester"),
                     "company": pa.get("company"),
                     "supplier": pa.get("supplier"),

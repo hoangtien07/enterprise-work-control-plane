@@ -57,6 +57,11 @@ class StubClient:
             "docstatus": 0,
             "ewcp_idempotency_key": payload["idempotency_key"],
             "ewcp_payload_hash": payload["payload_hash"],
+            # a bridge that echoes the W3 stamp back on its create
+            # read-back — the dispatch then needs no extra lookup
+            "ewcp_workrun_id": (payload.get("source_refs") or {}).get(
+                "workrun_id"
+            ),
         }
         if isinstance(act, Exception):
             raise act
@@ -505,7 +510,10 @@ def test_timeout_empty_lookup_safe_retry(env):
     pa = r.json()["proposed_action"]
     assert pa["write"]["state"] == "created"
     kinds = [c[0] for c in STUB.calls]
-    assert kinds == ["create", "lookup", "create"]
+    # create → reconcile-empty → create → W3 stamp-observation lookup
+    # (the retry's read-back carries no ewcp_workrun_id, so the
+    # dispatch re-reads the stored row through the oracle)
+    assert kinds == ["create", "lookup", "create", "lookup"]
 
 
 def test_double_timeout_unreachable_lookup_is_unknown(env):
@@ -768,3 +776,112 @@ def test_success_evidence_reports_observed_row(env):
     assert obs["docstatus"] == 0
     assert obs["ewcp_idempotency_key"] == "po-req-0001"
     assert obs["ewcp_payload_hash"] == _pa_hash(env, wid)
+
+
+# --- W3: workrun_id correlation stamp ---------------------------------
+
+
+def test_propose_stamps_workrun_id_into_source_refs(env):
+    """W3 — the kernel stamps its own workrun_id into the hashed
+    `source_refs` at invoke time: the ERP row's `ewcp_workrun_id` then
+    names THIS run. The stamp lands inside the hashed subtree so the
+    bound approval covers it."""
+    r = _propose(env["client"], headers=REQ)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    wid = body["workrun_id"]
+    pa = body["proposed_action"]
+    # stamped into the hashed subtree the view echoes verbatim
+    assert pa["payload"]["source_refs"]["workrun_id"] == wid
+    # the bound hash covers the STAMPED payload (caller-supplied
+    # source_refs had no workrun_id)
+    assert pa["payload_hash"] == payload_hash_of(pa["payload"])
+    # persisted on the stored run
+    stored = env["store"].load_run(wid).task.context["proposed_action"]
+    assert stored["source_refs"]["workrun_id"] == wid
+    assert stored["payload_hash"] == pa["payload_hash"]
+
+
+def test_caller_workrun_id_is_overwritten(env):
+    """`source_refs.workrun_id` is kernel-authoritative — a caller
+    cannot pin the ERP row's correlation to a different run."""
+    r = _propose(
+        env["client"],
+        pa=_pa(source_refs={"workrun_id": "wr-forged-000"}),
+        headers=REQ,
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["proposed_action"]["payload"]["source_refs"][
+        "workrun_id"
+    ] == body["workrun_id"]
+
+
+def test_replay_keeps_first_run_stamp(env):
+    """Same Idempotency-Key + same caller payload → same run; the stamp
+    stays the FIRST run's id — the fingerprint binds the un-stamped
+    canonical payload so replays converge."""
+    r1 = _propose(env["client"], headers=REQ, idem="k-stamp")
+    r2 = _propose(env["client"], headers=REQ, idem="k-stamp")
+    assert r1.status_code == r2.status_code == 200
+    assert r1.json()["workrun_id"] == r2.json()["workrun_id"]
+    assert r2.headers.get("Idempotent-Replay") == "true"
+    wid = r1.json()["workrun_id"]
+    stored = env["store"].load_run(wid).task.context["proposed_action"]
+    assert stored["source_refs"]["workrun_id"] == wid
+
+
+def test_execute_wire_carries_stamped_workrun_id(env):
+    """The bridge payload includes the stamped `source_refs` — the ERP
+    row's `ewcp_workrun_id` is written from these bytes."""
+    wid = _approved_wid(env["client"])
+    r = _execute(env["client"], wid)
+    assert r.status_code == 200, r.text
+    assert STUB.last_payload["source_refs"]["workrun_id"] == wid
+
+
+def test_stamp_echoed_on_create_needs_no_extra_read(env):
+    """When the bridge's create read-back already carries
+    `ewcp_workrun_id`, the dispatch fires no extra lookup."""
+    wid = _approved_wid(env["client"])
+    r = _execute(env["client"], wid)
+    assert r.status_code == 200, r.text
+    write = r.json()["proposed_action"]["write"]
+    assert write["state"] == "created"
+    assert write["observed"]["ewcp_workrun_id"] == wid
+    assert [c[0] for c in STUB.calls] == ["create"]
+
+
+def test_observed_enriched_via_lookup_when_response_lacks_stamp(env):
+    """The deployed bridge's create read-back does NOT echo
+    `ewcp_workrun_id` — the dispatch re-reads the stored row through
+    the reconcile oracle so `write.observed` carries the stamp the
+    manifest joins."""
+    wid = _approved_wid(env["client"])
+    pa_hash = env["store"].load_run(wid).task.context[
+        "proposed_action"
+    ]["payload_hash"]
+    STUB.create_plan.append(
+        {
+            "po_name": "PO-0055",
+            "docstatus": 0,
+            "ewcp_idempotency_key": "po-req-0001",
+            "ewcp_payload_hash": pa_hash,
+            # no ewcp_workrun_id — the real bridge _response shape
+        }
+    )
+    STUB.lookup_rows["po-req-0001"] = {
+        "name": "PO-0055",
+        "docstatus": 0,
+        "ewcp_idempotency_key": "po-req-0001",
+        "ewcp_payload_hash": pa_hash,
+        "ewcp_workrun_id": wid,
+    }
+    r = _execute(env["client"], wid)
+    assert r.status_code == 200, r.text
+    write = r.json()["proposed_action"]["write"]
+    assert write["state"] == "created"
+    assert write["observed"]["ewcp_workrun_id"] == wid
+    assert [c[0] for c in STUB.calls] == ["create", "lookup"]
+    kinds = [e["kind"] for e in write["events"]]
+    assert kinds == ["create", "lookup"]
