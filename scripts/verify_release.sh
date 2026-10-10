@@ -5,12 +5,14 @@
 # Usage:
 #   scripts/verify_release.sh [--workdir DIR] [--pytest] [--only PHASES]
 #
-# Phases: preflight, repos, images, g1, kernel   (default: all)
+# Phases: preflight, repos, images, g1, kernel, backup   (default: all)
 #   preflight — record tool versions; assert docker-compose v2 + git + curl
 #   repos     — clone/fetch the 4 repos under $WORKDIR, checkout pinned SHAs
 #   images    — `imagetools inspect` remote digests vs the pinned table (no pull)
 #   g1        — docker compose up on erp-platform-deploy + G1′ smoke checks
 #   kernel    — venv + uvicorn boot + auth/verify smoke curls (+ --pytest)
+#   backup    — seal a run, tar the store+work dirs, wipe a scratch copy,
+#               restore, boot the kernel on it, assert /verify still seals
 #
 # Output: PASS/FAIL/SKIP checklist on stdout + a markdown report.
 # Exit: 0 when nothing FAILED (SKIP is not a failure), 1 otherwise.
@@ -18,9 +20,10 @@
 set -uo pipefail
 
 WORKDIR="${WORKDIR:-$HOME/alpha-repro}"
-ONLY="preflight,repos,images,g1,kernel"
+ONLY="preflight,repos,images,g1,kernel,backup"
 WITH_PYTEST=0
 KERNEL_PORT=8091
+BACKUP_PORT=8092
 G1_WAIT_S=600
 
 while [ $# -gt 0 ]; do
@@ -217,6 +220,151 @@ if want kernel; then
         || fail "kernel:pytest" "see $WORKDIR/kernel-pytest.log"
     else
       skip "kernel:pytest" "not requested (add --pytest; ~minutes)"
+    fi
+  fi
+fi
+
+if want backup; then
+  echo "== backup (kernel store restore drill) =="
+  # A7a item 4: prove the audit spine (runs.db: manifests+seals+decisions
+  # + work_dir artifact bytes) survives backup -> wipe -> restore -> boot.
+  # Secrets are NEVER in the archive — the restored boot re-supplies
+  # EWCP_SEAL_KEY via env, which is exactly what seal_ok re-verifies.
+  K="$WORKDIR/enterprise-work-control-plane"
+  if [ ! -d "$K/src/ewcp" ]; then
+    skip "backup" "kernel repo not checked out (run --only repos first)"
+  else
+    V="$K/.venv-verify"
+    [ -x "$V/bin/python" ] || python3 -m venv "$V"
+    if [ ! -x "$V/bin/uvicorn" ]; then
+      "$V/bin/pip" -q install -e "$K" >>"$WORKDIR/kernel-install.log" 2>&1
+    fi
+    if [ ! -x "$V/bin/uvicorn" ]; then
+      fail "backup:install" "see $WORKDIR/kernel-install.log"
+    else
+      BSTORE="$WORKDIR/backup-src/store"; BWORK="$WORKDIR/backup-src/work"
+      RSTORE="$WORKDIR/backup-restore/store"; RWORK="$WORKDIR/backup-restore/work"
+      rm -rf "$WORKDIR/backup-src" "$WORKDIR/backup-restore"
+      mkdir -p "$BSTORE" "$BWORK" "$WORKDIR/backup-fixtures"
+      python3 - "$K/fixtures/recon/invoices" "$WORKDIR/backup-fixtures/invoices.zip" <<'PY'
+import sys, zipfile
+from pathlib import Path
+src, out = Path(sys.argv[1]), sys.argv[2]
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+    for p in sorted(src.iterdir()):
+        z.write(p, p.name)
+PY
+      # boot_kernel runs in the MAIN shell (never inside $( ) — that
+      # would orphan the uvicorn child so `wait` can't reap it). The pid
+      # comes back in $BK_PID; rc 0 = /outcomes answered within 30s.
+      boot_kernel() { # store_dir work_dir log
+        local s="$1" w="$2" log="$3" t0
+        BK_PID=""
+        ( cd "$K" && EWCP_REQUIRE_AUTH=1 EWCP_TENANT_KEYS='k1:tenant-a' \
+          EWCP_SEAL_KEY=verify-seal-key EWCP_SEAL_KEY_ID=kverify \
+          EWCP_STORE_DIR="$s" EWCP_WORK_DIR="$w" \
+          exec "$V/bin/uvicorn" app.main:app --port "$BACKUP_PORT" ) \
+          >>"$log" 2>&1 &
+        BK_PID=$!; t0=$(date +%s)
+        while [ $(( $(date +%s) - t0 )) -lt 30 ]; do
+          curl -sf "http://127.0.0.1:$BACKUP_PORT/outcomes" \
+            -H 'X-Ewcp-Api-Key: k1' >/dev/null 2>&1 && return 0
+          sleep 1
+        done
+        return 1
+      }
+      stop_kernel() { # pid -> TERM + wait (BK_PID is a direct child —
+        # boot_kernel must never run inside $( ), or wait can't reap)
+        [ -z "$1" ] && return 0
+        kill "$1" 2>/dev/null
+        wait "$1" 2>/dev/null
+        return 0
+      }
+      wid=""; mhash=""
+      # -- 1. seal a real run on the live store -------------------------
+      boot_kernel "$BSTORE" "$BWORK" "$WORKDIR/kernel-backup-src.log" \
+        || fail "backup:boot-src" "see $WORKDIR/kernel-backup-src.log"
+      if [ -n "$BK_PID" ] && kill -0 "$BK_PID" 2>/dev/null; then
+        resp=$(curl -s -X POST \
+          "http://127.0.0.1:$BACKUP_PORT/outcomes/invoice_recon/run" \
+          -H 'X-Ewcp-Api-Key: k1' \
+          -F "mst_doanh_nghiep=0300000001" -F "ky=2025-09" \
+          -F "invoices_zip=@$WORKDIR/backup-fixtures/invoices.zip;type=application/zip" \
+          -F "books=@$K/fixtures/recon/books/misa_export.csv;type=text/csv")
+        wid=$(printf '%s' "$resp" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("workrun_id",""))' 2>/dev/null)
+        # answer every pending ask-back with its first (record-only)
+        # option id — fixture chain is option_choice + anomaly_confirm
+        printf '%s' "$resp" > "$WORKDIR/backup-run.json"
+        python3 - "$WORKDIR/backup-run.json" <<'PY' > "$WORKDIR/backup-answers.tsv"
+import json, sys
+body = json.load(open(sys.argv[1]))
+for q in body.get("pending_questions", []):
+    opts = q.get("options_v2") or []
+    if q.get("decision_id") and opts:
+        print(f'{q["decision_id"]}\t{opts[0]["id"]}')
+PY
+        while IFS=$'\t' read -r did opt; do
+          [ -z "$did" ] && continue
+          curl -s -o /dev/null -X POST \
+            "http://127.0.0.1:$BACKUP_PORT/workruns/$wid/decisions" \
+            -H 'X-Ewcp-Api-Key: k1' -H 'Content-Type: application/json' \
+            -d "{\"decided_by\":\"backup-drill@local\",\"answer\":\"$opt\",\"decision_id\":\"$did\"}"
+        done < "$WORKDIR/backup-answers.tsv"
+        resp=$(curl -s -X POST \
+          "http://127.0.0.1:$BACKUP_PORT/workruns/$wid/decisions" \
+          -H 'X-Ewcp-Api-Key: k1' -H 'Content-Type: application/json' \
+          -d '{"decided_by":"backup-drill@local","answer":"approve"}')
+        mhash=$(printf '%s' "$resp" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("manifest_hash","") if d.get("status")=="verified" else "")' 2>/dev/null)
+        if [ -n "$mhash" ]; then
+          pass "backup:sealed" "run $wid verified, manifest ${mhash:0:12}…"
+        else
+          fail "backup:sealed" "run did not verify — resp: ${resp:0:200}"
+        fi
+      fi
+      stop_kernel "$BK_PID"
+      # -- 2. snapshot -> wipe scratch -> restore ------------------------
+      ARC="$WORKDIR/backups/ewcp-store-$(date +%Y%m%d-%H%M%S).tar.gz"
+      mkdir -p "$WORKDIR/backups"
+      tar -czf "$ARC" -C "$WORKDIR/backup-src" store work 2>/dev/null
+      # `tar -tf archive member` errors when the member is absent — no
+      # grep -q pipe (SIGPIPE under pipefail would false-FAIL the check)
+      if tar -tzf "$ARC" store/runs.db >/dev/null 2>&1; then
+        pass "backup:archive" "$(basename "$ARC") holds store/runs.db + work/"
+      else
+        fail "backup:archive" "runs.db missing from archive"
+      fi
+      rm -rf "$WORKDIR/backup-restore"   # the wiped scratch copy
+      mkdir -p "$WORKDIR/backup-restore"
+      tar -xzf "$ARC" -C "$WORKDIR/backup-restore" 2>/dev/null \
+        && pass "backup:restore" "extracted into wiped scratch dir" \
+        || fail "backup:restore" "extract failed"
+      # -- 3. boot on the restored copy, assert the seal still verifies --
+      if [ -n "$mhash" ]; then
+        rm -f "$WORKDIR/backup-verify.json" "$WORKDIR/backup-run-restored.json"
+        boot_kernel "$RSTORE" "$RWORK" "$WORKDIR/kernel-backup-restore.log" \
+          || fail "backup:boot-restore" "see $WORKDIR/kernel-backup-restore.log"
+        if [ -n "$BK_PID" ] && kill -0 "$BK_PID" 2>/dev/null; then
+          code=$(curl -s -o "$WORKDIR/backup-verify.json" -w '%{http_code}' \
+            "http://127.0.0.1:$BACKUP_PORT/verify/$mhash" -H 'X-Ewcp-Api-Key: k1')
+          ok=""
+          [ "$code" = "200" ] && ok=$(python3 -c 'import json;d=json.load(open("'"$WORKDIR"'/backup-verify.json"));print(d.get("seal_ok") is True)' 2>/dev/null)
+          if [ "$code" = "200" ] && [ "$ok" = "True" ]; then
+            pass "backup:verify" "/verify/${mhash:0:12}… → 200 + seal_ok true"
+          else
+            fail "backup:verify" "/verify → $code seal_ok=$ok"
+          fi
+          code=$(curl -s -o "$WORKDIR/backup-run-restored.json" -w '%{http_code}' \
+            "http://127.0.0.1:$BACKUP_PORT/workruns/$wid" -H 'X-Ewcp-Api-Key: k1')
+          st=""
+          [ "$code" = "200" ] && st=$(python3 -c 'import json;print(json.load(open("'"$WORKDIR"'/backup-run-restored.json")).get("status",""))' 2>/dev/null)
+          if [ "$code" = "200" ] && [ "$st" = "verified" ]; then
+            pass "backup:run-view" "restored run row status=verified"
+          else
+            fail "backup:run-view" "workrun → $code status=$st"
+          fi
+        fi
+        stop_kernel "$BK_PID"
+      fi
     fi
   fi
 fi
