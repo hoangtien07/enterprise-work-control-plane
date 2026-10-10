@@ -23,6 +23,7 @@ from ewcp.api.app import create_app
 from ewcp.foundation.port import FoundationConfig
 from ewcp.kernel.evidence import CheckResult, StateCheck
 from ewcp.kernel.models import (
+    HumanDecision,
     TaskMode,
     TaskRequest,
     TaskStatus,
@@ -167,6 +168,46 @@ def test_sweep_removes_dead_run_dirs_and_row(tmp_path):
     store = SqliteStore(fx.db)
     with pytest.raises(Exception):
         store.load_run(wid)
+
+
+def test_sweep_keeps_manifest_and_decisions(tmp_path):
+    """A7a-8: the audit spine (sealed manifest + decision rows) survives
+    the TTL sweep — run content and dirs go, but /verify/{hash} keeps
+    resolving the seal forever after."""
+    fx = _AppFixture(tmp_path, retention_days=30)
+    wid, tid, task_dir, thread_dir = fx.seed()
+    store = SqliteStore(fx.db)
+    try:
+        mh = store.load_manifest(wid).manifest_hash
+        store.save_decision(
+            HumanDecision(
+                workrun_id=wid,
+                prompt="duyệt chi?",
+                options=("approve", "reject"),
+            ).decide(by="tenant:demo", answer="approve")
+        )
+    finally:
+        store.close()
+    fx.trigger_sweep()
+    assert not task_dir.exists()
+    assert not thread_dir.exists()
+    store = SqliteStore(fx.db)
+    try:
+        with pytest.raises(Exception):
+            store.load_run(wid)
+        # audit spine intact: the seal resolves by hash and the
+        # approver record it commits to is still queryable
+        assert store.load_manifest_by_hash(mh).manifest_hash == mh
+        [d] = store.list_decisions(wid)
+        assert d.decided_by == "tenant:demo"
+    finally:
+        store.close()
+    # the public permalink still resolves — seal_ok is null because the
+    # fixture engine seals without a key; resolution is the contract
+    c = TestClient(fx.app)
+    r = c.get(f"/verify/{mh}")
+    assert r.status_code == 200
+    assert r.json()["workrun_id"] == wid
 
 
 def test_sweep_never_touches_live_run(tmp_path):

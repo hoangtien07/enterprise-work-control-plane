@@ -363,6 +363,25 @@ def _manifest_view(m: VerificationManifest) -> dict:
     }
 
 
+def _redacted_manifest_view(m: VerificationManifest) -> dict:
+    """Public projection of a sealed manifest (founder Q6): existence +
+    verdict + seal only. Drops check `detail` (approver principals,
+    verdict data), `evidence_hash`, `validator_ref` and `deliverables`
+    (artifact names are business data). The full manifest requires
+    `?full=1` + a valid tenant key on GET /verify/{hash}."""
+    return {
+        "workrun_id": m.workrun_id,
+        "manifest_hash": m.manifest_hash,
+        "seal": m.seal,
+        "key_id": m.key_id,
+        "checks": [
+            {"name": c.name, "result": c.result.value}
+            for c in m.checks
+        ],
+        "redacted": True,
+    }
+
+
 def _approval_check(decision: HumanDecision) -> StateCheck:
     """Bind the approver identity into the sealed manifest — a sealed
     result must name who approved it."""
@@ -3311,9 +3330,11 @@ def create_app(
 
     @app.delete("/workruns/{workrun_id}", status_code=204)
     def delete_run(workrun_id: str, request: Request):
-        """Retention: drop the run's rows + persisted artifacts. Sealed
-        manifests go with the run — deletion is a tenant action, not an
-        audit escape hatch (tenant credentials are required to reach it)."""
+        """Retention: drop the run's content rows + persisted artifacts.
+        The audit spine stays by policy (A7a-8): the sealed manifest
+        and its decision rows survive so `/verify/{manifest_hash}`
+        keeps resolving after the content is gone — a tenant delete is
+        a retention act, never an audit escape hatch."""
         run = _load_scoped(workrun_id, request)
         # files first, rows second — if removal fails the run still
         # exists so the delete can be retried (no silent orphans)
@@ -4419,17 +4440,30 @@ def create_app(
 
     @app.get("/verify/{manifest_hash}")
     @limiter.limit(rate_limit)
-    def verify_permalink(manifest_hash: str, request: Request):
+    def verify_permalink(
+        manifest_hash: str, request: Request, full: bool = False
+    ):
         """Verify permalink — proves a sealed manifest EXISTS for this
-        hash without any upload: returns the stored manifest plus
-        `seal_ok` (the HMAC seal recomputed server-side; null when no
-        seal key is configured). Public and cross-tenant by design —
-        the hash is the capability: anyone holding it can already
-        recompute it from the sealed bytes.
+        hash without any upload. Public response is REDACTED by founder
+        decision (Q6): hash, workrun id, seal + key_id, `seal_ok` (the
+        HMAC recomputed server-side; null when no seal key is
+        configured) and the per-check verdict (name + result) — never
+        check `detail` (approver principals, verdict data), never
+        `deliverables` (artifact names). The hash stays the capability
+        for existence+verdict; it no longer exposes principals or
+        business fields.
+
+        `?full=1` returns the stored manifest in full — requires a
+        valid tenant key (any tenant: `manifests` carries no
+        `tenant_id` column, so owner-scoping needs a migration — see
+        docs/program/TENANT_ISOLATION.md P-1). Dev mode (no keys
+        configured) leaves `full` open — dev has no isolation anyway.
 
         Scope: this attests a seal exists for the manifest — it does
         NOT verify the deliverables' bytes. Byte-integrity still
         requires the POST /verify upload path (evidence.json + files)."""
+        if full:
+            _auth_tenant(request)  # 401 keyed mode; dev mode → None
         try:
             m = store.load_manifest_by_hash(manifest_hash)
         except Exception:
@@ -4437,7 +4471,9 @@ def create_app(
                 404, f"unknown manifest hash {manifest_hash}"
             )
         return {
-            "manifest": _manifest_view(m),
+            "manifest": (
+                _manifest_view(m) if full else _redacted_manifest_view(m)
+            ),
             "seal_ok": _seal_ok(m.manifest_hash, m.seal),
             "workrun_id": m.workrun_id,
         }
