@@ -150,6 +150,7 @@ from ewcp.outcomes.invoice_recon.spec import SPEC
 from ewcp.outcomes.three_way_match.spec import SPEC as THREE_WAY_SPEC
 from ewcp.outcomes.congno_doi_chieu.spec import SPEC as CONGNO_SPEC
 from ewcp.outcomes.erp_reads.spec import SPEC as ERP_READS_SPEC
+from ewcp.outcomes.erp_writes.spec import SPEC as ERP_WRITE_PO_SPEC
 from ewcp.runtime.deterministic import DeterministicExecutor
 from ewcp.runtime.gemini_client import GeminiClient
 from ewcp.runtime.llm_gateway import BudgetGuard, LLMGateway
@@ -629,6 +630,13 @@ def create_app(
     outcomes.register(THREE_WAY_SPEC)
     outcomes.register(CONGNO_SPEC)
     outcomes.register(ERP_READS_SPEC)
+    if ERP_WRITE_PO_SPEC.outcome_type in external_write_allowlist:
+        # the A5b unlock (ADR 0007 §7): the deployment's founder-set
+        # allowlist admits this ONE external_write spec — the registry's
+        # own deny stays as the structural net, but an unconfigured
+        # deploy must still boot (fail-closed = capability absent →
+        # 404 unknown_capability, never a boot crash)
+        outcomes.register(ERP_WRITE_PO_SPEC)
     for _spec in extra_specs:
         # pack seam: a new outcome registers here — no other app.py
         # line (factory/grants/ask-back/decisions/router) needs it
@@ -1202,9 +1210,11 @@ def create_app(
     def _pa_view(run) -> dict | None:
         """The run's governed-write proposal on the wire — None on
         non-write runs. `write.state` is the reconcile label (created/
-        replayed/mismatch/rejected/unknown) — `unknown` means the commit
-        status was indeterminate at last reconcile (plan §6), never a
-        silent success."""
+        replayed/mismatch/rejected/defect/unknown) — `unknown` means the
+        commit status was indeterminate at last reconcile (plan §6),
+        never a silent success; `defect` means the read-back violated
+        the write contract (missing anchors, non-draft, incoherent
+        binding) — a deterministic negative, not a success."""
         pa = run.task.context.get("proposed_action")
         if not isinstance(pa, dict):
             return None
@@ -3099,6 +3109,32 @@ def create_app(
                     store=store,
                 ),
             )
+        elif spec.pipeline_factory is None:
+            # external_write / pipeline-less specs: the write itself was
+            # the side effect (dispatched via /execute + ERP read-back) —
+            # there is no ingest/analysis pipeline to rebuild. Contract
+            # checks re-measure the bound task context
+            # (proposed_action + write evidence) instead.
+            checks = (
+                spec.build_checks(
+                    None,
+                    None,
+                    tuple(
+                        run.current_attempt.deliverables
+                        if run.current_attempt
+                        else ()
+                    ),
+                    CheckContext(
+                        task_context=run.task.context,
+                        input_paths={},
+                        out_dir=work_dir / run.task.task_id / "out" / workrun_id,
+                        run=run,
+                        store=store,
+                    ),
+                )
+                if spec.build_checks is not None
+                else []
+            )
         else:
             pipeline = app.state.pipelines.get(
                 workrun_id
@@ -3202,7 +3238,16 @@ def create_app(
                 "invalid_request: spec has no write_client_factory — "
                 "the bridge client the pack calls is not wired",
             )
-        client = factory(spec)
+        try:
+            client = factory(spec)
+        except Exception as exc:
+            # e.g. ErpConfigError — the deployment allowlisted the write
+            # but never pointed it at a bridge; a configure fault, never
+            # a fabricated failure of the write itself
+            raise HTTPException(
+                422,
+                f"write_client_unconfigured: {type(exc).__name__}: {exc}",
+            )
         run.start_attempt()
         store.save_run(run)
         try:
