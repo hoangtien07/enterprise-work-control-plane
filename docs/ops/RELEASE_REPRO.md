@@ -50,7 +50,7 @@ host; G1′ boot ≈5–6 min on warm images (`G1_LOCAL_SMOKE.md`).
 | `preflight` | git/curl/python3/docker + compose v2 versions | all present |
 | `repos` | clones/fetches all 4 repos, `git checkout` the pin, asserts HEAD | 4× HEAD==SHA + **erp-app submodule pin == verified bridge SHA** |
 | `images` | `imagetools inspect` each image, digest vs table | tag still points at the pinned digest; uninspectable → SKIP (not measured), mismatch → FAIL |
-| `g1` | `docker compose up`, `/api/method/ping` ≤10 min, `secrets/ewcp-agent.env` from seed, then the G1′ recipe: scoped customer list = exactly 1 (`EWCP Dev Customer A1`), B1 doc → 403, guest list → 403, posted Sales Invoice visible | all 6 checks |
+| `g1` | `docker compose up`, `/api/method/ping` ≤10 min, `secrets/ewcp-agent.env` from seed, **`g1:creds` stability gate** (token auth verified before the contract checks; a failing secret triggers a reseed via `compose up -d`, which regenerates `api_key`/`api_secret` under the live `encryption_key`), then the G1′ recipe: scoped customer list = exactly 1 (`EWCP Dev Customer A1`), B1 doc → 403, guest list → 403, posted Sales Invoice visible | all 7 checks |
 | `kernel` | `pip install -e .` in a fresh venv, **deny-boot** (`REQUIRE_AUTH` w/o `SEAL_KEY` must refuse), keyed+sealed boot, anon → 401, bad key → 401, key → `/outcomes` ≥1 pack, `/verify/deadbeef` → 404, `POST /outcomes/erp_write_po/run` → 404 (pack registered only behind the founder-set `external_write_allowlist`, unset in this boot) | all 8 checks; `--pytest` adds the full suite |
 | `backup` | **restore drill**: run `invoice_recon` on fixtures → approve → sealed manifest; `tar` the kernel `EWCP_STORE_DIR` (`runs.db` — manifests+seals+decisions) + `EWCP_WORK_DIR` (input/deliverable bytes) into `backups/ewcp-store-<ts>.tar.gz`; wipe a scratch copy, extract, boot the kernel **on the restored dirs only**; `GET /verify/{hash}` must return 200 + `seal_ok: true`, `GET /workruns/{id}` must read `verified` | audit spine survives backup→wipe→restore→boot; seal re-verifies because `EWCP_SEAL_KEY` is re-supplied via env — it is never inside the archive |
 
@@ -62,11 +62,24 @@ check names are listed, so a SKIP-heavy run can never print PASS);
 measured* (missing `.env`, uninspectable image, `--pytest` not passed)
 and is never counted as a pass.
 
-Expected clean run today: **all PASS** (`repo:erp-app-pin` green since
-deploy PR #4 pinned the verified bridge; `backup` self-contained on the
-kernel repo), with `g1` SKIP unless the deploy `.env` exists and
-`kernel:pytest` SKIP unless `--pytest` — so a default run prints
-PARTIAL, never PASS.
+Expected clean run today: **all PASS** — measured 2026-10-10:
+`RELEASE VERIFICATION: PASS (36/36)` with `--pytest` on pins
+kernel `1705536`, product `75a2b31f`, deploy `10361ce`, erp-app `ebc4140`.
+Without `--pytest` the kernel suite check is a SKIP → PARTIAL.
+
+### Sibling: `scripts/backup_alpha.sh`
+
+Extends the `backup` phase to the rest of the Alpha data surface (G11).
+Snapshots `backups/alpha-<ts>/` = kernel store+work tar + ERPNext
+`mariadb-dump` + `sites/` tar (**`site_config.json` `db_password` and
+`encryption_key` redacted — secrets are never archived**) + product home
+(deerflow.db + `users/` workspaces) + non-secret config, with a sha256
+`MANIFEST.json`. Restores into a **clean environment**: fresh kernel dirs
+(`/verify` → `seal_ok`, workrun row retained), a fresh compose project +
+volumes (`ewcp-erp-restored` — db password and `encryption_key`
+regenerated at restore, scoped creds re-seeded), a fresh product home
+(form login → `/me`, anonymous → 401, artifact sha256). Measured
+2026-10-10: **18/18 checks pass** (`backup-alpha-<ts>.md` reports).
 
 ## 3. What CANNOT be reproduced today (the honest gaps)
 
@@ -82,7 +95,8 @@ PARTIAL, never PASS.
 | G8 | **secrets are per-site by design** | tenant keys, `EWCP_SEAL_KEY`, ERP `api_key`/`api_secret` are generated (`seed_dev.py` writes `secrets/ewcp-agent.env`); script uses throwaway values | none needed — reproduction means *new* secrets each run |
 | G9 | **floating tags vs digests** | `nginx:alpine` et al. can move; the table pins the 2026-10-10 digest, but `.env`/compose still resolve by tag | set `*_IMAGE=name@sha256:…` in `.env` (compose accepts digest refs) when immutability is required |
 | G10 | ~~held-PR surface~~ **RESOLVED** | merge wave landed: product #55/#63/#61/#46/#62 + kernel #127/#135/#136 — the Alpha stack is now on the pinned tips | — |
-| G11 | **real Alpha backup ≠ the drill's coverage** | the `backup` phase proves only the *kernel-side* audit spine (`store/runs.db`: workruns, sealed manifests, decisions, ledger + `work_dir` artifact bytes/CAS blobs). A real Alpha backup must additionally cover: **ERPNext** MariaDB volume + `sites/` files (G1′ state — the drill never touches it) and **product** `config.yaml`/`extensions_config.json` (local state, G4). **Secrets are deliberately NOT in any backup**: `EWCP_SEAL_KEY`/`EWCP_SEAL_KEY_ID`, `EWCP_TENANT_KEYS`, ERP `api_key`/`api_secret`, deploy `.env`, `secrets/ewcp-agent.env` are per-site deploy material — a restored node re-supplies them via env (the drill re-proves this: `seal_ok` recomputes under the env-supplied key). Seal *rotation* on restore is untouched — a backup restored under a different `SEAL_KEY` fails `seal_ok` by design | per-site ops runbook for the real host (mariadb dump + sites tar + config capture); secrets live in the deploy secret store, never in the archive |
+| G11 | ~~**real Alpha backup ≠ the drill's coverage**~~ **LARGELY RESOLVED** | `scripts/backup_alpha.sh` (sibling drill, measured 18/18 on 2026-10-10) covers the rest of the surface: ERPNext MariaDB dump + `sites/` files, product home (deerflow.db + `users/` workspaces), non-secret config, restore into clean dirs/volumes. Remaining holes: `extensions_config.json` capture, seal *rotation* on restore (different `SEAL_KEY` fails `seal_ok` by design — unchanged), per-site ops runbook for the real host. **Secrets are deliberately NOT in any backup** — ERP db password + `encryption_key` regenerate at restore, scoped creds re-seed, `EWCP_SEAL_KEY` re-supplied via env | real-host runbook + `extensions_config.json` capture — A7b |
+| G12 | **Frappe `encryption_key` auto-heal race (found 2026-10-10)** | `frappe.utils.password.get_encryption_key` regenerates+writes a new key when `site_config.json` lacks one; `_sync_installed_apps_to_site_config` rewrites that file on every `frappe.init` (filelock on write, not read) → a concurrent worker first-init can read mid-write → next Password decrypt heals a *new* key → all `__Auth` ciphertext (incl. `User.api_secret`) undecryptable → deterministic 401s after earlier checks passed. Observed live during release verification | mitigation in-script: `g1:creds` reseed gate; ordering fix (create-site/seed → backend `depends_on`, or warm init before workers) belongs in the deploy repo; upstream read-path filelock is the root fix |
 
 ## 4. Evidence lineage (what this pin set claims)
 
