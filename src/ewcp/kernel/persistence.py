@@ -2038,24 +2038,37 @@ class SqliteStore:
         ]
 
     def delete_run(self, workrun_id: str) -> None:
-        """Remove a run and every dependent row (retention/delete).
+        """Remove a run's content rows (retention/delete).
 
         Tenant scoping is the caller's job — this deletes by id only.
-        metric_events AND ledger rows deliberately survive: both are
-        financial/outcome telemetry — hashes, ids, model names, $ and
-        tokens only, no run content or PII — whose retention must
-        outlive the run's content/artifacts (WP-01: deleting ledger
-        here made CpAO silently lose the numerator while the acceptance
-        denominator survived). Time-window policy: run content +
-        artifacts expire at the sweep TTL; metric_events/ledger have no
-        TTL — they are the tenant's $ and outcome record for arbitrary
-        metrics windows, kept anonymized so a later retention cut
-        cannot skew already-reported cost accounting."""
+        Two row classes deliberately survive:
+
+        - metric_events AND ledger (WP-01): financial/outcome
+          telemetry — hashes, ids, model names, $ and tokens only, no
+          run content or PII — whose retention must outlive the run's
+          content/artifacts. Deleting ledger here made CpAO silently
+          lose the numerator while the acceptance denominator survived.
+        - manifests AND decisions (A7a-8): the audit spine. A sealed
+          VerificationManifest is what ``GET /verify/{manifest_hash}``
+          resolves on — deleting it at the sweep TTL kills the seal
+          permalink while the governed outcome it proves (e.g. an ERP
+          draft PO) lives on elsewhere (plan R6). The decision row is
+          the approver record the seal's ``human_approval`` check
+          evidence_hash commits to; together they answer "who approved
+          what" after the run's content is gone. Like ledger these are
+          small content-light rows (hashes, principals, $, question
+          text) — the tenant's audit record, kept past content TTL so
+          a retention cut cannot erase proof-of-approval. Orphaned
+          rows are unreachable through the API (every decision/manifest
+          read scopes through a live run row) and are never re-queried.
+
+        Time-window policy: run content + artifacts expire at the
+        sweep TTL; the four surviving tables have no TTL — a later
+        retention cut can still anonymize them."""
         with self._lock, self._conn:
             for table in (
-                "workruns", "attempts", "bundles", "manifests",
-                "decisions", "idempotency_keys",
-                "acceptance_contracts",
+                "workruns", "attempts", "bundles",
+                "idempotency_keys", "acceptance_contracts",
             ):
                 self._conn.execute(
                     f"DELETE FROM {table} WHERE workrun_id=?",

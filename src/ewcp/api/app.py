@@ -3266,9 +3266,11 @@ def create_app(
 
     @app.delete("/workruns/{workrun_id}", status_code=204)
     def delete_run(workrun_id: str, request: Request):
-        """Retention: drop the run's rows + persisted artifacts. Sealed
-        manifests go with the run — deletion is a tenant action, not an
-        audit escape hatch (tenant credentials are required to reach it)."""
+        """Retention: drop the run's content rows + persisted artifacts.
+        The audit spine stays by policy (A7a-8): the sealed manifest
+        and its decision rows survive so `/verify/{manifest_hash}`
+        keeps resolving after the content is gone — a tenant delete is
+        a retention act, never an audit escape hatch."""
         run = _load_scoped(workrun_id, request)
         # files first, rows second — if removal fails the run still
         # exists so the delete can be retried (no silent orphans)

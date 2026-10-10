@@ -508,19 +508,36 @@ def test_cross_tenant_run_hidden(keyed_client):
     ).status_code == 404
 
 
-def test_delete_run_removes_everything(keyed_client, tmp_path):
+def test_delete_run_drops_content_keeps_audit_spine(keyed_client):
+    """A7a-8: DELETE removes the run's content rows + artifacts, but the
+    audit spine survives — the sealed manifest still resolves on
+    /verify/{manifest_hash} (and its decision rows stay in the store).
+    A tenant delete is a retention act, never an audit escape hatch."""
     h = {"X-Api-Key": "k-a"}
-    r = _post_run_keyed(keyed_client, "k-a")
-    wid = r.json()["workrun_id"]
-    assert keyed_client.get(f"/workruns/{wid}", headers=h).status_code == 200
+    body = _post_run_keyed(keyed_client, "k-a").json()
+    wid = body["workrun_id"]
+    _answer_pending(keyed_client, body, headers=h)
+    r = keyed_client.post(
+        f"/workruns/{wid}/decisions", headers=h,
+        json={"decided_by": "kt@x.vn", "answer": "approve"},
+    )
+    assert r.json()["status"] == "verified"
+    mh = r.json()["manifest_hash"]
     # cross-tenant delete → hidden
     assert keyed_client.delete(
         f"/workruns/{wid}", headers={"X-Api-Key": "k-b"}).status_code == 404
     assert keyed_client.delete(
         f"/workruns/{wid}", headers=h).status_code == 204
     assert keyed_client.get(f"/workruns/{wid}", headers=h).status_code == 404
+    # the manifest endpoint scopes through the (deleted) run — also 404
     assert keyed_client.get(
         f"/workruns/{wid}/manifest", headers=h).status_code == 404
+    # the seal permalink still resolves — that is the whole point of
+    # the carve-out: proof-of-seal outlives run content
+    v = keyed_client.get(f"/verify/{mh}")
+    assert v.status_code == 200
+    assert v.json()["workrun_id"] == wid
+    assert v.json()["manifest"]["manifest_hash"] == mh
 
 
 @pytest.fixture()
