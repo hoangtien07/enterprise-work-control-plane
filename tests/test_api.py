@@ -540,6 +540,47 @@ def test_delete_run_drops_content_keeps_audit_spine(keyed_client):
     assert v.json()["manifest"]["manifest_hash"] == mh
 
 
+def test_verify_permalink_public_redacted_full_needs_key(keyed_client):
+    """Founder Q6: public /verify/{hash} returns a redacted projection —
+    existence + per-check verdict + seal, never approver principals or
+    business fields (check detail, deliverable names). ?full=1 returns
+    the stored manifest but requires a valid tenant key."""
+    h = {"X-Api-Key": "k-a"}
+    body = _post_run_keyed(keyed_client, "k-a").json()
+    wid = body["workrun_id"]
+    _answer_pending(keyed_client, body, headers=h)
+    r = keyed_client.post(
+        f"/workruns/{wid}/decisions", headers=h,
+        json={"decided_by": "kt@x.vn", "answer": "approve"},
+    )
+    assert r.json()["status"] == "verified"
+    mh = r.json()["manifest_hash"]
+
+    # public: redacted projection — no principal/business fields
+    v = keyed_client.get(f"/verify/{mh}")
+    assert v.status_code == 200
+    man = v.json()["manifest"]
+    assert man["manifest_hash"] == mh and man["redacted"] is True
+    assert "deliverables" not in man
+    assert man["checks"]
+    for c in man["checks"]:
+        assert set(c) == {"name", "result"}
+    # the approver principal bound into human_approval's detail must
+    # not leak through the public path
+    assert "tenant-a" not in v.text and "kt@x.vn" not in v.text
+
+    # full view requires a tenant key — any valid key (manifests carry
+    # no tenant_id, so owner-scoping is a documented gap, not Alpha)
+    assert keyed_client.get(f"/verify/{mh}?full=1").status_code == 401
+    f = keyed_client.get(f"/verify/{mh}?full=1", headers=h)
+    assert f.status_code == 200
+    fm = f.json()["manifest"]
+    assert fm["manifest_hash"] == mh and "redacted" not in fm
+    assert "deliverables" in fm
+    assert any("detail" in c for c in fm["checks"])
+    assert "tenant-a" in f.text
+
+
 @pytest.fixture()
 def capped_client(tmp_path):
     app = create_app(

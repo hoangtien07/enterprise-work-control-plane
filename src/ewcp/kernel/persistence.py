@@ -2068,7 +2068,9 @@ class SqliteStore:
 
         Time-window policy: run content + artifacts expire at the
         sweep TTL; the four surviving tables have no TTL. No redaction
-        or anonymization job exists today — see
+        or anonymization job exists today — founder Q5 scopes this
+        carve-out to the synthetic Alpha only (no claim of
+        privacy-compliant indefinite retention); see
         docs/ops/RETENTION_POLICY.md for the limitations."""
         with self._lock, self._conn:
             for table in (

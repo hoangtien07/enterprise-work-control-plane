@@ -37,25 +37,31 @@ What the surviving rows actually contain, kept verbatim and forever:
 
 | Row | Fields | Sensitivity |
 |---|---|---|
-| `manifests` | `workrun_id`, `checks_json` (every StateCheck incl. `human_approval` detail = `decided_by` principal + answer; check details may carry verdict data), `manifest_hash`, `seal`, `deliverables_json` (artifact names/kinds/sha256), `key_id` | Principals, artifact names, verdict details — readable by **anyone holding the hash** via public `GET /verify/{manifest_hash}` (founder decision pending — Q6 below). |
+| `manifests` | `workrun_id`, `checks_json` (every StateCheck incl. `human_approval` detail = `decided_by` principal + answer; check details may carry verdict data), `manifest_hash`, `seal`, `deliverables_json` (artifact names/kinds/sha256), `key_id` | Principals, artifact names, verdict details — public `GET /verify/{manifest_hash}` now returns a **redacted** projection (verdict + seal only, founder Q6); the full manifest needs `?full=1` + a valid tenant key. |
 | `decisions` | `decision_id`, `workrun_id`, `prompt`, `options_json`, `decided_by`, `decider_label`, `answer`, `payload_hash` | `prompt`/`options_json` can carry business terms — write-approval prompts embed supplier/company/line totals; spec options can carry `follow_up_prompt`/`context_patch`. `decided_by`/`decider_label` are principal strings (may be emails/names). No API path returns these once the run row is gone — readable only via DB file access. |
 | `ledger` | `workrun_id`, `tenant_id`, `model`, `tokens`, `usd`, `outcome`, `virtual_key` | Financial telemetry: model/$/tenant only — no prompts or business terms. |
 | `metric_events` | event name, run/tenant ids, hashed values | Telemetry; ids are hashed at write. |
 
 - **Who can read them.** (1) API: orphaned rows are unreachable
   through scoped reads; the single exception is the public `/verify`
-  permalink, which exposes the full stored manifest to any hash
-  holder. (2) The SQLite file itself: all surviving rows are
-  plaintext — anyone with read access to the DB file (host, backup,
-  snapshot) sees everything above.
-- **No redaction today.** Nothing anonymizes or expires these rows —
-  principals, prompts and business terms persist verbatim until
-  manual DB intervention. A later retention cut *could* anonymize
-  (e.g. hash principals, blank `prompt`/`options_json` once the seal
-  no longer needs them for live reads), but no such job exists.
-- **Founder decision pending** — Q5 (audit-spine retention) and Q6
-  (`/verify` scoping) options: see "Founder decision required" in
-  `docs/program/TENANT_ISOLATION.md`.
+  permalink, which post-Q6 exposes only the redacted projection to
+  any hash holder — the full manifest requires `?full=1` + a valid
+  tenant key (any tenant; no owner-scoping — `manifests` has no
+  `tenant_id` column). (2) The SQLite file itself: all surviving
+  rows are plaintext — anyone with read access to the DB file (host,
+  backup, snapshot) sees everything above.
+- **Scope of this policy — founder Q5, recorded 2026-10-10:** the
+  audit-spine carve-out is the retention policy for the **synthetic
+  Alpha only**. It is *not* a claim of privacy-compliant indefinite
+  retention: principals, prompts and business terms persist verbatim
+  with no expiry or redaction job, which a real deployment cannot
+  simply keep. A compliant cut (TTL, anonymization, e.g. hash
+  principals / blank `prompt`+`options_json` once the seal no longer
+  needs live reads) is a separate founder decision — nothing of the
+  sort exists today.
+- **Founder decisions recorded** — Q5 (synthetic-Alpha-only spine)
+  and Q6 (redacted public `/verify`, implemented in this PR): see
+  "Founder decisions" in `docs/program/TENANT_ISOLATION.md`.
 
 ## Deletion paths
 
