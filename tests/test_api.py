@@ -569,9 +569,16 @@ def test_verify_permalink_public_redacted_full_needs_key(keyed_client):
     # not leak through the public path
     assert "tenant-a" not in v.text and "kt@x.vn" not in v.text
 
-    # full view requires a tenant key — any valid key (manifests carry
-    # no tenant_id, so owner-scoping is a documented gap, not Alpha)
+    # full view is tenant-scoped to the manifest's owner: no key → 401,
+    # another tenant's key → 403, the owner's key → 200 (the tenant
+    # binding resolves through the sealed workrun's row)
     assert keyed_client.get(f"/verify/{mh}?full=1").status_code == 401
+    assert (
+        keyed_client.get(
+            f"/verify/{mh}?full=1", headers={"X-Api-Key": "k-b"}
+        ).status_code
+        == 403
+    )
     f = keyed_client.get(f"/verify/{mh}?full=1", headers=h)
     assert f.status_code == 200
     fm = f.json()["manifest"]
@@ -579,6 +586,36 @@ def test_verify_permalink_public_redacted_full_needs_key(keyed_client):
     assert "deliverables" in fm
     assert any("detail" in c for c in fm["checks"])
     assert "tenant-a" in f.text
+
+
+def test_verify_full_denied_after_run_purge(keyed_client):
+    """Audit carve-out keeps the manifest when its workrun is deleted —
+    the public redacted permalink still resolves, but `?full=1` can no
+    longer prove the owner tenant (manifests carry no tenant_id), so
+    full access denies rather than trusting an unprovable scope."""
+    h = {"X-Api-Key": "k-a"}
+    body = _post_run_keyed(keyed_client, "k-a").json()
+    wid = body["workrun_id"]
+    _answer_pending(keyed_client, body, headers=h)
+    r = keyed_client.post(
+        f"/workruns/{wid}/decisions", headers=h,
+        json={"decided_by": "kt@x.vn", "answer": "approve"},
+    )
+    assert r.json()["status"] == "verified"
+    mh = r.json()["manifest_hash"]
+
+    assert keyed_client.delete(
+        f"/workruns/{wid}", headers=h
+    ).status_code == 204
+    # seal permalink still resolves (carve-out), redacted as public
+    v = keyed_client.get(f"/verify/{mh}")
+    assert v.status_code == 200
+    assert v.json()["manifest"]["redacted"] is True
+    # but full access is now unprovable → denied even to the ex-owner
+    assert (
+        keyed_client.get(f"/verify/{mh}?full=1", headers=h).status_code
+        == 403
+    )
 
 
 @pytest.fixture()
