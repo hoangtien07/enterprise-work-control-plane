@@ -1049,6 +1049,18 @@ class SqliteStore:
             deliverables=tuple(json.loads(row[4] or "[]")),
         )
 
+    def tenant_of_workrun(self, workrun_id: str) -> str | None:
+        """The owning tenant of a workrun, or None when the run row is
+        gone. Used to scope `GET /verify/{hash}?full=1` to the manifest's
+        owner — a manifest survives its run (audit carve-out), so a
+        purged run leaves ownership unverifiable and callers deny."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT tenant_id FROM workruns WHERE workrun_id=?",
+                (workrun_id,),
+            ).fetchone()
+        return row[0] if row else None
+
     # --- Spend ledger ---
 
     def _ledger_scope(self, workrun_id: str) -> tuple[Any, Any]:

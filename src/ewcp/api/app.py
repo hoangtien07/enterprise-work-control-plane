@@ -4468,23 +4468,32 @@ def create_app(
         for existence+verdict; it no longer exposes principals or
         business fields.
 
-        `?full=1` returns the stored manifest in full — requires a
-        valid tenant key (any tenant: `manifests` carries no
-        `tenant_id` column, so owner-scoping needs a migration — see
-        docs/program/TENANT_ISOLATION.md P-1). Dev mode (no keys
-        configured) leaves `full` open — dev has no isolation anyway.
+        `?full=1` returns the stored manifest in full — tenant-scoped
+        to the manifest's owner: the caller's key must resolve to the
+        tenant of the workrun the manifest seals (manifests carry no
+        `tenant_id`; ownership is resolved through `workruns`). A
+        manifest whose run was purged (audit carve-out) has no
+        verifiable owner left — `full` denies rather than trusting a
+        tenant it cannot prove. Dev mode (no keys configured) leaves
+        `full` open — dev has no isolation anyway.
 
         Scope: this attests a seal exists for the manifest — it does
         NOT verify the deliverables' bytes. Byte-integrity still
         requires the POST /verify upload path (evidence.json + files)."""
         if full:
-            _auth_tenant(request)  # 401 keyed mode; dev mode → None
+            tenant = _auth_tenant(request)  # 401 keyed; dev → None
         try:
             m = store.load_manifest_by_hash(manifest_hash)
         except Exception:
             raise HTTPException(
                 404, f"unknown manifest hash {manifest_hash}"
             )
+        if full and tenant_keys:
+            owner = store.tenant_of_workrun(m.workrun_id)
+            if owner is None or tenant != owner:
+                raise HTTPException(
+                    403, "manifest belongs to another tenant"
+                )
         return {
             "manifest": (
                 _manifest_view(m) if full else _redacted_manifest_view(m)
