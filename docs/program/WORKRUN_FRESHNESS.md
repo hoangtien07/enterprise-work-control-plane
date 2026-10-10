@@ -33,10 +33,17 @@ surfaces could silently disagree with the sealed manifest:
   covered by the run-level union comparison. Unmanifested bookkeeping
   — task context patches (`decide` set_context :2965,
   `mark_invalid` :3257), receipts, `updated_at` — stays writable.
-- `_save_manifest_row` (:1073): the manifests row holds one
-  `manifest_hash` forever; a different-hash write raises KernelError.
-  A same-hash rewrite is the seal commit's documented idempotent
-  replay (`save_run_accepted` :562) and stays allowed.
+- `_save_manifest_row` (:1073): the manifests row holds one sealed
+  manifest record forever — FULL-record immutability. A rewrite must
+  be byte-identical on every manifested column (checks_json,
+  manifest_hash, seal, deliverables_json, key_id): that is the seal
+  commit's documented idempotent replay (`save_run_accepted` :562)
+  and stays allowed. A same-hash rewrite carrying ANY drift is a
+  tamper attempt → KernelError; a different hash is a re-seal →
+  KernelError. (Council W10 gap closed: the guard used to compare
+  only `manifest_hash`, a caller-supplied field, so a same-hash
+  rewrite with mutated checks/seal/deliverable-name/key_id passed as
+  'idempotent replay' while silently mutating the record.)
 - Rejection inside the caller's `with self._conn` tx rolls the whole
   staged write back atomically — no half-mutated sealed row.
 
@@ -45,7 +52,8 @@ surfaces could silently disagree with the sealed manifest:
 | Transition | Mechanism | Verdict |
 |---|---|---|
 | Engine re-seal of a VERIFIED run | `engine.close` requires `CANDIDATE_COMPLETE` (`run.py:232-236`); `VERIFIED` is terminal (`models.py:44-47,168-170`) | **FRESH** — kernel seal path cannot write a second manifest |
-| Manifest row replaced post-seal | was `INSERT OR REPLACE` → now `_save_manifest_row` hash guard | **STALE-SILENT → FRESH** (patched) |
+| Manifest row replaced post-seal | was `INSERT OR REPLACE` → now `_save_manifest_row` full-record guard | **STALE-SILENT → FRESH** (patched) |
+| Same-hash manifest rewrite w/ mutated payload | was accepted as 'idempotent replay' (hash-only compare) → now full-row byte-compare | **STALE-SILENT → FRESH** (patched, council W10) |
 | Run row status flip post-seal | was plain UPSERT → now `_sealed_guard_run` | **STALE-SILENT → FRESH** (patched) |
 | Deliverable drift post-seal (run view vs sealed digests) | was plain UPSERT → now `_sealed_guard_run` | **STALE-SILENT → FRESH** (patched) |
 | Attempt lineage grows/shrinks post-seal | same guard (seq set + per-attempt fields) | **STALE-SILENT → FRESH** (patched) |
@@ -71,10 +79,13 @@ surfaces could silently disagree with the sealed manifest:
 
 ## Test evidence
 
-`tests/test_workrun_freshness.py` — 16 pins (10 written RED against
+`tests/test_workrun_freshness.py` — 21 pins (10 written RED against
 `main` @ `f720e02` pinning the pre-patch behavior; 3 flipped to the
-guarded contract + 3 added for lineage/replay). Pre-existing suite:
-1042 passed locally (`.venv/bin/python -m pytest -q`).
+guarded contract + 3 added for lineage/replay; +5 for the council
+W10 rework: 4 RED same-hash mutated-payload rejections — checks,
+seal, deliverable `name`, key_id — +1 load→save byte-identical
+round-trip pin). Full suite: 1047 passed locally
+(`.venv/bin/python -m pytest -q`).
 
 Three pre-existing tests that simulated stored-declaration tampering
 *through the store API* (`test_outcome_requires_declared_deliverable`,

@@ -1076,34 +1076,52 @@ class SqliteStore:
         transaction (see `save_run_accepted`'s seal commit).
 
         A sealed manifest is immutable (N05): the row keyed by
-        workrun_id may only ever hold one manifest_hash. A same-hash
-        rewrite is an idempotent replay (seal commits are replay-safe
-        by contract); a different hash is a re-seal that would move
+        workrun_id may only ever hold one manifest record. A rewrite
+        must be BYTE-IDENTICAL on every manifested column
+        (checks_json, manifest_hash, seal, deliverables_json, key_id)
+        — that is the seal commit's documented idempotent replay.
+        Same hash alone is not enough: manifest_hash is a stored field
+        the caller supplies, so a tamper can keep the hash while
+        mutating checks, seal, deliverable names or key_id — a
+        full-record compare is the only honest acceptance (council
+        gap W10). A different hash is a re-seal that would move
         /verify/{hash} and /workruns/{id}/manifest onto new truth —
         fail closed instead of silently swapping the permalink."""
+        incoming = (
+            _checks_to_json(manifest.checks),
+            manifest.manifest_hash,
+            manifest.seal,
+            json.dumps(list(manifest.deliverables)),
+            manifest.key_id,
+        )
         existing = self._conn.execute(
-            "SELECT manifest_hash FROM manifests WHERE workrun_id=?",
+            "SELECT checks_json, manifest_hash, seal,"
+            " deliverables_json, key_id FROM manifests"
+            " WHERE workrun_id=?",
             (manifest.workrun_id,),
         ).fetchone()
-        if existing is not None and existing[0] != manifest.manifest_hash:
-            raise KernelError(
-                f"workrun {manifest.workrun_id} already holds sealed "
-                f"manifest {existing[0][:12]}… — refusing to replace "
-                f"it with {manifest.manifest_hash[:12]}…"
-            )
+        if existing is not None:
+            if existing[1] != manifest.manifest_hash:
+                raise KernelError(
+                    f"workrun {manifest.workrun_id} already holds "
+                    f"sealed manifest {existing[1][:12]}… — refusing "
+                    f"to replace it with "
+                    f"{manifest.manifest_hash[:12]}…"
+                )
+            if tuple(existing) != incoming:
+                raise KernelError(
+                    f"workrun {manifest.workrun_id} holds sealed "
+                    f"manifest {existing[1][:12]}… — a same-hash "
+                    f"rewrite must be byte-identical on the whole "
+                    f"manifest record; refusing to mutate"
+                )
+            return  # byte-identical replay — nothing to write
         self._conn.execute(
-            "INSERT OR REPLACE INTO manifests"
+            "INSERT INTO manifests"
             " (workrun_id, checks_json, manifest_hash, seal,"
             "  deliverables_json, key_id)"
             " VALUES (?,?,?,?,?,?)",
-            (
-                manifest.workrun_id,
-                _checks_to_json(manifest.checks),
-                manifest.manifest_hash,
-                manifest.seal,
-                json.dumps(list(manifest.deliverables)),
-                manifest.key_id,
-            ),
+            (manifest.workrun_id, *incoming),
         )
 
     def load_manifest(self, workrun_id: str) -> VerificationManifest:
