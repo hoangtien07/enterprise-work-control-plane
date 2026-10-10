@@ -38,13 +38,13 @@ want() { case ",$ONLY," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 
 # --- pinned set (docs/ops/RELEASE_REPRO.md §1 — update together) ----------
 KERNEL_REPO=https://github.com/hoangtien07/enterprise-work-control-plane.git
-KERNEL_SHA=71aa18599dc352e40873e4b2f758cca339a61e22          # main
+KERNEL_SHA=e71f841791c9a48ad14e7689207c647eb6f43ff7          # main
 KERNEL_REF=main
 PRODUCT_REPO=https://github.com/hoangtien07/ewcp-product.git
-PRODUCT_SHA=5a79e31d9b1525472228bb267a73b4100a738361        # product/vnext
+PRODUCT_SHA=0b5df5935ee71376b026e2fb7821e4ef921ea20d        # product/vnext
 PRODUCT_REF=product/vnext
 DEPLOY_REPO=https://github.com/hoangtien07/erp-platform-deploy.git
-DEPLOY_SHA=df7cdf866e4931e92eb461c316bd1051af0d2201         # main
+DEPLOY_SHA=10361ce4b0ea94b52befe36132232c34a1a90c78         # main
 DEPLOY_REF=main
 ERPAPP_REPO=https://github.com/hoangtien07/erp-enterprise-app.git
 ERPAPP_SHA=ebc414052ca9811862d08548cb8fdc1d6c0b12d5          # main (PRs #3+#4)
@@ -207,8 +207,8 @@ if want kernel; then
       code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$KERNEL_PORT/verify/deadbeef0000" -H 'X-Ewcp-Api-Key: k1')
       [ "$code" = "404" ] && pass "kernel:verify-404" "unknown hash → 404" || fail "kernel:verify-404" "unknown hash → $code"
       code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$KERNEL_PORT/outcomes/erp_write_po/run" -H 'X-Ewcp-Api-Key: k1')
-      [ "$code" = "404" ] && pass "kernel:write-gate" "erp_write_po absent on main (held PR #127)" \
-        || fail "kernel:write-gate" "erp_write_po → $code expected 404 on main"
+      [ "$code" = "404" ] && pass "kernel:write-gate" "erp_write_po gated by founder allowlist — unset in this boot → 404" \
+        || fail "kernel:write-gate" "erp_write_po → $code expected 404 without allowlist"
     fi
     kill $KPID 2>/dev/null
     if [ "$WITH_PYTEST" = 1 ]; then

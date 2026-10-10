@@ -14,9 +14,9 @@ not implied away.
 
 | Component | Repo | Ref | Pinned SHA | Provenance of the pin |
 |---|---|---|---|---|
-| Kernel | `hoangtien07/enterprise-work-control-plane` | `main` | `71aa18599dc352e40873e4b2f758cca339a61e22` | main tip 2026-10-10 (includes #129 actor contract, #133 reservation leak fix, #134 A7a plan) |
-| Product | `hoangtien07/ewcp-product` | `product/vnext` | `5a79e31d9b1525472228bb267a73b4100a738361` | vnext tip (`2.2.0-dev`; includes #54 F2 flag, #57 uploads, #59 GP-01 cost fixes) |
-| Deploy | `hoangtien07/erp-platform-deploy` | `main` | `df7cdf866e4931e92eb461c316bd1051af0d2201` | main tip (G1′ recipe + seed + INFRA_EVAL) |
+| Kernel | `hoangtien07/enterprise-work-control-plane` | `main` | `e71f841791c9a48ad14e7689207c647eb6f43ff7` | main tip post merge wave (#127 observed-anchor writes, #135 retention/redacted /verify, #136 this doc+script) |
+| Product | `hoangtien07/ewcp-product` | `product/vnext` | `0b5df5935ee71376b026e2fb7821e4ef921ea20d` | vnext tip post merge wave (#55 egress+forge split, #63 server-side admit identity, #61+#64 forge regressions, #46 session-actor mint, #62 two-user auth) |
+| Deploy | `hoangtien07/erp-platform-deploy` | `main` | `10361ce4b0ea94b52befe36132232c34a1a90c78` | main tip (includes #4 vendor pin → erp-app `ebc4140`) |
 | ERP bridge | `hoangtien07/erp-enterprise-app` | `main` | `ebc414052ca9811862d08548cb8fdc1d6c0b12d5` | main tip (PRs #3 governed-write bridge + #4 oracle normalization — the SHAs the A5b evidence ran on: `60ceede`→`ebc4140`) |
 
 ### 1.2 Container images (multi-arch index digests, measured 2026-10-10 via
@@ -51,7 +51,7 @@ host; G1′ boot ≈5–6 min on warm images (`G1_LOCAL_SMOKE.md`).
 | `repos` | clones/fetches all 4 repos, `git checkout` the pin, asserts HEAD | 4× HEAD==SHA + **erp-app submodule pin == verified bridge SHA** |
 | `images` | `imagetools inspect` each image, digest vs table | tag still points at the pinned digest; uninspectable → SKIP (not measured), mismatch → FAIL |
 | `g1` | `docker compose up`, `/api/method/ping` ≤10 min, `secrets/ewcp-agent.env` from seed, then the G1′ recipe: scoped customer list = exactly 1 (`EWCP Dev Customer A1`), B1 doc → 403, guest list → 403, posted Sales Invoice visible | all 6 checks |
-| `kernel` | `pip install -e .` in a fresh venv, **deny-boot** (`REQUIRE_AUTH` w/o `SEAL_KEY` must refuse), keyed+sealed boot, anon → 401, bad key → 401, key → `/outcomes` ≥1 pack, `/verify/deadbeef` → 404, `POST /outcomes/erp_write_po/run` → 404 (pack absent on main) | all 8 checks; `--pytest` adds the full suite |
+| `kernel` | `pip install -e .` in a fresh venv, **deny-boot** (`REQUIRE_AUTH` w/o `SEAL_KEY` must refuse), keyed+sealed boot, anon → 401, bad key → 401, key → `/outcomes` ≥1 pack, `/verify/deadbeef` → 404, `POST /outcomes/erp_write_po/run` → 404 (pack registered only behind the founder-set `external_write_allowlist`, unset in this boot) | all 8 checks; `--pytest` adds the full suite |
 
 Output: a markdown checklist `verify-report-<ts>.md` ending with one
 verdict line — `RELEASE VERIFICATION: PASS (N/N)` only when **every**
@@ -61,16 +61,17 @@ check names are listed, so a SKIP-heavy run can never print PASS);
 measured* (missing `.env`, uninspectable image, `--pytest` not passed)
 and is never counted as a pass.
 
-Expected clean run today: **all PASS except one known FAIL —
-`repo:erp-app-pin`** (gap G2 below). That FAIL is the point of the check:
-the deploy pin is stale against the verified bridge.
+Expected clean run today: **all PASS** (`repo:erp-app-pin` green since
+deploy PR #4 pinned the verified bridge), with `g1` SKIP unless the
+deploy `.env` exists and `kernel:pytest` SKIP unless `--pytest` — so a
+default run prints PARTIAL, never PASS.
 
 ## 3. What CANNOT be reproduced today (the honest gaps)
 
 | # | Gap | Why it isn't reproducible | What closes it |
 |---|---|---|---|
-| G1 | **A5b governed-write E2E** | evidence lives on held kernel PR #127 (`devin/1791555494-a5b-w2`); `erp_write_po` doesn't exist on `main` → script asserts 404, not a write | founder dispositions #127; then the write matrix from `docs/A5B_E2E_EVIDENCE.md` becomes a new script phase |
-| G2 | **deploy submodule pin is stale** | `erp-platform-deploy` pins `erp-enterprise-app@36e40f5`; verified bridge code is `ebc4140` (write path + oracle normalization) | bump the submodule in deploy main (one PR); until then the script FAILs `repo:erp-app-pin` and `vendor/` needs `git checkout ebc4140` by hand |
+| G1 | **A5b governed-write E2E** | #127 merged — `erp_write_po` exists on main but registers only when the founder-set `external_write_allowlist` admits it; the script's unconfigured boot asserts 404 (gate verified, not a write) | the write matrix from `docs/A5B_E2E_EVIDENCE.md` becomes a new script phase once the founder sets an allowlist for synthetic G1′ |
+| G2 | ~~deploy submodule pin is stale~~ **RESOLVED** | deploy `main@10361ce` pins `erp-enterprise-app@ebc4140` via PR #4 — `repo:erp-app-pin` passes | — |
 | G3 | **kernel Python deps unpinned** | `pyproject.toml` declares ranges only (`fastapi>=0.115,<1`, …); no lockfile → `pip` resolves at install time, bytes differ run to run | add a lock (`uv.lock`/`requirements.txt` pin) — A7b release-manifest item |
 | G4 | **product config is local state** | `config.yaml` + `extensions_config.json` are gitignored by design; the *measured* config is recorded in `GP01_REEVAL.md` but cannot be materialized by a script | A7a-9/A7b: capture the alpha host's config as an evidence artifact (A7a R13) |
 | G5 | **product images are self-built** | no published digests; `make up` builds from source — `uv.lock`/`pnpm-lock` pin language deps, but base images + apt layers drift; arch/toolchain differences remain | publish tagged images to a registry, or pin base images by digest in the Dockerfiles — A7b |
@@ -78,12 +79,12 @@ the deploy pin is stale against the verified bridge.
 | G7 | **box-local model CLIs** | `ollama`/`codex`/`codex-pool`/`agy` installs and credentials are per-box, not snapshotted — model evidence in `MODEL_QUALIFICATION.md` can't be auto-replayed | A7a-6 measures providers on the real host; this script stays model-free |
 | G8 | **secrets are per-site by design** | tenant keys, `EWCP_SEAL_KEY`, ERP `api_key`/`api_secret` are generated (`seed_dev.py` writes `secrets/ewcp-agent.env`); script uses throwaway values | none needed — reproduction means *new* secrets each run |
 | G9 | **floating tags vs digests** | `nginx:alpine` et al. can move; the table pins the 2026-10-10 digest, but `.env`/compose still resolve by tag | set `*_IMAGE=name@sha256:…` in `.env` (compose accepts digest refs) when immutability is required |
-| G10 | **held-PR surface** | product #46 (actor mint) + #55 (egress fix) unmerged; the *Alpha* stack in the plan is defined post-merge — today's main-line can't run the auth-on multi-user flow | A7a-1 re-baseline after founder dispositions |
+| G10 | ~~held-PR surface~~ **RESOLVED** | merge wave landed: product #55/#63/#61/#46/#62 + kernel #127/#135/#136 — the Alpha stack is now on the pinned tips | — |
 
 ## 4. Evidence lineage (what this pin set claims)
 
 - G1′ recipe + scoped-permission checks: `erp-platform-deploy/docs/G1_LOCAL_SMOKE.md` (measured 2026-10-09).
 - A4a read contract on G1′: `docs/A4A_E2E_EVIDENCE.md` + erp-app `docs/A4A_RUNTIME_EVIDENCE.md` (RELEASE_EVIDENCE E4).
 - A4b invoke lane: `docs/A4B_HYBRID_EVIDENCE.md` (E5).
-- A5b write path: `docs/A5B_E2E_EVIDENCE.md` **on branch `devin/1791555494-a5b-w2`** (held PR #127 — not on main; G1).
+- A5b write path: `docs/A5B_E2E_EVIDENCE.md` on main since #127 merged (G1).
 - Bundle ledger: `docs/program/RELEASE_EVIDENCE.md` — every row is a tested SHA-pair; this doc pins the candidate set, it does **not** mint a tested bundle (that is A7a-1's re-baseline job).
