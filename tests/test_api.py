@@ -508,19 +508,77 @@ def test_cross_tenant_run_hidden(keyed_client):
     ).status_code == 404
 
 
-def test_delete_run_removes_everything(keyed_client, tmp_path):
+def test_delete_run_drops_content_keeps_audit_spine(keyed_client):
+    """A7a-8: DELETE removes the run's content rows + artifacts, but the
+    audit spine survives — the sealed manifest still resolves on
+    /verify/{manifest_hash} (and its decision rows stay in the store).
+    A tenant delete is a retention act, never an audit escape hatch."""
     h = {"X-Api-Key": "k-a"}
-    r = _post_run_keyed(keyed_client, "k-a")
-    wid = r.json()["workrun_id"]
-    assert keyed_client.get(f"/workruns/{wid}", headers=h).status_code == 200
+    body = _post_run_keyed(keyed_client, "k-a").json()
+    wid = body["workrun_id"]
+    _answer_pending(keyed_client, body, headers=h)
+    r = keyed_client.post(
+        f"/workruns/{wid}/decisions", headers=h,
+        json={"decided_by": "kt@x.vn", "answer": "approve"},
+    )
+    assert r.json()["status"] == "verified"
+    mh = r.json()["manifest_hash"]
     # cross-tenant delete → hidden
     assert keyed_client.delete(
         f"/workruns/{wid}", headers={"X-Api-Key": "k-b"}).status_code == 404
     assert keyed_client.delete(
         f"/workruns/{wid}", headers=h).status_code == 204
     assert keyed_client.get(f"/workruns/{wid}", headers=h).status_code == 404
+    # the manifest endpoint scopes through the (deleted) run — also 404
     assert keyed_client.get(
         f"/workruns/{wid}/manifest", headers=h).status_code == 404
+    # the seal permalink still resolves — that is the whole point of
+    # the carve-out: proof-of-seal outlives run content
+    v = keyed_client.get(f"/verify/{mh}")
+    assert v.status_code == 200
+    assert v.json()["workrun_id"] == wid
+    assert v.json()["manifest"]["manifest_hash"] == mh
+
+
+def test_verify_permalink_public_redacted_full_needs_key(keyed_client):
+    """Founder Q6: public /verify/{hash} returns a redacted projection —
+    existence + per-check verdict + seal, never approver principals or
+    business fields (check detail, deliverable names). ?full=1 returns
+    the stored manifest but requires a valid tenant key."""
+    h = {"X-Api-Key": "k-a"}
+    body = _post_run_keyed(keyed_client, "k-a").json()
+    wid = body["workrun_id"]
+    _answer_pending(keyed_client, body, headers=h)
+    r = keyed_client.post(
+        f"/workruns/{wid}/decisions", headers=h,
+        json={"decided_by": "kt@x.vn", "answer": "approve"},
+    )
+    assert r.json()["status"] == "verified"
+    mh = r.json()["manifest_hash"]
+
+    # public: redacted projection — no principal/business fields
+    v = keyed_client.get(f"/verify/{mh}")
+    assert v.status_code == 200
+    man = v.json()["manifest"]
+    assert man["manifest_hash"] == mh and man["redacted"] is True
+    assert "deliverables" not in man
+    assert man["checks"]
+    for c in man["checks"]:
+        assert set(c) == {"name", "result"}
+    # the approver principal bound into human_approval's detail must
+    # not leak through the public path
+    assert "tenant-a" not in v.text and "kt@x.vn" not in v.text
+
+    # full view requires a tenant key — any valid key (manifests carry
+    # no tenant_id, so owner-scoping is a documented gap, not Alpha)
+    assert keyed_client.get(f"/verify/{mh}?full=1").status_code == 401
+    f = keyed_client.get(f"/verify/{mh}?full=1", headers=h)
+    assert f.status_code == 200
+    fm = f.json()["manifest"]
+    assert fm["manifest_hash"] == mh and "redacted" not in fm
+    assert "deliverables" in fm
+    assert any("detail" in c for c in fm["checks"])
+    assert "tenant-a" in f.text
 
 
 @pytest.fixture()

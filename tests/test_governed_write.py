@@ -445,7 +445,12 @@ def test_execute_happy_path(env):
     kinds = [c[0] for c in STUB.calls]
     assert kinds == ["create"]
     assert STUB.last_payload["payload_hash"] == pa["payload_hash"]
-    assert STUB.last_payload["approved_by"] == "user:app@tenant:tenant-a"
+    # the bridge wire carries the bound decision as a nested object
+    # (ewcp_bridge.write reads decision.approved_by/payload_hash)
+    assert (
+        STUB.last_payload["decision"]["approved_by"]
+        == "user:app@tenant:tenant-a"
+    )
 
 
 # --- reconcile / UNKNOWN ----------------------------------------------
@@ -459,6 +464,7 @@ def test_timeout_then_lookup_hit_is_replayed(env):
     STUB.lookup_rows[key] = {
         "name": "PO-0009",
         "docstatus": 0,
+        "ewcp_idempotency_key": key,
         "ewcp_payload_hash": None,  # set below after propose
     }
     wid = _approved_wid(env["client"])
@@ -484,6 +490,7 @@ def test_timeout_empty_lookup_safe_retry(env):
             {
                 "po_name": "PO-0010",
                 "docstatus": 0,
+                "ewcp_idempotency_key": "po-req-0001",
                 "ewcp_payload_hash": None,
             },
         ]
@@ -535,6 +542,7 @@ def test_key_mismatch_on_lookup_is_mismatch(env):
     STUB.lookup_rows["po-req-0001"] = {
         "name": "PO-0077",
         "docstatus": 0,
+        "ewcp_idempotency_key": "po-req-0001",
         "ewcp_payload_hash": "0" * 64,
     }
     wid = _approved_wid(env["client"])
@@ -568,11 +576,195 @@ def test_non_draft_response_is_defect(env):
         "proposed_action"
     ]["payload_hash"]
     STUB.create_plan.append(
-        {"po_name": "PO-X", "docstatus": 1, "ewcp_payload_hash": pa_hash}
+        {
+            "po_name": "PO-X",
+            "docstatus": 1,
+            "ewcp_idempotency_key": "po-req-0001",
+            "ewcp_payload_hash": pa_hash,
+        }
     )
     r = _execute(env["client"], wid)
     assert r.status_code == 200
     body = r.json()
-    assert body["proposed_action"]["write"]["state"] == "rejected"
+    assert body["proposed_action"]["write"]["state"] == "defect"
     assert body["proposed_action"]["write"]["error"] == "non_draft_write"
     assert body["status"] == "failed"
+
+
+# --- required read-back fields: missing/mismatched → defect, never success ---
+
+
+def _pa_hash(env, wid):
+    return env["store"].load_run(wid).task.context["proposed_action"][
+        "payload_hash"
+    ]
+
+
+def _full_row(po_name, key, pa_hash, **over):
+    row = {
+        "po_name": po_name,
+        "docstatus": 0,
+        "ewcp_idempotency_key": key,
+        "ewcp_payload_hash": pa_hash,
+    }
+    row.update(over)
+    return row
+
+
+def test_create_response_missing_payload_hash_is_defect(env):
+    """Council Rework-P0 — a 'committed' response that does not echo the
+    bound `ewcp_payload_hash` proves nothing: it must NOT be reported
+    created/replayed and must NOT seal. Defect → FAILED."""
+    wid = _approved_wid(env["client"])
+    # no ewcp_payload_hash key at all — the old code defaulted it to the
+    # expected hash and claimed success
+    STUB.create_plan.append(
+        {
+            "po_name": "PO-0001",
+            "docstatus": 0,
+            "ewcp_idempotency_key": "po-req-0001",
+        }
+    )
+    r = _execute(env["client"], wid)
+    assert r.status_code == 200
+    body = r.json()
+    write = body["proposed_action"]["write"]
+    assert write["state"] == "defect"
+    assert write["error"].startswith("readback_missing_fields")
+    assert "ewcp_payload_hash" in write["error"]
+    assert body["proposed_action"]["status"] == "failed"
+    assert body["status"] == "failed"
+
+
+def test_create_response_missing_docstatus_is_defect(env):
+    """Docstatus absent → we cannot prove the write landed as a draft —
+    defect, never a defaulted-0 success."""
+    wid = _approved_wid(env["client"])
+    pa_hash = _pa_hash(env, wid)
+    STUB.create_plan.append(
+        {
+            "po_name": "PO-0001",
+            "ewcp_idempotency_key": "po-req-0001",
+            "ewcp_payload_hash": pa_hash,
+        }
+    )
+    r = _execute(env["client"], wid)
+    body = r.json()
+    write = body["proposed_action"]["write"]
+    assert write["state"] == "defect"
+    assert "docstatus" in write["error"]
+    assert body["status"] == "failed"
+
+
+def test_create_response_hash_drift_is_mismatch(env):
+    """Stored hash ≠ proposal hash on the create read-back → verified
+    conflict, FAILED (not 'created')."""
+    wid = _approved_wid(env["client"])
+    STUB.create_plan.append(
+        _full_row("PO-0042", "po-req-0001", "0" * 64)
+    )
+    r = _execute(env["client"], wid)
+    body = r.json()
+    write = body["proposed_action"]["write"]
+    assert write["state"] == "mismatch"
+    assert write["error"] == "idempotency_payload_mismatch"
+    assert write["po_name"] == "PO-0042"
+    assert body["status"] == "failed"
+
+
+def test_lookup_row_missing_payload_hash_is_defect(env):
+    """Reconcile row without `ewcp_payload_hash` → honest defect, never
+    a 'replayed' pass and never mislabeled a verified mismatch."""
+    key = "po-req-0001"
+    STUB.create_plan.append(BridgeTimeout("t/o"))
+    STUB.lookup_rows[key] = {
+        "name": "PO-0009",
+        "docstatus": 0,
+        "ewcp_idempotency_key": key,
+        # ewcp_payload_hash absent
+    }
+    wid = _approved_wid(env["client"])
+    r = _execute(env["client"], wid)
+    body = r.json()
+    write = body["proposed_action"]["write"]
+    assert write["state"] == "defect"
+    assert write["error"].startswith("readback_missing_fields")
+    assert body["status"] == "failed"
+    assert [c[0] for c in STUB.calls] == ["create", "lookup"]
+
+
+def test_lookup_replay_non_draft_is_defect(env):
+    """Replay read-back returning a non-draft doc (docstatus=1) → defect
+    path, surfaced honestly — never a silent 'replayed'."""
+    key = "po-req-0001"
+    STUB.create_plan.append(BridgeTimeout("t/o"))
+    wid = _approved_wid(env["client"])
+    pa_hash = _pa_hash(env, wid)
+    STUB.lookup_rows[key] = {
+        "name": "PO-0009",
+        "docstatus": 1,
+        "ewcp_idempotency_key": key,
+        "ewcp_payload_hash": pa_hash,
+    }
+    r = _execute(env["client"], wid)
+    body = r.json()
+    write = body["proposed_action"]["write"]
+    assert write["state"] == "defect"
+    assert write["error"] == "non_draft_write"
+    assert write["observed"]["docstatus"] == 1
+    assert body["status"] == "failed"
+
+
+def test_lookup_replay_missing_docstatus_is_defect(env):
+    """Docstatus absent on the reconcile row → defect, not a draft."""
+    key = "po-req-0001"
+    STUB.create_plan.append(BridgeTimeout("t/o"))
+    wid = _approved_wid(env["client"])
+    pa_hash = _pa_hash(env, wid)
+    STUB.lookup_rows[key] = {
+        "name": "PO-0009",
+        "ewcp_idempotency_key": key,
+        "ewcp_payload_hash": pa_hash,
+    }
+    r = _execute(env["client"], wid)
+    body = r.json()
+    write = body["proposed_action"]["write"]
+    assert write["state"] == "defect"
+    assert "docstatus" in write["error"]
+    assert body["status"] == "failed"
+
+
+def test_lookup_key_mismatch_is_defect(env):
+    """A row answering our key-read while carrying a DIFFERENT stored
+    key is incoherent — defect, not 'replayed'."""
+    key = "po-req-0001"
+    STUB.create_plan.append(BridgeTimeout("t/o"))
+    wid = _approved_wid(env["client"])
+    pa_hash = _pa_hash(env, wid)
+    STUB.lookup_rows[key] = {
+        "name": "PO-0009",
+        "docstatus": 0,
+        "ewcp_idempotency_key": "other-key",
+        "ewcp_payload_hash": pa_hash,
+    }
+    r = _execute(env["client"], wid)
+    body = r.json()
+    write = body["proposed_action"]["write"]
+    assert write["state"] == "defect"
+    assert write["error"] == "idempotency_key_mismatch"
+    assert body["status"] == "failed"
+
+
+def test_success_evidence_reports_observed_row(env):
+    """The success path stamps the observed read-back (po_name, key,
+    hash, docstatus) — the manifest join reads THESE, not expecteds."""
+    wid = _approved_wid(env["client"])
+    r = _execute(env["client"], wid)
+    assert r.status_code == 200
+    write = r.json()["proposed_action"]["write"]
+    assert write["state"] == "created"
+    obs = write["observed"]
+    assert obs["po_name"] == "PO-0001"
+    assert obs["docstatus"] == 0
+    assert obs["ewcp_idempotency_key"] == "po-req-0001"
+    assert obs["ewcp_payload_hash"] == _pa_hash(env, wid)

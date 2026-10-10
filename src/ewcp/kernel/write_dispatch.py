@@ -14,7 +14,14 @@ wrong:
 - when read-back itself is unreachable the outcome is `unknown` — the
   honest label (commit status indeterminate at time T), surfaced in the
   run view under `proposed_action.write`. `UNKNOWN` is a reconcile
-  outcome label, not a TaskStatus (plan §6, §10).
+  outcome label, not a TaskStatus (plan §6, §10);
+- a returned row only earns `created`/`replayed` when it OBSERVABLY
+  carries the required anchors — `ewcp_idempotency_key`,
+  `ewcp_payload_hash` (== the bound proposal hash), `docstatus` 0, a
+  PO name. Missing anchors are never defaulted to the expected values:
+  absent/incoherent fields → `defect` (FAILED), a verified different
+  hash → `mismatch` (FAILED), `unknown` stays reserved for transport
+  indeterminacy.
 
 The `WriteClient` protocol is the seam the ERP-app lane implements over
 HTTP (`create_draft_po` whitelisted method + `lookup` via resource GET);
@@ -77,6 +84,13 @@ WRITE_CREATED = "created"  # the write landed under our key
 WRITE_REPLAYED = "replayed"  # a row with our key+hash already existed
 WRITE_MISMATCH = "mismatch"  # our key carries a DIFFERENT payload hash
 WRITE_REJECTED = "rejected"  # deterministic ERP-side reject
+WRITE_DEFECT = (
+    "defect"  # the read-back row violates the contract — missing
+    # anchors / non-draft / incoherent binding. A landed-or-claimed
+    # write whose own evidence is invalid: deterministic negative
+    # verdict (FAILED), never a success label and never a claimed
+    # ERP-side reject.
+)
 WRITE_UNKNOWN = "unknown"  # commit status indeterminate — operator surface
 
 
@@ -84,11 +98,15 @@ WRITE_UNKNOWN = "unknown"  # commit status indeterminate — operator surface
 class WriteOutcome:
     """The reconcile verdict + the evidence trail the manifest/run view
     carries: every bridge call is an event, so 'two timeouts and a
-    missing row' reads exactly that — never a bare 'failed'."""
+    missing row' reads exactly that — never a bare 'failed'. `observed`
+    is the stored-row read-back as the system of record returned it —
+    the manifest's write-evidence join reports THESE values, never the
+    proposal's expected values as a stand-in."""
 
     state: str
     po_name: str | None = None
     error: str | None = None
+    observed: Mapping[str, Any] | None = None
     events: tuple[dict, ...] = field(default=())
 
     def evidence(self) -> dict:
@@ -96,76 +114,147 @@ class WriteOutcome:
             "state": self.state,
             "po_name": self.po_name,
             "error": self.error,
+            "observed": dict(self.observed) if self.observed else None,
             "events": [dict(e) for e in self.events],
         }
 
 
 def bridge_payload(pa: Mapping[str, Any]) -> dict:
     """What the bridge method receives — the canonical §2.1 payload plus
-    the approval stamps it writes onto the PO's custom fields
-    (ewcp_payload_hash / ewcp_approved_by / ewcp_requester)."""
+    `payload_hash` and the bound `decision` subtree
+    (`{decision_id, approved_by, approved_at, payload_hash}`). The G1′
+    bridge (`ewcp_bridge.write`) reads `decision.approved_by` /
+    `decision.payload_hash` from the nested object — the stored
+    ProposedAction's shape verbatim, not a flattened projection."""
     from .proposed_action import canonical_payload
 
     out = dict(canonical_payload(pa))
     out["payload_hash"] = pa.get("payload_hash")
     dec = pa.get("decision")
     if isinstance(dec, Mapping):
-        out["approved_by"] = dec.get("approved_by")
-        out["decision_id"] = dec.get("decision_id")
+        out["decision"] = dict(dec)
     return out
-
-
-def _row_matches(row: Mapping[str, Any], payload_hash: str) -> bool:
-    return row.get("ewcp_payload_hash") == payload_hash
 
 
 def _row_name(row: Mapping[str, Any]) -> str | None:
     return row.get("po_name") or row.get("name")
 
 
-def _from_create_response(
-    resp: Mapping[str, Any], payload_hash: str, events: list[dict]
-) -> WriteOutcome:
-    """A committed response — verify the read-back binds OUR hash and
-    the row is a draft; a drifted hash or nonzero docstatus is a defect,
-    not a success."""
-    if resp.get("ewcp_payload_hash", payload_hash) != payload_hash:
+def _validate_readback(
+    row: Mapping[str, Any], payload_hash: str, key: str
+) -> WriteOutcome | None:
+    """Required-field + binding validation on a stored-row read-back.
+
+    A success verdict (created|replayed) is earned ONLY by a row that
+    OBSERVABLY carries the full anchor: a nameable PO, our idempotency
+    key, our payload hash, draft docstatus. Absent fields are never
+    defaulted to the expected values — the read-back is the evidence,
+    so what it does not say it does not prove:
+
+    - missing anchor → `defect` (the system's answer violates the
+      write contract; deterministic negative, never created/replayed)
+    - hash present but different → `mismatch` (verified conflict —
+      our key binds another payload)
+    - key present but different → `defect` (the row is incoherent
+      with the read it answered)
+    - docstatus present but nonzero → `defect` `non_draft_write`
+      (plan §4.4.3 — draft-only contract)
+    """
+    missing = [
+        f
+        for f in ("ewcp_payload_hash", "docstatus", "ewcp_idempotency_key")
+        if row.get(f) is None
+    ]
+    if _row_name(row) is None:
+        missing.append("po_name")
+    if missing:
+        return WriteOutcome(
+            WRITE_DEFECT,
+            po_name=_row_name(row),
+            error="readback_missing_fields:" + ",".join(sorted(missing)),
+            observed=row,
+            events=(),
+        )
+    if row["ewcp_payload_hash"] != payload_hash:
         return WriteOutcome(
             WRITE_MISMATCH,
-            po_name=_row_name(resp),
+            po_name=_row_name(row),
             error="idempotency_payload_mismatch",
-            events=tuple(events),
+            observed=row,
+            events=(),
         )
-    if resp.get("docstatus", 0) != 0:
+    if row["ewcp_idempotency_key"] != key:
+        return WriteOutcome(
+            WRITE_DEFECT,
+            po_name=_row_name(row),
+            error="idempotency_key_mismatch",
+            observed=row,
+            events=(),
+        )
+    if row["docstatus"] != 0:
         # plan §4.4.3 — a nonzero docstatus is a defect alarm
         return WriteOutcome(
-            WRITE_REJECTED,
-            po_name=_row_name(resp),
+            WRITE_DEFECT,
+            po_name=_row_name(row),
             error="non_draft_write",
+            observed=row,
+            events=(),
+        )
+    return None
+
+
+def _from_create_response(
+    resp: Mapping[str, Any],
+    payload_hash: str,
+    key: str,
+    events: list[dict],
+) -> WriteOutcome:
+    """A committed response — the read-back must carry the required
+    anchors bound to OUR proposal; absent fields never default to the
+    expected values, a drifted hash or nonzero docstatus is a defect,
+    not a success."""
+    verdict = _validate_readback(resp, payload_hash, key)
+    if verdict is not None:
+        return WriteOutcome(
+            verdict.state,
+            po_name=verdict.po_name,
+            error=verdict.error,
+            observed=verdict.observed,
             events=tuple(events),
         )
     return WriteOutcome(
         WRITE_REPLAYED if resp.get("replayed") else WRITE_CREATED,
         po_name=_row_name(resp),
+        observed=resp,
         events=tuple(events),
     )
 
 
 def _from_lookup_row(
-    row: Mapping[str, Any] | None, payload_hash: str, events: list[dict]
+    row: Mapping[str, Any] | None,
+    payload_hash: str,
+    key: str,
+    events: list[dict],
 ) -> WriteOutcome | None:
-    """Reconcile-by-key result: row found → done-or-mismatch; None →
-    provably absent (caller may retry safely)."""
+    """Reconcile-by-key result: row found → replayed only when the
+    stored row observably binds our key + hash as a draft; None →
+    provably absent (caller may retry safely). Missing/mismatched
+    anchors are defects/mismatch — never a silent 'replayed'."""
     if row is None:
         return None
-    if _row_matches(row, payload_hash):
+    verdict = _validate_readback(row, payload_hash, key)
+    if verdict is not None:
         return WriteOutcome(
-            WRITE_REPLAYED, po_name=_row_name(row), events=tuple(events)
+            verdict.state,
+            po_name=verdict.po_name,
+            error=verdict.error,
+            observed=verdict.observed,
+            events=tuple(events),
         )
     return WriteOutcome(
-        WRITE_MISMATCH,
+        WRITE_REPLAYED,
         po_name=_row_name(row),
-        error="idempotency_payload_mismatch",
+        observed=row,
         events=tuple(events),
     )
 
@@ -192,6 +281,7 @@ def execute_governed_write(
                 payload, request_id=events[-1]["request_id"]
             ),
             payload_hash,
+            key,
             events,
         )
     except WriteRejected as exc:
@@ -212,7 +302,7 @@ def execute_governed_write(
         return WriteOutcome(
             WRITE_UNKNOWN, error="reconcile_unreachable", events=tuple(events)
         )
-    found = _from_lookup_row(row, payload_hash, events)
+    found = _from_lookup_row(row, payload_hash, key, events)
     if found is not None:
         events[-1]["outcome"] = "hit"
         return found
@@ -226,6 +316,7 @@ def execute_governed_write(
                 payload, request_id=events[-1]["request_id"]
             ),
             payload_hash,
+            key,
             events,
         )
     except WriteRejected as exc:
@@ -245,7 +336,7 @@ def execute_governed_write(
         return WriteOutcome(
             WRITE_UNKNOWN, error="reconcile_unreachable", events=tuple(events)
         )
-    found = _from_lookup_row(row, payload_hash, events)
+    found = _from_lookup_row(row, payload_hash, key, events)
     if found is not None:
         events[-1]["outcome"] = "hit"
         return found
@@ -275,10 +366,12 @@ def record_write_outcome(run, outcome: WriteOutcome):
     subtree. `write` carries the evidence events; the pa `status`
     advances; the RUN lands on the honest state each verdict earns —
     created/replayed → CANDIDATE_COMPLETE (the write self-reports done;
-    the pack's seal wave decides acceptance), rejected/mismatch → FAILED
-    (a deterministic negative verdict IS the end-state), unknown →
-    AWAITING_INPUT (commit status indeterminate — an operator reconcile
-    is the missing input, never a silent success)."""
+    the pack's seal wave decides acceptance), rejected/mismatch/defect →
+    FAILED (a deterministic negative verdict IS the end-state — defect
+    is the read-back-violates-contract case: missing anchors, non-draft,
+    incoherent binding), unknown → AWAITING_INPUT (commit status
+    indeterminate — an operator reconcile is the missing input, never a
+    silent success)."""
     from .models import TaskStatus
 
     pa = run.task.context.get("proposed_action")
@@ -290,7 +383,7 @@ def record_write_outcome(run, outcome: WriteOutcome):
     if outcome.state in (WRITE_CREATED, WRITE_REPLAYED):
         pa["status"] = "executed"
         run._transition(TaskStatus.CANDIDATE_COMPLETE)
-    elif outcome.state in (WRITE_REJECTED, WRITE_MISMATCH):
+    elif outcome.state in (WRITE_REJECTED, WRITE_MISMATCH, WRITE_DEFECT):
         pa["status"] = "failed"
         run._transition(TaskStatus.FAILED)
     elif outcome.state == WRITE_UNKNOWN:
