@@ -148,9 +148,10 @@ class TestManifestVsRunRow:
         )
 
     def test_same_hash_manifest_replay_is_idempotent(self, tmp_path):
-        """FRESH — replay contract kept: a same-hash rewrite is the
-        seal commit's documented idempotent replay, not a mutation.
-        Only a hash change is a re-seal."""
+        """FRESH — replay contract kept: a byte-identical rewrite is
+        the seal commit's documented idempotent replay, not a
+        mutation. The replay must carry the *same bytes* on every
+        manifested column — same hash alone is not enough."""
         store = _store(tmp_path)
         _, m1 = _seal_run(store)
         store.save_manifest(m1)  # same row, same hash — replay
@@ -158,6 +159,111 @@ class TestManifestVsRunRow:
             store.load_manifest(m1.workrun_id).manifest_hash
             == m1.manifest_hash
         )
+
+    def test_reloaded_manifest_resave_is_byte_identical(self, tmp_path):
+        """FRESH — the canonical round-trip a real replay performs:
+        load_manifest() → save_manifest() must serialize to exactly
+        the stored bytes, so the full-row guard never fires on a
+        legitimate seal-commit replay."""
+        store = _store(tmp_path)
+        _, m1 = _seal_run(store)
+        reloaded = store.load_manifest(m1.workrun_id)
+        store.save_manifest(reloaded)  # reconstructed replay — allowed
+        again = store.load_manifest(m1.workrun_id)
+        assert again.manifest_hash == m1.manifest_hash
+        assert again.seal == m1.seal
+        assert again.checks == m1.checks
+        assert again.deliverables == m1.deliverables
+        assert again.key_id == m1.key_id
+
+    def test_same_hash_mutated_checks_rejected(self, tmp_path):
+        """FRESH — council gap closed: manifest_hash is caller-supplied
+        on the dataclass, so a rewrite can keep the stored hash while
+        carrying DIFFERENT checks_json (checks are hash-covered, but
+        the store never recomputed the hash — it trusted the field).
+        Full-record compare: any drift on a manifested column is a
+        tamper attempt → fail closed."""
+        store = _store(tmp_path)
+        _, m1 = _seal_run(store)
+        forged = VerificationManifest(
+            workrun_id=m1.workrun_id,
+            checks=(StateCheck("tampered", CheckResult.PASS),),
+            manifest_hash=m1.manifest_hash,  # same hash, different row
+            seal=m1.seal,
+            deliverables=m1.deliverables,
+            key_id=m1.key_id,
+        )
+        with pytest.raises(KernelError, match="byte-identical"):
+            store.save_manifest(forged)
+        assert (
+            store.load_manifest(m1.workrun_id).checks[0].name == "ok"
+        )
+
+    def test_same_hash_mutated_seal_rejected(self, tmp_path):
+        """FRESH — a same-hash rewrite carrying different seal bytes
+        mutates the authenticity proof itself (re-attribute the HMAC
+        to another key, or plant an invalid seal that flips
+        /verify seal_ok to false under every consumer)."""
+        store = _store(tmp_path)
+        _, m1 = _seal_run(store)
+        forged = VerificationManifest(
+            workrun_id=m1.workrun_id,
+            checks=m1.checks,
+            manifest_hash=m1.manifest_hash,
+            seal="0" * 64,  # not the stored seal
+            deliverables=m1.deliverables,
+            key_id=m1.key_id,
+        )
+        with pytest.raises(KernelError, match="byte-identical"):
+            store.save_manifest(forged)
+        assert store.load_manifest(m1.workrun_id).seal == m1.seal
+
+    def test_same_hash_mutated_deliverable_name_rejected(
+        self, tmp_path
+    ):
+        """FRESH — the sharpest same-hash mutation: the deliverable
+        `name` field rides inside deliverables_json but is NOT covered
+        by manifest_hash (hash binds id/kind/sha256 only). Renaming
+        the sealed artifact name changed the stored record while every
+        hash-based check still passed — silent drift, now refused."""
+        store = _store(tmp_path)
+        _, m1 = _seal_run(store)
+        renamed = tuple(
+            dict(d, name="tampered.json") for d in m1.deliverables
+        )
+        forged = VerificationManifest(
+            workrun_id=m1.workrun_id,
+            checks=m1.checks,
+            manifest_hash=m1.manifest_hash,
+            seal=m1.seal,
+            deliverables=renamed,
+            key_id=m1.key_id,
+        )
+        with pytest.raises(KernelError, match="byte-identical"):
+            store.save_manifest(forged)
+        assert (
+            store.load_manifest(m1.workrun_id).deliverables
+            == m1.deliverables
+        )
+
+    def test_same_hash_mutated_key_id_rejected(self, tmp_path):
+        """FRESH — key_id is advisory (not hash-covered, not
+        seal-bound) but still part of the sealed manifest record:
+        re-stamping which key 'produced' the HMAC post-seal is record
+        mutation → refuse, same rule as every manifested column."""
+        store = _store(tmp_path)
+        _, m1 = _seal_run(store)
+        forged = VerificationManifest(
+            workrun_id=m1.workrun_id,
+            checks=m1.checks,
+            manifest_hash=m1.manifest_hash,
+            seal=m1.seal,
+            deliverables=m1.deliverables,
+            key_id="forged-key-id",  # stored: None
+        )
+        with pytest.raises(KernelError, match="byte-identical"):
+            store.save_manifest(forged)
+        assert store.load_manifest(m1.workrun_id).key_id == m1.key_id
 
     def test_post_seal_run_row_deliverable_drift_rejected(
         self, tmp_path
