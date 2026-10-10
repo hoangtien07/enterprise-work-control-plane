@@ -108,13 +108,15 @@ fi
 
 if want images; then
   echo "== images =="
-  echo "$IMAGES" | while read -r img digest; do
+  # `while` over a pipeline runs in a subshell — pass/fail/skip rows would be
+  # lost from ROWS (and from the verdict). Herestring keeps it in-process.
+  while read -r img digest; do
     [ -z "$img" ] && continue
     got=$(docker buildx imagetools inspect "$img" 2>/dev/null | awk '/^Digest:/{print $2; exit}')
-    if [ -z "$got" ]; then fail "img:$img" "inspect failed (rate-limit/auth?)"; continue; fi
+    if [ -z "$got" ]; then skip "img:$img" "inspect failed (rate-limit/auth?) — not measured"; continue; fi
     [ "$got" = "$digest" ] && pass "img:$img" "$got" \
       || fail "img:$img" "got $got expected $digest — tag moved, re-pin required"
-  done
+  done <<< "$IMAGES"
 fi
 
 if want g1; then
@@ -219,14 +221,29 @@ if want kernel; then
   fi
 fi
 
-# --- report ---------------------------------------------------------------
+# --- verdict + report -----------------------------------------------------
+names() { printf '%s\n' "${ROWS[@]:-}" | awk -F'|' -v v="$1" '$3 ~ v {gsub(/^ +| +$/,"",$2); printf " %s",$2}'; }
+npass=$(printf '%s\n' "${ROWS[@]:-}" | grep -c '| PASS |')
+nfail=$(printf '%s\n' "${ROWS[@]:-}" | grep -c '| FAIL |')
+nskip=$(printf '%s\n' "${ROWS[@]:-}" | grep -c '| SKIP |')
+if [ "$nfail" -gt 0 ]; then
+  VERDICT="RELEASE VERIFICATION: FAIL ($nfail failed:$(names FAIL) | $npass passed, $nskip skipped:$(names SKIP))"
+elif [ "$nskip" -gt 0 ]; then
+  VERDICT="RELEASE VERIFICATION: PARTIAL ($npass passed, $nskip skipped — not proven:$(names SKIP))"
+else
+  VERDICT="RELEASE VERIFICATION: PASS ($npass/$npass)"
+fi
+
 {
   echo "# verify_release report — $(date -u +'%Y-%m-%d %H:%M UTC')"
+  echo
+  echo "$VERDICT"
   echo
   echo "| check | verdict | detail |"
   echo "|---|---|---|"
   printf '%s\n' "${ROWS[@]:-}"
 } > "$REPORT"
 echo
+echo "$VERDICT"
 echo "report: $REPORT"
-printf '%s\n' "${ROWS[@]:-}" | grep -q '| FAIL |' && exit 1 || exit 0
+[ "$nfail" -gt 0 ] && exit 1 || exit 0

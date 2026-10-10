@@ -49,12 +49,17 @@ host; G1′ boot ≈5–6 min on warm images (`G1_LOCAL_SMOKE.md`).
 |---|---|---|
 | `preflight` | git/curl/python3/docker + compose v2 versions | all present |
 | `repos` | clones/fetches all 4 repos, `git checkout` the pin, asserts HEAD | 4× HEAD==SHA + **erp-app submodule pin == verified bridge SHA** |
-| `images` | `imagetools inspect` each image, digest vs table | tag still points at the pinned digest |
+| `images` | `imagetools inspect` each image, digest vs table | tag still points at the pinned digest; uninspectable → SKIP (not measured), mismatch → FAIL |
 | `g1` | `docker compose up`, `/api/method/ping` ≤10 min, `secrets/ewcp-agent.env` from seed, then the G1′ recipe: scoped customer list = exactly 1 (`EWCP Dev Customer A1`), B1 doc → 403, guest list → 403, posted Sales Invoice visible | all 6 checks |
 | `kernel` | `pip install -e .` in a fresh venv, **deny-boot** (`REQUIRE_AUTH` w/o `SEAL_KEY` must refuse), keyed+sealed boot, anon → 401, bad key → 401, key → `/outcomes` ≥1 pack, `/verify/deadbeef` → 404, `POST /outcomes/erp_write_po/run` → 404 (pack absent on main) | all 8 checks; `--pytest` adds the full suite |
 
-Output: a markdown checklist `verify-report-<ts>.md`; exit 1 on any FAIL.
-SKIP (missing `.env`, no pytest flag) is never a failure.
+Output: a markdown checklist `verify-report-<ts>.md` ending with one
+verdict line — `RELEASE VERIFICATION: PASS (N/N)` only when **every**
+check ran and passed; `PARTIAL` when any check was skipped (the skipped
+check names are listed, so a SKIP-heavy run can never print PASS);
+`FAIL` naming the failed checks. Exit 1 iff any FAIL. SKIP means *not
+measured* (missing `.env`, uninspectable image, `--pytest` not passed)
+and is never counted as a pass.
 
 Expected clean run today: **all PASS except one known FAIL —
 `repo:erp-app-pin`** (gap G2 below). That FAIL is the point of the check:
