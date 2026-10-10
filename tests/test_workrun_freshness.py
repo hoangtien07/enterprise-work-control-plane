@@ -123,11 +123,13 @@ class TestManifestVsRunRow:
         with pytest.raises(KernelError):
             engine.close(run, [StateCheck("x", CheckResult.PASS)])
 
-    def test_post_seal_manifest_row_replaces_silently(self, tmp_path):
-        """PIN — STALE-SILENT today: ``INSERT OR REPLACE`` on the
-        manifests table lets a second manifest for the same workrun
-        overwrite the sealed row. The original permalink's hash stops
-        resolving; nothing at write time rejects the swap."""
+    def test_post_seal_manifest_row_replacement_rejected(
+        self, tmp_path
+    ):
+        """FRESH — enforced by ``_save_manifest_row``: the row keyed by
+        workrun_id holds exactly one manifest_hash forever. A second
+        manifest for the same run is refused at write time, so the
+        sealed permalink can never be swapped under consumers."""
         store = _store(tmp_path)
         _, m1 = _seal_run(store)
         m2 = VerificationManifest.create(
@@ -136,25 +138,34 @@ class TestManifestVsRunRow:
             seal_key=SEAL,
         )
         assert m2.manifest_hash != m1.manifest_hash
-        store.save_manifest(m2)
-        # the run's manifest is now the SECOND one — the sealed truth
-        # was rewritten in place
-        assert store.load_manifest(m1.workrun_id).checks[0].name == (
-            "different"
-        )
-        # the original hash's permalink is dead — /verify/{m1} 404s
-        with pytest.raises(KernelError):
-            store.load_manifest_by_hash(m1.manifest_hash)
+        with pytest.raises(KernelError, match="refusing to replace"):
+            store.save_manifest(m2)
+        # the sealed truth stands — both read paths still resolve it
+        assert store.load_manifest(m1.workrun_id).checks[0].name == "ok"
         assert (
-            store.load_manifest_by_hash(m2.manifest_hash).workrun_id
+            store.load_manifest_by_hash(m1.manifest_hash).workrun_id
             == m1.workrun_id
         )
 
-    def test_post_seal_run_row_deliverable_drift_persists(self, tmp_path):
-        """PIN — STALE-SILENT today: save_run is a plain UPSERT. A
-        deliverable appended to the sealed attempt post-seal persists —
-        GET /workruns/{id} then shows outputs the manifest never sealed,
-        while /verify still attests the original digest set."""
+    def test_same_hash_manifest_replay_is_idempotent(self, tmp_path):
+        """FRESH — replay contract kept: a same-hash rewrite is the
+        seal commit's documented idempotent replay, not a mutation.
+        Only a hash change is a re-seal."""
+        store = _store(tmp_path)
+        _, m1 = _seal_run(store)
+        store.save_manifest(m1)  # same row, same hash — replay
+        assert (
+            store.load_manifest(m1.workrun_id).manifest_hash
+            == m1.manifest_hash
+        )
+
+    def test_post_seal_run_row_deliverable_drift_rejected(
+        self, tmp_path
+    ):
+        """FRESH — enforced by ``_sealed_guard_run``: a deliverable
+        appended to the sealed attempt post-seal is refused at the
+        store boundary. The run row can no longer show outputs the
+        manifest never sealed."""
         store = _store(tmp_path)
         run, manifest = _seal_run(store)
         loaded = store.load_run(run.workrun_id)
@@ -165,42 +176,72 @@ class TestManifestVsRunRow:
             uri="out/late.json",
         )
         loaded.current_attempt.deliverables.append(forged)
-        store.save_run(loaded)  # no guard — persists today
+        with pytest.raises(KernelError, match="manifest-bound"):
+            store.save_run(loaded)
+        # nothing persisted — both truths still agree on the sealed set
         reloaded = store.load_run(run.workrun_id)
         assert {d.deliverable_id for d in reloaded.deliverables} == {
-            "d-1",
-            "d-late",
+            "d-1"
         }
-        # the sealed manifest is untouched — two truths now disagree
-        assert {
-            d["deliverable_id"] for d in store.load_manifest(
-                run.workrun_id
-            ).deliverables
-        } == {"d-1"}
         assert (
             store.load_manifest(run.workrun_id).manifest_hash
             == manifest.manifest_hash
         )
 
-    def test_post_seal_run_row_status_flip_persists(self, tmp_path):
-        """PIN — STALE-SILENT today: the terminal-transition guard lives
-        on WorkRun._transition, not on the persistence layer. A stored
-        'verified' row accepts a rewritten status — the run row and the
-        sealed manifest then report different verdicts."""
+    def test_post_seal_run_row_status_flip_rejected(self, tmp_path):
+        """FRESH — enforced by ``_sealed_guard_run``: the terminal
+        guard now lives at the persistence layer too, not only on
+        WorkRun._transition. A stored 'verified' verdict cannot be
+        rewritten — the run row and the seal can never diverge."""
         store = _store(tmp_path)
         run, manifest = _seal_run(store)
         loaded = store.load_run(run.workrun_id)
         flipped = replace(loaded, _status=TaskStatus.FAILED)
-        store.save_run(flipped)  # persists today
+        with pytest.raises(KernelError, match="sealed"):
+            store.save_run(flipped)
         assert (
-            store.load_run(run.workrun_id).status is TaskStatus.FAILED
+            store.load_run(run.workrun_id).status is TaskStatus.VERIFIED
         )
-        # the seal still resolves and still says the run verified
         assert (
             store.load_manifest_by_hash(
                 manifest.manifest_hash
             ).checks[0].result
             is CheckResult.PASS
+        )
+
+    def test_post_seal_attempt_lineage_growth_rejected(self, tmp_path):
+        """FRESH — a second attempt appended post-seal is refused:
+        lineage growth would move 'the candidate under review' off the
+        sealed attempt while the manifest still binds the first."""
+        store = _store(tmp_path)
+        run, _ = _seal_run(store)
+        loaded = store.load_run(run.workrun_id)
+        loaded.attempts.append(
+            type(loaded.current_attempt)(
+                attempt_id="att-late",
+                seq=2,
+            )
+        )
+        with pytest.raises(KernelError, match="lineage"):
+            store.save_run(loaded)
+
+    def test_post_seal_identical_resave_still_allowed(self, tmp_path):
+        """STALE-SAFE bookkeeping preserved: a loaded run re-saved
+        unchanged (the seal commit's replay path, context-patch saves)
+        must keep working — the guard fires only on manifested-field
+        drift, never on an identical write."""
+        store = _store(tmp_path)
+        run, _ = _seal_run(store)
+        loaded = store.load_run(run.workrun_id)
+        store.save_run(loaded)  # identical re-save — allowed
+        loaded.task = replace(
+            loaded.task,
+            context={**loaded.task.context, "late_note": "x"},
+        )
+        store.save_run(loaded)  # unmanifested field — allowed
+        assert (
+            store.load_run(run.workrun_id).task.context["late_note"]
+            == "x"
         )
 
     def test_post_seal_unmanifested_context_mutation_persists(

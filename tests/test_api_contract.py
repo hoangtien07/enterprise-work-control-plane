@@ -422,13 +422,31 @@ def test_error_responses_carry_detail(tmp_path):
         for x in run.deliverables
         if Path(x.uri).name == "reconciliation.json"
     )
+    store.close()
     planted_dir = Path(d.uri).parents[3] / "other_task" / "out"
     planted_dir.mkdir(parents=True)
     planted = planted_dir / "reconciliation.json"
     planted.write_text('{"rows": []}')
-    run.deliverables = (
-        Deliverable(d.deliverable_id, d.sha256, d.kind, str(planted)),
+    # sealed rows are immutable through the store API (N05
+    # _sealed_guard_run) — corrupt the declaration below it, the only
+    # way this state can exist now; the endpoint must still refuse
+    import sqlite3
+
+    payload = json.dumps(
+        [[d.deliverable_id, d.sha256, d.kind, str(planted)]]
     )
-    store.save_run(run)
+    conn = sqlite3.connect(store_dir / "runs.db")
+    try:
+        conn.execute(
+            "UPDATE workruns SET deliverables_json=? WHERE workrun_id=?",
+            (payload, wid),
+        )
+        conn.execute(
+            "UPDATE attempts SET deliverables_json=? WHERE workrun_id=?",
+            (payload, wid),
+        )
+        conn.commit()
+    finally:
+        conn.close()
     r = c.get(f"/workruns/{wid}/outcome")
     assert r.status_code == 403 and "detail" in r.json()
