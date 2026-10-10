@@ -22,7 +22,7 @@ Locked decisions (Batch 7–11) are NOT re-listed — see
 | C07 | External provider/egress allowlist + telemetry retention | Alpha | `local_only` deny by default for sensitive data |
 | C08 | ERP/Frappe app distribution license posture | Commercial | internal/staging only |
 | C09 | Alpha/pilot SLO numeric targets + support staffing | Alpha/Pilot | measure baselines first; no GO without threshold |
-| A7a-Q | Alpha hardening decisions — 9 items: tenant shape, approver roster, model provider, F2 depth, manifest retention, `/verify` scoping, CF domain, auto-accept, alpha user list | Alpha | index: `docs/program/plans/A7A_ALPHA_HARDENING_PLAN.md` §8 (each option + safe default listed there) |
+| A7a-Q | Alpha hardening decisions — 9 items | Alpha | **ANSWERED 2026-10-10:** Q1 shared kernel tenant + product-side user isolation; Q2 explicit approver roster, self-approval OFF; Q3 benchmark Cloudflare Workers AI Free first (Gemini paid needs separate approval); Q4 F2 advisory integrity + honest disclosure; Q5 audit carve-out synthetic Alpha only; Q6 public `/verify` redacted, full tenant-scoped; Q7 CF Free Tunnel + Access, Tailscale fallback; Q8 `EWCP_AUTO_ACCEPT_VERIFIED=OFF`; Q9 1 operator + ≤4 alpha users (emails at deploy) |
 
 ## Answered this cycle
 
