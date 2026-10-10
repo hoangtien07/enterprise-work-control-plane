@@ -67,19 +67,60 @@ Expected clean run today: **all PASS** — measured 2026-10-10:
 kernel `1705536`, product `75a2b31f`, deploy `10361ce`, erp-app `ebc4140`.
 Without `--pytest` the kernel suite check is a SKIP → PARTIAL.
 
-### Sibling: `scripts/backup_alpha.sh`
+### Sibling: `scripts/backup_alpha.sh` — synthetic functional restore drill
 
-Extends the `backup` phase to the rest of the Alpha data surface (G11).
-Snapshots `backups/alpha-<ts>/` = kernel store+work tar + ERPNext
-`mariadb-dump` + `sites/` tar (**`site_config.json` `db_password` and
-`encryption_key` redacted — secrets are never archived**) + product home
-(deerflow.db + `users/` workspaces) + non-secret config, with a sha256
-`MANIFEST.json`. Restores into a **clean environment**: fresh kernel dirs
-(`/verify` → `seal_ok`, workrun row retained), a fresh compose project +
-volumes (`ewcp-erp-restored` — db password and `encryption_key`
-regenerated at restore, scoped creds re-seeded), a fresh product home
-(form login → `/me`, anonymous → 401, artifact sha256). Measured
+**Scope wording matters**: this is a *functional restore drill on
+synthetic data*, not faithful disaster recovery. It proves backup
+artifacts rehydrate a working stack under **regenerated** credentials on
+clean volumes — it does not claim recovery of previously-encrypted
+material.
+
+Covers the rest of the Alpha data surface (G11). Snapshots
+`backups/alpha-<ts>/` = kernel store+work tar + ERPNext `mariadb-dump`
+(content-asserted: DDL+rows for `tabCustomer`/`tabSales Invoice`/
+`tabUser`/`__Auth`) + `sites/` tar (**`site_config.json` `db_password`
+and `encryption_key` redacted — secrets are never archived**) + product
+home (deerflow.db + `users/` workspaces) + non-secret config, with a
+sha256 `MANIFEST.json`. Restores into a **clean environment**: fresh
+kernel dirs (`/verify` → `seal_ok`, workrun row retained), a fresh
+compose project + volumes (`ewcp-erp-restored` — db password and
+`encryption_key` regenerated, scoped creds re-seeded), a fresh product
+home (form login → `/me`, anonymous → 401, artifact sha256). Measured
 2026-10-10: **18/18 checks pass** (`backup-alpha-<ts>.md` reports).
+
+**Honest limits of the drill path** — the ERP `encryption_key` is
+*regenerated*, so anything Frappe encrypted under the old key (`__Auth`
+rows incl. `User.api_secret`, Password-type fields, connected-service
+secrets) is intentionally unrecoverable and re-provisioned by the
+idempotent seed; `db_password` is likewise regenerated (grant +
+site_config rewritten together). Synthetic fixtures only — 'restore
+works' means byte-faithful artifacts + rehydrated contracts.
+
+**Real-data DR runbook (external key restoration)** — on a host with
+real data, do NOT follow the drill's regeneration path:
+1. Keep `encryption_key` + `db_password` (and `EWCP_SEAL_KEY`, tenant
+   keys, scoped API creds) in the external secret store — the archive
+   never carries them.
+2. Restore the db dump + `sites/` tar, then write `site_config.json`
+   with the **original** `encryption_key`/`db_password` pulled from the
+   secret store (grant the db user the original password — never expose
+   it in logs; read from the store at provision time).
+3. Boot; all `__Auth` ciphertext (incl. `User.api_secret`) decrypts
+   under the original key — scoped creds keep working, no reseed needed.
+4. Kernel: restore store+work, re-supply `EWCP_SEAL_KEY`/`EWCP_TENANT_KEYS`
+   via env — `seal_ok` re-verifies (rotation fails closed by design).
+
+## Scope note — dev-stack verification vs full Alpha deployment
+
+The 36/36 `verify_release.sh --pytest` verdict and the 18/18 drill
+verdict measure the **development-stack topology**: frappe_docker dev
+compose (single site, `developer_mode 1` on dev), synthetic fixtures,
+kernel/product booted from source checkouts on the same box. They are
+release-gate evidence for the *code*, not deployment sign-off. Full
+Alpha deployment verification additionally requires the alpha profile
+(erp-platform-deploy `alpha/`: AioSandbox isolation, auth+CSRF on,
+developer_mode 0, seed-off, tenant-key auth) measured on the alpha host
+— see that PR's `validate_alpha_profile.sh` for the deploy-side checks.
 
 ## 3. What CANNOT be reproduced today (the honest gaps)
 

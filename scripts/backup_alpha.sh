@@ -1,5 +1,22 @@
 #!/usr/bin/env bash
-# backup_alpha.sh — Alpha backup/restore drill beyond the kernel store (G11).
+# backup_alpha.sh — SYNTHETIC functional restore drill (not faithful
+# disaster recovery). Extends verify_release.sh's `backup` phase beyond
+# the kernel store (G11) — it proves that backup artifacts rehydrate a
+# working stack under regenerated credentials on clean volumes.
+#
+# HONEST LIMITS — what this drill does NOT claim:
+#   * ERP `encryption_key` is REGENERATED at restore. Anything Frappe
+#     encrypted under the old key (`__Auth` rows: User.api_secret,
+#     Password-type fields, connected-service secrets) is intentionally
+#     unrecoverable — the drill re-provisions creds via the idempotent
+#     seed. A real-data DR restore must restore the ORIGINAL key from
+#     the external secret store instead (see RELEASE_REPRO.md runbook).
+#   * ERP `db_password` is likewise regenerated (new user+password on
+#     the fresh MariaDB volume) — consistent because site_config and the
+#     grant are rewritten together here.
+#   * Data is synthetic (seed_dev fixtures). 'Restore works' means
+#     byte-faithful artifacts + rehydrated contracts, not recovery of
+#     customer real data or previously-issued credentials.
 #
 # Extends the verify_release.sh `backup` phase (which covers the kernel
 # store+work dirs only) to the full Alpha data surface:
@@ -134,9 +151,21 @@ if [ -n "$DB_NAME" ]; then
   docker compose -p ewcp-erp-dev -f "$D/docker-compose.yml" exec -T db \
     mariadb-dump -uroot -p"$DB_ROOT_PASSWORD" --single-transaction \
     --databases "$DB_NAME" 2>/dev/null | gzip > "$OUT/erpnext-db.sql.gz"
-  [ -s "$OUT/erpnext-db.sql.gz" ] \
-    && pass "snap:erp-db" "mariadb-dump $DB_NAME ($(du -h "$OUT/erpnext-db.sql.gz" | cut -f1))" \
-    || fail "snap:erp-db" "dump empty"
+  if [ -s "$OUT/erpnext-db.sql.gz" ]; then
+    # assert logical content, not just exit code — a valid dump carries
+    # DDL for the seeded doctypes plus the credentials-bearing tables.
+    ok=1
+    for t in "CREATE TABLE \`tabCustomer\`" "CREATE TABLE \`tabSales Invoice\`" \
+             "CREATE TABLE \`tabUser\`" "CREATE TABLE \`__Auth\`" \
+             "INSERT INTO \`tabCustomer\`" "CREATE DATABASE" "$DB_NAME"; do
+      zcat "$OUT/erpnext-db.sql.gz" | grep -qF "$t" || { ok=0; break; }
+    done
+    [ "$ok" = 1 ] \
+      && pass "snap:erp-db" "valid dump $DB_NAME ($(du -h "$OUT/erpnext-db.sql.gz" | cut -f1)): DDL+rows for tabCustomer/tabSales Invoice/tabUser/__Auth" \
+      || fail "snap:erp-db" "dump loaded but missing expected content"
+  else
+    fail "snap:erp-db" "dump empty"
+  fi
 else
   fail "snap:erp-db" "db_name unreadable from site_config"
 fi
@@ -237,7 +266,12 @@ if [ -f "$RSC" ]; then
 import json, sys
 p, pw, key = sys.argv[1:4]; c = json.load(open(p))
 c["db_password"] = pw          # fresh credential, minted at restore time
-c["encryption_key"] = key      # fresh Fernet key — old secrets unrecoverable
+c["encryption_key"] = key      # SYNTHETIC-ONLY: regenerated Fernet key.
+                              # Anything encrypted under the old key
+                              # (__Auth ciphertext, Password fields) is
+                              # NOT recovered — re-provisioned by seed.
+                              # Real-data DR restores the original key
+                              # from the external secret store instead.
 json.dump(c, open(p, "w"), indent=1)
 PY
   # truly clean environment — drop any leftover project volumes first
