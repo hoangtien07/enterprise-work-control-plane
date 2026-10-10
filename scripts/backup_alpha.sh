@@ -155,11 +155,14 @@ if [ -n "$DB_NAME" ]; then
     # assert logical content, not just exit code — a valid dump carries
     # DDL for the seeded doctypes plus the credentials-bearing tables.
     ok=1
-    for t in "CREATE TABLE \`tabCustomer\`" "CREATE TABLE \`tabSales Invoice\`" \
-             "CREATE TABLE \`tabUser\`" "CREATE TABLE \`__Auth\`" \
-             "INSERT INTO \`tabCustomer\`" "CREATE DATABASE" "$DB_NAME"; do
-      zcat "$OUT/erpnext-db.sql.gz" | grep -qF "$t" || { ok=0; break; }
+    TMP_SQL=$(mktemp)
+    zcat "$OUT/erpnext-db.sql.gz" > "$TMP_SQL" 2>/dev/null
+    for t in 'CREATE TABLE `tabCustomer`' 'CREATE TABLE `tabSales Invoice`' \
+             'CREATE TABLE `tabUser`' 'CREATE TABLE `__Auth`' \
+             'INSERT INTO `tabCustomer`' 'CREATE DATABASE' "$DB_NAME"; do
+      grep -qF "$t" "$TMP_SQL" || { ok=0; break; }
     done
+    rm -f "$TMP_SQL"
     [ "$ok" = 1 ] \
       && pass "snap:erp-db" "valid dump $DB_NAME ($(du -h "$OUT/erpnext-db.sql.gz" | cut -f1)): DDL+rows for tabCustomer/tabSales Invoice/tabUser/__Auth" \
       || fail "snap:erp-db" "dump loaded but missing expected content"
