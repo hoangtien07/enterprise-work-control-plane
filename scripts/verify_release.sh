@@ -18,7 +18,6 @@
 set -uo pipefail
 
 WORKDIR="${WORKDIR:-$HOME/alpha-repro}"
-REPORT="${REPORT:-$WORKDIR/verify-report-$(date +%Y%m%d-%H%M%S).md}"
 ONLY="preflight,repos,images,g1,kernel"
 WITH_PYTEST=0
 KERNEL_PORT=8091
@@ -33,6 +32,7 @@ while [ $# -gt 0 ]; do
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
+REPORT="${REPORT:-$WORKDIR/verify-report-$(date +%Y%m%d-%H%M%S).md}"
 
 want() { case ",$ONLY," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 
@@ -67,7 +67,8 @@ fail() { echo "FAIL  $1 — $2"; note "$1" "FAIL" "$2"; }
 skip() { echo "SKIP  $1 — $2"; note "$1" "SKIP" "$2"; }
 
 checkout_pin() { # name repo ref sha  -> clones/fetches, asserts HEAD==sha
-  local name="$1" repo="$2" ref="$3" sha="$4" dir="$WORKDIR/$name"
+  local name="$1" repo="$2" ref="$3" sha="$4"
+  local dir="$WORKDIR/$name"
   if [ ! -d "$dir/.git" ]; then
     git clone --quiet "$repo" "$dir" 2>>"$WORKDIR/clone.log" || { fail "repo:$name" "clone failed"; return; }
   fi
