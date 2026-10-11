@@ -403,6 +403,74 @@ class TestSpendView:
         # and the turn was keyed — the port got the run's virtual key
         assert port.calls[0]["virtual_key"]
 
+    def _admit(self, client, wid, reserve="0.10"):
+        r = client.post(
+            "/budget/admissions",
+            json={
+                "tenant_id": "demo",
+                "execution_run_id": wid,
+                "cap_usd": "1.00",
+                "reserve_usd": reserve,
+            },
+        )
+        assert r.status_code in (200, 201), r.text
+        return r.json()["admission_id"]
+
+    def test_spend_partial_when_an_admitted_call_is_unmetered(
+        self, tmp_path
+    ):
+        """One call recorded usage (the executor's turn-level ledger
+        row) and a second admitted call released without a charge —
+        partially observed spend must not read 'metered'."""
+        client, wid, _ = self._run(tmp_path)
+        admission_id = self._admit(client, wid)
+        r = client.post(f"/budget/admissions/{admission_id}/release")
+        assert r.status_code == 200, r.text
+        spend = client.get(f"/workruns/{wid}").json()["spend"]
+        assert spend["calls"] == 1
+        assert spend["coverage"] == "partial"
+
+    def test_spend_partial_when_admission_pending(self, tmp_path):
+        """A still-pending admission is a call that has not recorded
+        usage yet — presence of a ledger row must not hide it."""
+        client, wid, _ = self._run(tmp_path)
+        self._admit(client, wid)
+        spend = client.get(f"/workruns/{wid}").json()["spend"]
+        assert spend["calls"] == 1
+        assert spend["coverage"] == "partial"
+
+    def test_spend_metered_when_every_admitted_call_settled(
+        self, tmp_path, monkeypatch
+    ):
+        """Governed lane: the run's own port is keyed (no turn-level
+        ledger fallback) and the one admitted call settles — every
+        admitted call recorded usage."""
+        client, wid, _ = self._run(tmp_path, monkeypatch)
+        admission_id = self._admit(client, wid)
+        r = client.post(
+            f"/budget/admissions/{admission_id}/settle",
+            json={"tokens": 7, "usd": "0.02", "model": "m"},
+        )
+        assert r.status_code == 200, r.text
+        spend = client.get(f"/workruns/{wid}").json()["spend"]
+        assert spend["calls"] == 1
+        assert spend["tokens"] == 7
+        assert spend["coverage"] == "metered"
+
+    def test_spend_unmetered_when_no_call_recorded_usage(
+        self, tmp_path, monkeypatch
+    ):
+        """Admitted calls that all closed without a charge leave the
+        ledger empty — still 'unmetered', not 'partial' (nothing was
+        ever recorded)."""
+        client, wid, _ = self._run(tmp_path, monkeypatch)
+        admission_id = self._admit(client, wid)
+        r = client.post(f"/budget/admissions/{admission_id}/release")
+        assert r.status_code == 200, r.text
+        spend = client.get(f"/workruns/{wid}").json()["spend"]
+        assert spend["calls"] == 0
+        assert spend["coverage"] == "unmetered"
+
 
 class HangPort(FakePort):
     """Port whose turn blocks until released — stands in for the real
