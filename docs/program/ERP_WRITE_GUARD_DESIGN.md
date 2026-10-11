@@ -1173,15 +1173,15 @@ class + DB row counts only — no inferred PASS.
 
 | Sc | Row(s) covered | Observed | Verdict |
 |---|---|---|---|
-| 1 | ►K1, G45 | `POST /api/resource/Purchase Order` w/ valid token → **200**, draft `PUR-ORD-2026-00001` stamped; registry `+1` row | PASS |
+| 1 | ►K1, G45 | `POST /api/method/erp_enterprise_app.integrations.ewcp_bridge.write.create_draft_po` (the §3 bridge — token delivered via the RPC `payload` arg → `doc.flags`) w/ valid token → **200**, draft `PUR-ORD-2026-00001` stamped; registry `+1` row. *Label corrected 2026-10-11: this row was the bridge method call, not unmodified generic REST — see A-note below* | PASS |
 | 2 | G45 | Registry committed exactly 1 row per committed write — final count 5 rows for the 5 landed writes; denied writes added 0 | PASS |
 | 3 | G15 | Replay of a consumed token (after deleting its PO) → **403 `GuardTokenConsumed`** — registry row survives doc deletion | PASS |
 | 4 | ►K3 | In-txn probe: consume + PO insert then throw → rollback leaves registry **without** the token row and no PO; retry same token → **200** `PUR-ORD-2026-00002` | PASS |
-| 5 | G44 | Two concurrent identical-token writes → `{200, 500 QueryDeadlockError}`, exactly one PO + one registry row. **Caveat:** loser died on InnoDB contention in `tabContact` (shared-supplier contact upsert) *upstream* of the guard — the unique-PK consume serialization was not the denying mechanism here. Outcome correct; guard-side race isolation not demonstrated | PASS w/ caveat |
+| 5 | G44 | Two concurrent identical-token writes → `{200, 500 QueryDeadlockError}`, exactly one PO + one registry row. **Caveat:** loser died on InnoDB contention in `tabContact` (shared-supplier contact upsert) *upstream* of the guard — the unique-PK consume serialization was not the denying mechanism here. Outcome correct; guard-side race isolation not demonstrated. **Rerun 2026-10-11 (Track A):** same-token ×4 races on **different** suppliers with contacts pre-created → same shape `{200, 3× 500 QueryDeadlockError}`, exactly 1 PO + 1 registry row per token, zero orphan rows. The losing class is still InnoDB deadlock-rollback (series/registry insert intent), never an uncontrolled double-commit — exactly-one-commit holds | PASS w/ caveat |
 | 6 | G54, G55 | Forged restricted fields → **403 `GuardFieldPolicy`** (`ewcp_write_field_policy`) on `taxes`, `discount_amount`, `items[].conversion_factor`, `items[].cost_center`. One control attempt died earlier on `LinkValidationError` (fixture missing account head — unrelated layer) | PASS |
 | 7 | G56, G46, §2.5.6 | Same-txn insert→consume→mutated `save()` → **403** + full rollback (PO gone, token row gone). Observed errcode `ewcp_write_token_mismatch` ("action 'create' != doc action 'update'") — the action-binding gate fires before `erp_doc_hash` recompute; deny+rollback semantics hold, errcode path differs from G56's expected `doc_mismatch`. Cross-request control: update-token unmutated save → **200**; mutated → **403 `GuardDocMismatch`** | PASS (errcode-path note) |
 | 8 | G49 | `ewcp-write@` on Sales Invoice without token → **403 `PermissionError`** via REST and `frappe.client.insert` — post-split DocPerm denies before the hook (design order) | PASS |
-| 9 | G51, ►K5 | Read principal: PO/SI/Company list reads **200**; all writes **403**; bridge call without token **403 `permission_denied`**. Doc-level `GET` on a PO record still 403 — strict User-Permission link coverage (every link field needs a UP grant); fixture limitation, not a guard defect | PASS |
+| 9 | G51, ►K5 | Read principal: PO/SI/Company list reads **200**; all writes **403**; bridge call without token **403 `permission_denied`**. Doc-level `GET` on a PO record still 403 — strict User-Permission link coverage (every link field needs a UP grant); fixture limitation, not a guard defect. **Resolved 2026-10-11 (Track A):** doc `GET` now **200** — strict UP walks *empty* link fields too (`rejected_warehouse`, `items[].fg_item`), so UP rows must cover only scope keys (Company/Customer), leaving master doctypes unrestricted; uncovered `Customer` GET → **403**, covered → **200** | PASS |
 | 10 | G57, G58 | Administrator PUT business field → **200** + `EWCP Write Guard Event` (`human_override`, actor, changed_fields, before/after digests); rate change emitted `post_seal_mutation=1` with differing digests. PUT on `ewcp_*` stamp → **403 `ewcp_write_stamp_forbidden`** | PASS |
 | 11 | G59 | Post-seal drift observable emitted **without** mutating the doc's `ewcp_*` stamps/payload_hash; registry count unchanged | PASS |
 | 12 | G1–G6, G8–G11, G21–G22, G26–G27 | Generic REST PO create (the N07 bypass) → **403 `GuardTokenInvalid`** — fail-closed; forged-stamps POST, PUT, `client.insert`, `client.set_value`, `savedocs` (after a serialization-retry artifact), bridge no-token/bad-token/tampered-claims → all **403 `GuardTokenInvalid`**; bridge forged content → **403 `GuardDocMismatch`**; `client.submit`/DELETE → **403 `PermissionError`** (DocPerm). **Rename → 500 `TypeError`** — see D1 | PASS except rename |
@@ -1207,6 +1207,21 @@ class + DB row counts only — no inferred PASS.
   with a complete doc → `GuardTokenInvalid` as designed. Read-principal
   doc-level GETs need per-link User Permissions under strict UP
   (`apply_to_all_doctypes`) — list-level reads pass.
+
+**A-note — row-1 token path (2026-10-11, verified on pinned frappe
+v16.51.0):** a token **cannot** be presented through unmodified generic
+REST. `POST /api/resource/<doctype>` routes the body through
+`frappe.new_doc` → `update()` which drops every `RESERVED_KEYWORDS` key —
+`flags` is one (`base_document.py` ~:1601); `create_doc`
+(`api/v1.py:49`) and `update_doc` (`del data["flags"]`) strip it
+explicitly. `doc.flags.ewcp_write_token` therefore only ever exists
+in-memory, set server-side by `_build_doc` inside the bridge. Live
+re-check on G1′ enforce: `POST /api/resource/Purchase Order` with the
+full claims + a valid token echoed in the JSON body → **403
+`GuardTokenInvalid`**; the same token via the bridge → **200**; no-token
+generic REST → **403 `GuardTokenInvalid`**. The row-1 200 was the
+bridge `create_draft_po` call — corrected above; the generic-REST claim
+that would wrongly imply a working bearer channel is removed.
 
 ## 7. Security invariants
 
