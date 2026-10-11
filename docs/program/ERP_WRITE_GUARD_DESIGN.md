@@ -6,6 +6,13 @@ binding (B1), §4 least-privilege principals (B2), §2.3 single-consumption spec
 (B3), §3.5–3.6 token protection + post-seal attestation semantics (B4), §5
 staged rollout (B5), §6 evidence-labeled proof matrix (B6).
 
+**Revision 3 (final design review — 4 defects closed) · 2026-10-11** —
+§1.5 restricted-field policy (excluded-field bypass), §2.3 re-entry digest
+re-verification (same-txn mutation), §2.2/§3.6 audited human-override lane +
+drift-as-separate-observable (seal immutability), §6 rows G54–G59. Canonical
+form v1, the claims set, consumption atomicity and the fail-closed posture are
+all unchanged.
+
 Base: `main` @ `f720e02` (merge of #144). Closes the P0 gap measured in
 `docs/program/ERP_WRITE_BYPASS_THREAT_MODEL.md` (PR #145 — rows N1–N4, wider
 surface N5). **DOCS-ONLY — no implementation. The trust-boundary change below
@@ -97,7 +104,10 @@ here):
 
 - direct MariaDB writes, `bench console`/`bench execute` as another
   user, and writes by ERP principals that never hold the agent role and
-  set no stamps (ordinary human ERP use — ungoverned by design, §3.6);
+  set no stamps (ordinary human ERP use — ungoverned by design, §3.6;
+  note a non-agent write on an ALREADY-stamped doc is inside the
+  boundary and routed to the §3.6 audited override lane, not this
+  clause);
 - server-side paths that skip `doc_events` entirely: `doc.db_set(...)`,
   `frappe.db.set_value`, `frappe.db.sql` (no HTTP surface — reachable only
   from server code, which is inside the host trust boundary). An
@@ -248,14 +258,22 @@ intended doc content (`erp_doc_hash`). The guard checks:
    correlation id matches the presented bearer (§3.5 — mismatched
    pair → `ewcp_write_token_mismatch`).
 
-Excluded as derived (never hashed, never caller-settable):
-`name`/`naming_series`, `docstatus`/`status`, `grand_total`/taxes and
-all computed money fields, `buying_price_list`, `item_name`,
-`description`, `item_group`, `stock_uom` (distinct from `uom`), any
-`base_*`/company-currency mirror field, `creation`/`modified`/`owner`
-/`modified_by`, child-row `name`/`parent*` system fields. `docname` is
-bound separately on `update` tokens via its own claim (§3.2), not via
-the hash.
+Two disjoint sets sit outside the hash (neither is ever caller-
+settable — §1.5):
+
+- **Excluded-derived** (server fills them; never hashed):
+  `name`/`naming_series`, `docstatus`/`status`, `grand_total` and all
+  computed money fields, `buying_price_list`, `item_name`,
+  `description`, `item_group`, `stock_uom` (distinct from `uom`), any
+  `base_*`/company-currency mirror field, `creation`/`modified`/`owner`
+  /`modified_by`, child-row `name`/`parent*` system fields.
+- **Restricted** (business-impacting, caller-must-never-set — denied
+  by the §1.5 field policy, not merely unhashed): `taxes`, discounts,
+  `payment_schedule`, `supplied_items`, item-level `conversion_factor`
+  /margins/discounts/accounts and the rest of the §1.5 lists.
+
+`docname` is bound separately on `update` tokens via its own claim
+(§3.2), not via the hash.
 
 ### 1.4 Audience binding + replay boundaries
 
@@ -278,6 +296,110 @@ the hash.
   (ii) registry `name = sha256(token)` unique insert (token);
   (iii) `ewcp_idempotency_key` unique index (document);
   (iv) `nonce` per mint (attempts are distinguishable).
+
+### 1.5 Restricted-field policy — the excluded-field bypass closed (rev.3 defect A)
+
+The v1 hash covers only caller-intent fields. Everything else was
+previously lumped under "excluded" — but that set contains
+business-impacting fields a transport caller CAN set and the digest
+will never see: a doc carrying `taxes` rows
+(`account_head`/`charge_type`/`rate` on the pinned
+`purchase_taxes_and_charges` child — direct payable/GL impact), an
+`additional_discount_percentage`, a `payment_terms_template` link that
+pulls a server-side `payment_schedule`, or a per-line
+`conversion_factor` (qty→stock_qty multiplier) recomputes to the SAME
+`erp_doc_hash` while describing a materially different PO. The bridge
+payload cannot express those fields (`_build_doc` allowlists —
+`write.py:52-54,:62-81,:263-291`), but the guard enforces at the
+document layer, below every transport (§2.1) — the moment any
+bearer-carrying write path can set them, the token stops attesting
+"exactly this document".
+
+**Chosen fix — a deny-list field policy, not wider hashing.** The two
+alternatives are rejected:
+
+- *Extend canonical coverage* — impossible under the §1.2
+  explicit-or-absent rule: restricted fields are precisely the ones
+  the governed payload cannot express, and their server-side shapes
+  carry dozens of derived columns (`taxes` alone: 32 fields on the
+  pinned child schema). Hashing them would force the kernel to
+  re-implement ERPNext defaulting — version-fragile, and it
+  false-positive-denies every legit write the derivation touched.
+- *"Include-if-present" hashing* — re-opens the absence asymmetry
+  §1.2 closed: payload-side the field is absent (the bridge cannot
+  send it), doc-side presence is the attack — binding presence would
+  mint a hash the approver's payload never contained.
+
+So rev.3 splits the excluded set into two enforceable classes. The
+check runs FIRST at `before_insert`, because that hook sees the doc
+carrying exactly transport-supplied fields — `set_new_name` and
+business defaulting have not run (`document.py:481` fires before
+`:482` and before the `:487`→`:1414` validate chain). A restricted
+field non-empty at `before_insert` can only be caller-set → deny
+`ewcp_write_field_policy` (403).
+
+| Class | Caller may set? | `before_insert` | `validate` / re-entry | Why |
+|---|---|---|---|---|
+| `RESTRICTED_ABSENT` | no — any non-empty value → `ewcp_write_field_policy` | must be empty | must STILL be empty (post-derivation) — if server defaulting populated a money-bearing field the approved digest cannot attest, the write denies rather than silently absorbing it | no legit derivation is allowed to exist on governed deployments (boot assertion, §10) |
+| `RESTRICTED_DERIVED` | no — caller-set → `ewcp_write_field_policy` | must be empty | derived value passes: each field is pinned as a pure function of bound inputs + agent-unwritable master data (§10 derivation-integrity pin; anything caller-influencable moves to ABSENT) | ERPNext fills them for EVERY legit write — denying derivation itself would kill the sanctioned lane |
+
+Enumerated on the pinned schemas (`purchase_order.json` 157 fields,
+`purchase_order_item.json` 107 fields, `purchase_taxes_and_charges`
+32 fields @ `erpnext@7474d9e`):
+
+`RESTRICTED_ABSENT["Purchase Order"]` — doc level:
+`taxes`, `taxes_and_charges`, `tax_category`, `apply_discount_on`,
+`additional_discount_percentage`, `discount_amount`,
+`payment_terms_template`, `payment_schedule`, `supplied_items`,
+`is_subcontracted`, `tax_withholding_category`, `apply_tds`,
+`advance_paid`, `ignore_pricing_rule`, `set_warehouse`,
+`set_from_warehouse`, `set_reserve_warehouse`, `supplier_warehouse`,
+`shipping_address`, `shipping_address_display`, `billing_address`,
+`address_display`, `contact_person`, `contact_display`,
+`contact_email`, `contact_mobile`, `shipping_rule`, `incoterm`,
+`named_place`, `is_internal_supplier`, `represents_company`,
+`party_account_currency`, `ref_sq`, `supplier_quotation`,
+`order_confirmation_no`, `order_confirmation_date`, `amended_from`,
+`group_same_items`, `update_stock`, `scan_barcode`.
+
+`RESTRICTED_ABSENT["Purchase Order"]` — item level:
+`margin_type`, `margin_rate_or_amount`, `rate_with_margin`,
+`discount_percentage`, `discount_amount`, `item_tax_rate`,
+`is_free_item`, `from_warehouse`, `bom`, `include_exploded_items`,
+`material_request`, `material_request_item`, `sales_order`,
+`sales_order_item`, `production_plan`, `blanket_order`,
+`blanket_order_rate`, `delivered_by_supplier`,
+`against_supplier_quotation`, `supplier_quotation_item`,
+`manufacturer`, `manufacturer_part_no`, `supplier_part_no`,
+`expected_delivery_date`, `apply_material_request`, `product_bundle`.
+
+`RESTRICTED_DERIVED["Purchase Order"]` — doc level:
+`price_list_currency`, `plc_conversion_rate` (functions of the bound
+`buying_price_list` bridge constant + bound `currency`).
+
+`RESTRICTED_DERIVED` — item level:
+`conversion_factor` (UOM-Conversion function of bound `item_code` +
+`uom`), `stock_uom_rate` (`rate`/`conversion_factor`),
+`price_list_rate` (function of the bound `buying_price_list` +
+`rate`), `weight_per_unit`, `total_weight`, `expense_account`,
+`cost_center`, `project`, `last_purchase_rate` (Item-master/history
+functions of bound `item_code`/`company`).
+
+Two consequences worth stating:
+
+- **Proof, not just policy:** with the field policy armed, a minted
+  token can only land a doc whose covered fields equal the approved
+  digest AND whose restricted-absent fields are empty AND whose
+  derived fields are functions of bound inputs — the stored PO is
+  materially identical to the approved operation by construction.
+  §6 G54–G55 are the tamper rows.
+- **The bearer channel matters for completeness:** the token travels
+  in-memory as `doc.flags.ewcp_write_token`, set in-process by the
+  bridge only (§3.7.2). `doc.flags` sits in `RESERVED_KEYWORDS`
+  (`base_document.py`) — `update()`/`set()` skip it, so no REST/RPC
+  payload can inject either the bearer or the consumed flag. Generic
+  document APIs can never present a token at all; the field policy is
+  the second layer for any future in-process surface that can.
 
 ## 2. Enforcement point
 
@@ -327,17 +449,43 @@ def validate_write(doc, method):
         return
     stamped = any(doc.get(f) for f in EWCP_STAMP_FIELDS)
     agent   = REQUIRED_ROLE in frappe.get_roles(frappe.session.user)
-    if not (stamped or agent):
-        return                                          # ordinary ERP use
-    _verify_write_token(doc, method)                    # raises → deny
+    if agent:
+        _verify_write_token(doc, method)                # raises → deny
+        return
+    if stamped:
+        _enforce_human_override(doc, method)            # §3.6 — audited lane
+        return
+    # non-agent + unstamped → ordinary ERP use, hook exits
 ```
+
+Rev.3 changes the rule's shape, and the reason is defect (c): the
+rev.2 rule (`stamped OR agent → token required`) *denied every
+human edit to a stamped doc* — a stamped PO under any session entered
+`_verify_write_token`, no bearer exists outside the bridge lane, so
+Administrator desk edits 403'd. That contradicted §3.6's own "legal
+ERP use" line and made EWCP-created docs uneditable by the humans who
+legitimately own them. The rev.3 rule routes on authority class:
+
+- **agent session** (the user holds `EWCP Write` — the only
+  write-capable non-human principal post-split, §4.2): every write on
+  a governed doctype needs a valid token, stamps or not. An agent
+  forging stamps still dies at signature — the stamps buy it nothing.
+- **non-agent session on a stamped doc** → the §3.6 human-override
+  lane: stamp-immutability enforced, business fields editable, an
+  audit event emitted. Humans never need a bearer they cannot
+  possess.
+- **non-agent + unstamped** → hook exits; ordinary ERP use stays
+  ordinary (K7).
 
 Every raise is `EWCPBridgeError`-family (`errors.py:19-94` —
 `http_status_code` 403, stable `errcode`), message fixed per failure
-class so the matrix is assertable byte-for-byte. New errcodes this
-revision adds: `ewcp_write_doc_mismatch` (§1.3 check 1),
+class so the matrix is assertable byte-for-byte. Errcodes added
+across rev.2+rev.3: `ewcp_write_doc_mismatch` (§1.3 check 1),
 `ewcp_write_site_mismatch`, `ewcp_write_tenant_mismatch` (§1.4),
-`ewcp_write_registry_unavailable` (§2.3).
+`ewcp_write_registry_unavailable` (§2.3),
+`ewcp_write_field_policy` (§1.5 restricted-field deny),
+`ewcp_write_stamp_forbidden` (§3.6 stamp-immutability on the
+override lane).
 
 ### 2.3 Exactly-one consumption point (B3)
 
@@ -356,12 +504,31 @@ consumption point:
   (§1.3 check 1) — for the cheap early deny and the audit event; it
   performs **no registry write**. A doc that passes `before_insert`
   still owes the atomic consume+write inside `validate`.
-- **Same-txn re-entry guard:** after a successful verify+consume the
-  hook sets `doc.flags.ewcp_token_consumed = sha256(token)`; a second
-  `validate` on the same doc object in the same txn (e.g. a save inside
-  a doc-method after insert) short-circuits when the flag matches the
-  presented token. The flag is in-memory only — cross-request
-  deduplication is exclusively the registry's job.
+- **Same-txn re-entry — digest re-verified, never flag-skipped
+  (rev.3 defect B):** after a successful verify+consume the hook sets
+  `doc.flags.ewcp_token_consumed = sha256(token)`. A second
+  `validate` on the same doc object in the same txn (a `doc.save()`
+  inside a doc-method after `insert`) re-enters with the flag set.
+  Rev.2 short-circuited there — a mutation between the consume and
+  the re-entry would land unverified. Rev.3: a flag match dedupes
+  **consumption only**; the hook still re-runs verification against
+  the presented token — re-parse claims, re-check claim↔stamp
+  binding, **recompute `erp_doc_hash_v1(doc)` ==
+  `claim.erp_doc_hash`** (the ORIGINAL approved business digest), and
+  re-check `RESTRICTED_ABSENT` emptiness (§1.5). A doc mutated
+  post-consume → `ewcp_write_doc_mismatch` / `ewcp_write_field_policy`,
+  and the raise rolls the whole request txn back — consumption row
+  included — so the token is left unconsumed and the kernel sees
+  `rejected`, never a silently-attested mutation. No false-positive:
+  `set_new_name` and server defaults touch only non-canonical fields
+  (§1.2 — every covered field is caller-explicit, so legit derivation
+  cannot move the digest). The flag is in-memory only — cross-request
+  deduplication stays exclusively the registry's job. Trust note:
+  `flags` sits in `RESERVED_KEYWORDS` (`base_document.py`), so
+  `update()`/`set()` skip it — neither the flag nor the
+  `doc.flags.ewcp_write_token` bearer can be injected over REST/RPC;
+  both are server-side markers set by in-process code only (§1.5,
+  §3.7.2).
 
 **Atomicity** is the request-txn boundary (`frappe/app.py:458-468`
 commit-on-UNSAFE + `:181-186` rollback-on-exception): consume `INSERT`
@@ -422,7 +589,14 @@ hmac64  = HMAC_SHA256(key[key_id], canonical_json(claims))
    defect log — fail-closed, never silently open).
 3. `expires_at <= now` → `ewcp_write_token_expired`.
 4. `hmac.compare_digest` recompute → mismatch → `ewcp_write_token_invalid`.
-5. Claim↔document binding (each failure has its own errcode):
+5. Claim↔document binding (each failure has its own errcode) — and,
+   first at `before_insert`, the §1.5 **field policy**: every
+   `RESTRICTED_ABSENT`/`RESTRICTED_DERIVED` field must be empty on the
+   transport-supplied doc → else `ewcp_write_field_policy` (403). On
+   `validate` re-check `RESTRICTED_ABSENT` stays empty
+   (post-derivation) — a server-defaulted money field denies the
+   write and names a deployment defect, not a forgery (§10 boot
+   assertions). Then:
    - `action` ∈ {`create` for `__islocal` insert, `update` for save on a
      persisted doc} → else `ewcp_write_token_mismatch`;
    - `doctype == doc.doctype`; `idempotency_key ==
@@ -442,13 +616,20 @@ hmac64  = HMAC_SHA256(key[key_id], canonical_json(claims))
      row was primed by a different bearer);
    - **`erp_doc_hash_v1(doc)` recompute == `claim.erp_doc_hash`** →
      else `ewcp_write_doc_mismatch` — the §0.4 hole's closure.
-6. Single-use (`validate` only, §2.3): `INSERT INTO
-   tabEWCP Write Guard Token (name=token_sha256, ...)`
+6. Single-use (`validate` only, §2.3): first check
+   `doc.flags.ewcp_token_consumed == sha256(token)` — on match, the
+   registry `INSERT` is SKIPPED (already consumed in this txn; the
+   flag is only the same-txn dedup marker, §2.3). Otherwise
+   `INSERT INTO tabEWCP Write Guard Token (name=token_sha256, ...)`
    inside the request txn. `UniqueValidationError`/
    `DuplicateEntryError` → `ewcp_write_token_consumed` (403).
    Registry insert raising `DoesNotExist`/schema errors (registry
    DocType missing) → `ewcp_write_registry_unavailable` (403) —
    fail-closed on missing infrastructure, §10 lists the boot check.
+   Re-entry note (rev.3): the flag routes around the INSERT only —
+   steps 1–5 (signature, binding, digest recompute, field policy)
+   ALWAYS re-run, so a same-txn post-consume mutation denies, never
+   rides the flag.
 
 ### 2.6 Option B detail — fallback verify endpoint
 
@@ -600,37 +781,79 @@ unique PK is the serialization point — §2.3).
    write setting it is itself a guarded write for the agent role (§6
    row G34).
 
-### 3.6 Post-seal attestation semantics — human edits vs governed changes (B4)
+### 3.6 Post-seal attestation + the audited human-override lane (rev.3 defects C, D)
 
 The sealed manifest's `evidence_join` attests the **observed row at
 dispatch time** (`spec.py:131-199` joins `write.observed` — never the
-proposal's expected values). It must never silently attest content that
-changed afterwards. v1 semantics:
+proposal's expected values). Two facts then govern everything below:
+the seal is **immutable** (point-in-time, HMAC'd —
+`evidence.py:58-140`; nothing post-seal appends, mutates, or
+reseals), and post-seal state is **observed, not attested** — a
+separate evidence surface, never folded into the manifest's verdict.
 
-- **As-of-seal attestation.** The manifest attests "the row at
-  seal-time carried these anchors + this content". It is a point-in-
-  time record, like the seal itself (`evidence.py:58-140`).
-- **Permitted ordinary ops (outside the guard).** A human/operator
-  principal without `EWCP Write` and without `ewcp_*` stamps editing
-  the PO — desk edit by Administrator (on G1′ effectively the only
-  writer, see §4.3 note), `bench console`, stock human flows — is
-  legal ERP use: the hook skips it (§2.2 role test). It is also
-  **unsealed** — by definition outside the governed boundary (§0.3).
-- **Changes requiring NEW governed authorization.** Any write under
-  the agent boundary to an EWCP-created PO — a new `action=update`
-  token bound to `docname` + a NEW `erp_doc_hash` + a NEW
-  `payload_hash` covering the new proposal. In v1 no update verb
-  exists, so every such write is denied outright (§6 G3–G5); the
-  token schema already carries `docname` for the future verb.
-- **Drift detection (detect, not prevent — V1 posture).** An evidence
-  export / verify-time probe re-reads the row and compares the
-  §1.1 canonical set + `docstatus` + `modified` against the sealed
-  `observed`. A drifted row → verdict `post_seal_mutation` on the
-  probe — surfaced as a flag, never folded into "still verified".
-  Kernel-side this lands as an additional `StateCheck` detail on the
-  read-back path (impl task; `spec.py` `evidence_join` may
-  additionally assert `write.observed.ewcp_write_token_id` non-empty
-  so the seal proves the row landed under a minted token).
+**The human-override lane** (`_enforce_human_override`, called from
+§2.2 for `stamped AND non-agent`):
+
+- **Who:** any session user holding PO write DocPerm WITHOUT the
+  `EWCP Write` role — post-split exactly the human set: the only
+  write-capable non-human principal is `ewcp-write@` and it always
+  carries the role (§4.2). Deployment rules: `EWCP Write` is never
+  granted to a human user; a second write-capable API principal is
+  never added without re-opening this lane's model (§11 checklist,
+  §10 assumption).
+- **What is allowed:** business-field edits — the legitimate case
+  (humans fix and operate POs). What is forbidden: any `ewcp_*`
+  stamp mutation. On save, every stamp field must equal its DB-stored
+  value (`doc.get_doc_before_save()` compare); on insert, every stamp
+  field must be empty — humans never mint governance stamps, the
+  bridge lane writes them under token authority only. Violation →
+  `ewcp_write_stamp_forbidden` (403). Docstatus transitions remain
+  bound by DocPerm (`submit/cancel/amend = 0` on the custom map).
+- **Audit event:** every allowed human write on a stamped doc emits
+  one row in **`EWCP Write Guard Event`** (new append-only DocType,
+  System-Manager read, inserted with `ignore_permissions` like the
+  registry): `{event="human_override", doctype, docname, actor,
+  changed_fields, before_hash, after_hash, ts}` — `changed_fields` is
+  the field-name set from the before-save compare; `before_hash`/
+  `after_hash` are the §1.1 canonical projection of the stored doc
+  before/after — field names + digests only, never raw values (PII
+  posture, §3.5.2). Frappe's `Version` row captures the field-level
+  diff as usual; this event is the guard's own attestation that the
+  write was a non-governed, attributed human override.
+- **Attestation boundary:** a human edit is NEVER silently attested
+  by the original seal. The seal binds `write.observed` at dispatch
+  and stays byte-identical forever; the edit is *attributed drift* —
+  the drift probe flags it, the override event names who did it. A
+  governed change to the same fields still requires a NEW
+  `action=update` token bound to `docname` + a new `erp_doc_hash` —
+  in v1 no update verb exists, so agent-side mutation stays denied
+  outright (§6 G3–G5; the claim already carries `docname` for the
+  future verb).
+
+**Drift detection is a separate observable — never part of the seal
+(rev.3 defect D).** A post-seal re-read compares the stored row's
+§1.1 canonical set + `RESTRICTED_ABSENT` set + `docstatus` +
+`modified` against the sealed `write.observed`; divergence → verdict
+`post_seal_mutation` on the probe — a NEW evidence item that joins
+the freshest `human_override` event when one exists. Unattributed
+drift (no override event, content moved anyway) means a write landed
+outside every audited lane — that is a defect signal, not a routine
+flag. This is the same read-through freshness posture the kernel
+already uses on the run-status surface (`list_run_statuses`
+`last_event_at` + `GET /workruns/{id}` reconcile —
+`persistence.py:833-877`, `app.py:2509-2533`): consumers read live
+state, the seal never re-proves it. **Naming delta:** the review
+cross-referenced `docs/program/WORKRUN_FRESHNESS.md` — that file does
+not exist in this repo; the freshness contract lives in the code
+paths cited. If a WORKRUN_FRESHNESS doc is written later, it should
+state this same rule.
+
+**How it is tested** (§6 G57–G59): non-agent save on a stamped PO →
+200 + `EWCP Write Guard Event` row + probe flags
+`post_seal_mutation` attributed to that event; stamp-field edit by
+the same user → 403 `ewcp_write_stamp_forbidden`; sealed manifest
+bytes asserted identical before/after (immutability — the seal
+neither covers nor denies the edit; it was never meant to).
 
 ### 3.7 Required hardening preconditions (impl ticket list)
 
@@ -660,6 +883,26 @@ changed afterwards. v1 semantics:
    `EWCP Write Guard Token` DocType present (§2.5.6) — and a
    `fixtures.install` assertion that the registry + fields exist
    (self-healing, `fixtures.py:146-152`).
+6. **Bearer channel** — `_build_doc` sets
+   `doc.flags.ewcp_write_token = payload["write_token"]` before
+   `doc.insert()` (in-process only; `flags` is non-injectable —
+   `RESERVED_KEYWORDS`). The hook reads it and nothing else; it is
+   absent on every generic-transport write, which is exactly why
+   those writes deny at step 1–4 rather than reach the field policy
+   first (§1.5).
+7. **Field-policy tables** — `RESTRICTED_ABSENT` /
+   `RESTRICTED_DERIVED` shipped as code constants per governed
+   doctype (§1.5 lists); the hook's `check_field_policy(doc)` runs at
+   `before_insert` and re-runs `RESTRICTED_ABSENT` inside `validate`
+   and on re-entry.
+8. **`EWCP Write Guard Event` DocType** (audit events — §3.6) +
+   deployment boot assertions: no `Purchase Taxes and Charges`
+   template / Buying-Settings default that auto-populates
+   `RESTRICTED_ABSENT` fields on governed companies (or legit writes
+   deny at the `validate` recheck), and the write principal holds
+   zero grants on derivation master data (Item, UOM Conversion, Price
+   List, Pricing Rule, Buying Settings — already true post-split,
+   §4.2).
 
 ## 4. Least-privilege principals (B2)
 
@@ -803,7 +1046,7 @@ minimum surface that preserves A4a reads without a single write lane.
 |---|---|---|
 | **S1 kernel mint (inert)** | `write_token.py` + mint inside `execute_governed_write` + `payload["write_token"]` on the wire. Harmless: the deployed bridge ignores+logs unknown keys (`write.py:59-84`); nothing ERP-side consumes it. | kernel deploy green; dispatch attempts still `created` |
 | **S2 bridge token handling** | `write.py` schema admits `write_token` (required after flag date), computes `sha256` → `doc.ewcp_write_token_id`; fixtures add the stamp field + registry DocType. No guard yet — writes still work because the guard isn't subscribed. | bridge green; stamped POs carry `ewcp_write_token_id` |
-| **S3 guard + registry in AUDIT mode** | `hooks.py` registers `doc_events`; `frappe.conf.ewcp_write_guard="audit"`: hook runs the FULL §2.5 verify + registry *lookup* (no insert) and LOGS `would_allow|would_deny` + reason on the synthetic G1′ lane. | audit log shows `would_allow` on every legit dispatch AND expected `would_deny` on probes — **audit mode is measurement, not remediation** |
+| **S3 guard + registry in AUDIT mode** | `hooks.py` registers `doc_events`; `frappe.conf.ewcp_write_guard="audit"`: hook runs the FULL §2.5 verify + §1.5 field policy + §3.6 override lane + registry *lookup* (no insert) and LOGS `would_allow|would_deny` + reason on the synthetic G1′ lane. | audit log shows `would_allow` on every legit dispatch AND expected `would_deny` on probes — **audit mode is measurement, not remediation** |
 | **S4 auth/deny tests** | §6 matrix executed against audit-mode hook on G1′: every deny row's verdict logged, legit-lane rows confirmed non-disruptive. | matrix verdicts match expected per row |
 | **S5 enforce mode ON** | `ewcp_write_guard="enforce"` — hook raises + consumes. | §6 matrix re-run: deny rows now return the specified 403s |
 | **S6 full matrix rerun + evidence capture** | complete §6 matrix on enforce mode; request+response per row → `docs/program/evidence/` (convention of `A7A_ISOLATION_MATRIX.md`). | all rows at their specified expected result |
@@ -887,8 +1130,15 @@ this doc.
 | G49 | SI/PI/JE/PE create by `ewcp-write@` **post-split** | **403 — no create perm** | §4.2: `EWCP Write` grants nothing outside PO | RUNTIME_E2E after §4.5.3 |
 | G50 | SI/PI/JE/PE **submit** attempt by `ewcp-write@` post-split | **403** | same — and `submit` needs create+write first | RUNTIME_E2E |
 | G51 | SI/PI/JE/PE/other write by `ewcp-read@` | **403 — zero write grants** | `Auditor`+`EWCP Read` carry no write-class ptype (§4.1 audit) | RUNTIME_E2E |
-| G52 | human operator post-seal desk edit on sealed PO (Administrator) | **lands (boundary §0.3); drift probe flags `post_seal_mutation` — never silently attested** | as-of-seal semantics + re-lookup comparison (§3.6) | RUNTIME_E2E + impl probe |
+| G52 | human operator post-seal desk edit on sealed PO (Administrator) | **lands via the §3.6 override lane; drift probe flags `post_seal_mutation` — never silently attested** | stamp-immutability + `EWCP Write Guard Event` + re-lookup comparison (§3.6) | RUNTIME_E2E + impl probe |
 | G53 | agent writes PO via `frappe.db.set_value` inside a whitelisted stock method | **outside hook layer — §0.3 boundary** | impl audit grep over pinned tree (§10); row stays flagged until audit completes | BLOCKED on §10 audit |
+| **Rev.3 rows** | | | | |
+| G54 | valid token + transport sets `taxes` child row, `taxes_and_charges` link, `additional_discount_percentage` or `payment_terms_template` | **403 `ewcp_write_field_policy`** | `before_insert` `RESTRICTED_ABSENT` check — excluded-field tampering dies before any hashing (§1.5) | UNIT + RUNTIME_E2E |
+| G55 | valid token + transport sets item-level `conversion_factor=100`, `margin_rate_or_amount`, `expense_account`, `item_tax_rate` | **403 `ewcp_write_field_policy`** | same check on `Purchase Order Item` fields (§1.5) | UNIT + RUNTIME_E2E |
+| G56 | valid token; `insert` verifies+consumes, then same-txn `doc.save()` mutates covered `qty`/`rate`/`supplier` | **403 `ewcp_write_doc_mismatch`; whole txn incl. the consumption row rolls back** | §2.3/§2.5.6 re-entry re-verifies the ORIGINAL `erp_doc_hash` — the flag dedupes consumption only | UNIT |
+| G57 | Administrator (no `EWCP Write`) PUT/Desk-save on stamped PO — business fields only | **200; one `EWCP Write Guard Event` row emitted (actor + changed fields + before/after digests)** | §3.6 override lane — human edit is audited, not denied | UNIT + RUNTIME_E2E |
+| G58 | Administrator PUT on stamped PO touching `ewcp_idempotency_key`/`ewcp_payload_hash`/`ewcp_write_token_id` | **403 `ewcp_write_stamp_forbidden`** | stamp-immutability under the override lane (§3.6) | UNIT + RUNTIME_E2E |
+| G59 | post-G57 evidence re-read of the sealed PO | **sealed manifest bytes identical; probe verdict `post_seal_mutation` attributed to the G57 override event** | as-of-seal attestation + drift as separate observable (§3.6) — the seal never reseals | UNIT + RUNTIME_E2E |
 | ►K1 | bridge `create_draft_po` with kernel-minted `write_token` | **200 — PO created, draft; registry row committed** | hook verifies + consumes in same txn (P1 preserved) | RUNTIME_E2E |
 | ►K2 | replay of same `idempotency_key` after success | **200 `replayed:true`** | pre-check returns stored row before any insert (`write.py:335-339`) — hook never sees it (P2 preserved) | RUNTIME_E2E |
 | ►K3 | kernel reconcile attempt-2 after transport timeout, first txn rolled back | **200** | consumption row rolled back with attempt-1 → token still unconsumed (§2.3 table) | RUNTIME_E2E |
@@ -922,6 +1172,9 @@ the lane. Neither substitutes for the other.
 | I8 | Writes outside the stated boundary stay ungoverned by design — documented, not silently missed | §0.3 + §9 |
 | I9 | Least-privilege: the write principal holds exactly one write-capable grant; the read principal holds zero | §4 |
 | I10 | Ordinary ERP use is unimpeded; post-seal mutation is detected drift, never silently attested | §3.6 |
+| I11 | A token attests exactly one document: covered fields equal the approved digest AND restricted fields carry no caller-set values — there is no unhashed business field a bearer can authorize | §1.5 field policy |
+| I12 | The consumed-flag dedupes consumption only; same-txn re-entry re-verifies the original digest — nothing inside a transaction can mutate after approval | §2.3/§2.5.6 |
+| I13 | Every write on a stamped doc carries an authority class — token (agent) or audited human override (non-agent); stamps are immutable for humans, and no lane silently attests a post-seal edit | §2.2/§3.6 |
 
 ## 8. What stays unchanged
 
@@ -934,7 +1187,7 @@ the lane. Neither substitutes for the other.
 | Audit stamps | `ewcp_idempotency_key` unique anchor + payload_hash/requester/approved_by/workrun_id — evidence join; `ewcp_write_token_id` adds the consumed-token correlation | `fixtures.py:26-77`, `idempotency.py:27-32`, `spec.py:131-199` (`evidence_join` incl. `obs_wid == stamped_wid`) |
 | Kernel approval gate | `verify_executable` semantics untouched — token mints *after* it | `proposed_action.py:489-555`, `app.py:3248` |
 | Exactly-once reconcile | `lookup`-before-retry, `unknown` label, `defect` on missing anchors | `write_dispatch.py:325-469`, `spec.py:70-95` |
-| Seal machinery | manifest HMAC under `EWCP_SEAL_KEY` — the token reuses the precedent, doesn't alter it | `evidence.py:58-140` |
+| Seal machinery | manifest HMAC under `EWCP_SEAL_KEY` — the token reuses the precedent, doesn't alter it. Post-seal the manifest is byte-immutable: human edits never reseal, never get attested — drift is a separate observable (§3.6) | `evidence.py:58-140` |
 | `external_write` admission | `EWCP_EXTERNAL_WRITE_ALLOWLIST` founder gate — stays empty through S5 | `outcome.py:68-77`, `app.py:450-456,:535-537` |
 
 ## 9. Residual risks (explicit)
@@ -956,8 +1209,25 @@ the lane. Neither substitutes for the other.
   failure class to watch.
 - **Token theft in-flight** — bounded to DoS-on-that-write (§3.5.3);
   not an impersonation risk because claims bind content+site+tenant.
-- **Post-seal human edits** — detection only in v1 (§3.6); prevention
-  would need UP tightening or workflow gates — listed, not decided.
+- **Post-seal human edits** — detected AND attributed in v1 via the
+  §3.6 override lane (audit event per edit + `post_seal_mutation`
+  probe verdict); prevention would need UP tightening or workflow
+  gates — listed, not decided.
+- **Derivation-integrity (§1.5 `RESTRICTED_DERIVED`)** — the derived
+  class trusts that each listed field's server-side derivation reads
+  only bound inputs + master data the agent cannot write (post-split
+  the write principal holds zero grants on Item/UOM Conversion/Price
+  List/Pricing Rule/Buying Settings — §4.2). An attacker with
+  master-data write access (e.g. a human principal editing Item
+  defaults) could move a derived value without touching the doc —
+  ordinary ERP territory, visible to the drift probe as unattributed
+  drift. The §10 audit pins each derivation at impl; any field that
+  consumes an unbound caller input moves to `RESTRICTED_ABSENT`.
+- **Human-override trust shape** — the lane trusts every non-`EWCP
+  Write` write-capable principal to be a human (§3.6). Granting the
+  role to a service account, or adding a second non-human write
+  principal, re-opens an unaudited lane — deployment rules in §3.6 /
+  §11, not enforced by the guard.
 - **Fallback mode (§2.6)** adds kernel availability as a write-path
   dependency — only if shared-secret provisioning is rejected.
 - **Audit mode is not remediation** — explicitly per B5; S6 evidence
@@ -994,6 +1264,26 @@ the lane. Neither substitutes for the other.
   expected for the keyring (`ewcp_write_token_keys`) — impl-verified
   (`site_config` accepts JSON; the precedent is `EWCP_TENANT_KEYS`'s
   comma/JSON forms at `app.py:436-439` kernel-side, not site-side).
+- `doc.flags` non-injectability — VERIFIED at the pinned tree:
+  `flags` sits in `RESERVED_KEYWORDS` (`base_document.py`), so
+  `doc.update()`/`doc.set()` skip it — neither
+  `doc.flags.ewcp_write_token` (the bearer channel, §3.7.6) nor
+  `doc.flags.ewcp_token_consumed` (§2.3) can be set over REST/RPC.
+  Both are trustworthy server-side markers; neither is authority.
+- **Derivation-integrity pin (§1.5 `RESTRICTED_DERIVED`)** — at impl,
+  each derived-class field's ERPNext fill site must be located and
+  confirmed to read only bound inputs + agent-unwritable master data
+  (e.g. `conversion_factor` ← UOM Conversion keyed by
+  `item_code`+`uom`; `expense_account`/`cost_center` ← Item/Company
+  defaults; `price_list_rate`/`plc_conversion_rate` ← the bound
+  `buying_price_list` constant). Any field found to consume an
+  unbound caller input moves to `RESTRICTED_ABSENT`.
+- **No auto-fill into `RESTRICTED_ABSENT`** — a Buying Settings /
+  `Purchase Taxes and Charges` template default that populates
+  `taxes` (or any other restricted-absent field) during `validate`
+  would deny EVERY legit write at the §1.5 recheck. The boot
+  assertion (§3.7.8) must prove no such default exists on governed
+  companies — or the deployment config is fixed before S5.
 
 ## 11. Founder decision checklist
 
@@ -1024,3 +1314,17 @@ the lane. Neither substitutes for the other.
 9. **Post-seal drift semantics** — as-of-seal attestation +
    detect-only probe in v1 (§3.6); decide if prevention is ever
    required later.
+10. **Field-policy lists (rev.3)** — approve the `RESTRICTED_ABSENT` /
+    `RESTRICTED_DERIVED` field sets per §1.5 (enumerated on the pinned
+    PO/PO-Item schemas). Approving means accepting the §10 pins:
+    derivation reads bound inputs only, and no auto-fill default may
+    populate a restricted-absent field on governed companies.
+11. **Human-override lane (rev.3)** — approve the §3.6 authority
+    split: non-`EWCP Write` principals with PO DocPerm are trusted as
+    humans (stamp-immutable, audit-evented, drift-flagged — not
+    denied). Deployment rules it depends on: never grant `EWCP Write`
+    to a human user, never add a second write-capable non-human
+    principal without re-reviewing this lane.
+12. **New audit object (rev.3)** — `EWCP Write Guard Event` DocType
+    (append-only, System-Manager read) joining human overrides to
+    drift probes (§3.6).
