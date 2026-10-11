@@ -382,6 +382,7 @@ class TestSpendView:
         assert spend["tokens"] == 15
         assert spend["usd"] == 0.0
         assert spend["calls"] == 1
+        assert spend["coverage"] == "metered"
         assert "cap_usd" not in spend
 
     def test_spend_block_shows_cap_when_governed(
@@ -394,6 +395,10 @@ class TestSpendView:
         # under a virtual key, and the run's $ cap is visible
         assert spend["tokens"] == 0
         assert spend["calls"] == 0
+        # N08: an all-zero block must not read as 'free' — an empty
+        # ledger cannot distinguish 'no calls' from 'calls that
+        # bypassed metering', so coverage is flagged unmetered
+        assert spend["coverage"] == "unmetered"
         assert spend["cap_usd"] > 0
         # and the turn was keyed — the port got the run's virtual key
         assert port.calls[0]["virtual_key"]

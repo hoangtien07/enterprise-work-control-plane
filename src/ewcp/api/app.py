@@ -1125,12 +1125,17 @@ def create_app(
 
     def _spend_view(run) -> dict:
         """Ledger-derived spend for the run view — $ is the invariant-7
-        surface (tokens counted, usd priced, calls = ledger rows)."""
+        surface (tokens counted, usd priced, calls = ledger rows).
+        `coverage` flags what the ledger proves: "metered" once any
+        call was recorded, "unmetered" when it is empty — an all-zero
+        block cannot distinguish 'no calls' from 'calls that bypassed
+        metering', so it must not read as free."""
         ledger = store.load_ledger(run.workrun_id)
         out = {
             "tokens": sum(e.tokens for e in ledger),
             "usd": float(sum(e.usd for e in ledger)),
             "calls": len(ledger),
+            "coverage": "metered" if ledger else "unmetered",
         }
         if foundation_broker is not None:
             out["cap_usd"] = float(foundation_broker.cap_usd)
