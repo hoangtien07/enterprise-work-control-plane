@@ -1158,6 +1158,56 @@ governed*. They compose: removing the Custom DocPerm breaks the
 bridge itself (it needs `create+write`); removing the guard re-opens
 the lane. Neither substitutes for the other.
 
+### 6.1 RUNTIME_E2E evidence — G1′ enforce-mode run (2026-10-11)
+
+Live run on the disposable G1′ stack (`ewcp-dev.localhost`,
+`ewcp_write_guard=enforce` in site_config, keyring `g1k1`, site
+`g1prime-ewcp-dev`, tenant `tenant-a`), app head `d716d2e` (the council
+P0-repair head). Principals: `ewcp-write@ewcp.dev` (EWCP Write),
+`ewcp-read@ewcp.dev` (Auditor + read grants), Administrator for the
+override lane. Tokens minted out-of-band per §1/§3 spec rev.3 (canonical
+JSON + HMAC-SHA256 over the `ewcp_write_guard_key` site key — the same
+shape kernel PR #150 mints). All test rows deleted afterwards; guard
+restored to `audit`. Verdicts are observed HTTP status + `exc_type`
+class + DB row counts only — no inferred PASS.
+
+| Sc | Row(s) covered | Observed | Verdict |
+|---|---|---|---|
+| 1 | ►K1, G45 | `POST /api/resource/Purchase Order` w/ valid token → **200**, draft `PUR-ORD-2026-00001` stamped; registry `+1` row | PASS |
+| 2 | G45 | Registry committed exactly 1 row per committed write — final count 5 rows for the 5 landed writes; denied writes added 0 | PASS |
+| 3 | G15 | Replay of a consumed token (after deleting its PO) → **403 `GuardTokenConsumed`** — registry row survives doc deletion | PASS |
+| 4 | ►K3 | In-txn probe: consume + PO insert then throw → rollback leaves registry **without** the token row and no PO; retry same token → **200** `PUR-ORD-2026-00002` | PASS |
+| 5 | G44 | Two concurrent identical-token writes → `{200, 500 QueryDeadlockError}`, exactly one PO + one registry row. **Caveat:** loser died on InnoDB contention in `tabContact` (shared-supplier contact upsert) *upstream* of the guard — the unique-PK consume serialization was not the denying mechanism here. Outcome correct; guard-side race isolation not demonstrated | PASS w/ caveat |
+| 6 | G54, G55 | Forged restricted fields → **403 `GuardFieldPolicy`** (`ewcp_write_field_policy`) on `taxes`, `discount_amount`, `items[].conversion_factor`, `items[].cost_center`. One control attempt died earlier on `LinkValidationError` (fixture missing account head — unrelated layer) | PASS |
+| 7 | G56, G46, §2.5.6 | Same-txn insert→consume→mutated `save()` → **403** + full rollback (PO gone, token row gone). Observed errcode `ewcp_write_token_mismatch` ("action 'create' != doc action 'update'") — the action-binding gate fires before `erp_doc_hash` recompute; deny+rollback semantics hold, errcode path differs from G56's expected `doc_mismatch`. Cross-request control: update-token unmutated save → **200**; mutated → **403 `GuardDocMismatch`** | PASS (errcode-path note) |
+| 8 | G49 | `ewcp-write@` on Sales Invoice without token → **403 `PermissionError`** via REST and `frappe.client.insert` — post-split DocPerm denies before the hook (design order) | PASS |
+| 9 | G51, ►K5 | Read principal: PO/SI/Company list reads **200**; all writes **403**; bridge call without token **403 `permission_denied`**. Doc-level `GET` on a PO record still 403 — strict User-Permission link coverage (every link field needs a UP grant); fixture limitation, not a guard defect | PASS |
+| 10 | G57, G58 | Administrator PUT business field → **200** + `EWCP Write Guard Event` (`human_override`, actor, changed_fields, before/after digests); rate change emitted `post_seal_mutation=1` with differing digests. PUT on `ewcp_*` stamp → **403 `ewcp_write_stamp_forbidden`** | PASS |
+| 11 | G59 | Post-seal drift observable emitted **without** mutating the doc's `ewcp_*` stamps/payload_hash; registry count unchanged | PASS |
+| 12 | G1–G6, G8–G11, G21–G22, G26–G27 | Generic REST PO create (the N07 bypass) → **403 `GuardTokenInvalid`** — fail-closed; forged-stamps POST, PUT, `client.insert`, `client.set_value`, `savedocs` (after a serialization-retry artifact), bridge no-token/bad-token/tampered-claims → all **403 `GuardTokenInvalid`**; bridge forged content → **403 `GuardDocMismatch`**; `client.submit`/DELETE → **403 `PermissionError`** (DocPerm). **Rename → 500 `TypeError`** — see D1 | PASS except rename |
+| 13 | G13–G14, G29, G42–G43, G48 | Expired → `GuardTokenExpired`; unknown `key_id` → `GuardTokenInvalid`; wrong site → `GuardSiteMismatch`; wrong tenant → `GuardTenantMismatch`; idempotency-key swap → `GuardTokenMismatch` | PASS (extra battery) |
+
+**Defects found (real, fail-closed held):**
+
+- **D1 — `before_rename` hook signature bug.** `deny_rename(doc, method=None)`
+  accepts 1–2 positional args; Frappe's rename path invokes it with 5 →
+  `TypeError: deny_rename() takes from 1 to 2 positional arguments but 5
+  were given` → HTTP 500. The rename still dies (txn abort → rename never
+  lands — fail-closed holds), but with the wrong class/errcode instead of
+  a clean `GuardRenameDenied` 403. **In audit mode the same TypeError would
+  wrongly block renames** — the crash happens at hook invocation, before
+  any mode check. Fix: signature `def deny_rename(doc, *args)` (or
+  `(doc, old, new, merge=False)` matching the call).
+- **D2 — S5 race caveat (observation, not a defect).** Same-supplier
+  concurrent writes contend on `tabContact`; the losing txn can die on
+  `QueryDeadlockError` before reaching the consume check. Exactly-one
+  commit is still guaranteed end-to-end.
+- **D3 — fixture note.** `savedocs` first attempt returned 417
+  `FrappeTypeError` (payload serialization in the test client) — retried
+  with a complete doc → `GuardTokenInvalid` as designed. Read-principal
+  doc-level GETs need per-link User Permissions under strict UP
+  (`apply_to_all_doctypes`) — list-level reads pass.
+
 ## 7. Security invariants
 
 | # | Invariant | Enforced by |
