@@ -1,14 +1,15 @@
-"""Kernel-side write-token mint — inert plumbing for the ERP write guard.
+"""Kernel-side write-token mint — the ERP write guard's mint half.
 
 Design: ``docs/program/ERP_WRITE_GUARD_DESIGN.md`` (PR #148) §1–§3.
 
-Stage S1 of the §5 rollout: this module is the MINT side only. It is NOT
-called by ``execute_governed_write``, not exposed on any endpoint, and
-nothing imports it from live paths yet — the only caller-facing seam is
-``mint_write_token``, gated behind an explicit ``allow_mint`` flag that
-defaults OFF. Wiring it into the approved-execution seam (inside
-``execute_governed_write``, after ``verify_executable``) is a later,
-founder-gated change.
+Stage S1 of the §5 rollout, activation-prep lane: ``mint_write_token``
+stays gated behind an explicit ``allow_mint`` grant, and the only
+live caller is the ``EWCP_WRITE_GUARD_ENABLED`` path inside
+``execute_governed_write`` — wired in AFTER ``verify_executable``
+re-proves the approval binding, never a public mint surface (§3.1).
+The flag defaults OFF and the OFF path is byte-identical to the
+pre-guard contract; ERP-side enforcement is still disabled until the
+founder arms S5 per the §5 rollout.
 
 Token + claims wire shape (§2.5)::
 
@@ -41,6 +42,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
+import os
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal
@@ -55,12 +58,21 @@ TOKEN_VERSION = "v1"
 # Cap of pa.expires_at always applies.
 WRITE_TOKEN_TTL_S = 300
 
-# Deploy env names (§3.4/§3.5) — declared here so the later wiring and
-# the deploy templates reference one source of truth.
+# Deploy env names (§3.4/§3.5) — declared here so the wiring and the
+# deploy templates reference one source of truth.
+ENV_GUARD_ENABLED = "EWCP_WRITE_GUARD_ENABLED"
+ENV_TOKEN_KEYS = "EWCP_WRITE_TOKEN_KEYS"
 ENV_TOKEN_SECRET = "EWCP_ERP_WRITE_TOKEN_SECRET"
 ENV_TOKEN_KEY_ID = "EWCP_ERP_WRITE_TOKEN_KEY_ID"
 ENV_TOKEN_TTL_S = "EWCP_WRITE_TOKEN_TTL_S"
 ENV_SITE_ID = "EWCP_ERP_SITE_ID"
+
+# Bridge method → §2.5 token verb. v1 admits only ``create_draft_po``
+# → ``create`` (``update`` stays reserved); a method outside the map
+# fails closed at flag resolution.
+METHOD_TO_TOKEN_ACTION = {"create_draft_po": "create"}
+
+_FLAG_TRUTHY = {"1", "true", "yes", "on"}
 
 _TOKEN_PARTS = 5
 _HEX64 = frozenset("0123456789abcdef")
@@ -450,3 +462,220 @@ class InMemoryTokenRegistry:
         if token_sha256 in self._consumed:
             raise WriteTokenConsumed(token_sha256)
         self._consumed[token_sha256] = dict(claims)
+
+
+# --- flag-gated dispatch wiring (S5 activation prep) ---------------------
+
+
+@dataclass(frozen=True)
+class WriteGuardContext:
+    """Per-dispatch write-guard inputs — presence IS the flag.
+
+    Built only when ``EWCP_WRITE_GUARD_ENABLED`` resolves truthy
+    (:func:`write_guard_from_env`); the endpoint supplies the
+    kernel-authoritative ``workrun_id`` and the approval ``decision``
+    row it already re-verified. ``keyring`` is DEV/TEST material from
+    env plumbing (``EWCP_WRITE_TOKEN_KEYS`` or the single-secret env
+    pair) — production keys come from the deploy secret store at
+    activation time and are never committed or logged (§3.5).
+    """
+
+    keyring: Mapping[str, str]
+    key_id: str
+    ttl_s: int
+    site_id: str
+    workrun_id: str
+    action: str
+    doctype: str
+    docname: str
+    decision: Any
+
+
+def _guard_unconfigured(what: str) -> WriteTokenError:
+    return WriteTokenError(
+        "ewcp_write_guard_unconfigured",
+        f"write guard enabled but {what} — fail closed (§2.5.2)",
+    )
+
+
+def _is_hex(value: str) -> bool:
+    try:
+        bytes.fromhex(value)
+    except ValueError:
+        return False
+    return bool(value)
+
+
+def _load_keyring(env: Mapping[str, str]) -> dict[str, str]:
+    """The synthetic keyring source — ``EWCP_WRITE_TOKEN_KEYS`` as a
+    JSON ``{key_id: hex-secret}`` map, or the single-key
+    ``EWCP_ERP_WRITE_TOKEN_SECRET`` + ``EWCP_ERP_WRITE_TOKEN_KEY_ID``
+    pair (design §3.5). Dev/test only: real key material arrives from
+    the deploy secret store at activation. Key VALUES are never echoed
+    into errors — only key_ids and env names are."""
+    raw = (env.get(ENV_TOKEN_KEYS) or "").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise _guard_unconfigured(
+                f"{ENV_TOKEN_KEYS} is not valid JSON"
+            ) from exc
+        if not isinstance(data, dict) or not data:
+            raise _guard_unconfigured(
+                f"{ENV_TOKEN_KEYS} must be a non-empty "
+                "{key_id: hex-secret} map"
+            )
+        keyring: dict[str, str] = {}
+        for key_id, secret in data.items():
+            if (
+                not isinstance(key_id, str)
+                or not isinstance(secret, str)
+                or not _is_hex(secret)
+            ):
+                raise _guard_unconfigured(
+                    "keyring entries must be {key_id: hex-secret} "
+                    f"(bad entry {key_id!r})"
+                )
+            keyring[key_id] = secret
+        return keyring
+    secret = (env.get(ENV_TOKEN_SECRET) or "").strip()
+    key_id = (env.get(ENV_TOKEN_KEY_ID) or "").strip()
+    if secret and key_id:
+        if not _is_hex(secret):
+            raise _guard_unconfigured(
+                f"{ENV_TOKEN_SECRET} must be a hex secret"
+            )
+        return {key_id: secret}
+    raise _guard_unconfigured(
+        f"no write-token keyring (set {ENV_TOKEN_KEYS} or "
+        f"{ENV_TOKEN_SECRET}+{ENV_TOKEN_KEY_ID})"
+    )
+
+
+def write_guard_from_env(
+    environ: Mapping[str, str] | None = None,
+    *,
+    workrun_id: str,
+    decision: Any,
+    action: str | None,
+    doctype: str | None,
+    docname: str = "",
+) -> WriteGuardContext | None:
+    """Resolve the ``EWCP_WRITE_GUARD_ENABLED`` feature flag.
+
+    Flag OFF (unset / false-ish) → ``None`` and the dispatch path is
+    byte-identical to the unguarded contract. Flag ON → a
+    :class:`WriteGuardContext`; ANY missing or malformed input raises
+    ``ewcp_write_guard_unconfigured`` — a half-armed guard must never
+    degrade silently to unguarded writes (§2.5.2).
+
+    ``decision`` is the HumanDecision row the endpoint already ran
+    ``verify_executable`` against — the mint gate re-proves it, so a
+    caller that never passed the approval check cannot mint.
+    ``action``/``doctype`` are caller-resolved bindings
+    (``METHOD_TO_TOKEN_ACTION`` over ``pa["method"]``, the write
+    client's governed doctype); a missing value fails closed.
+    """
+    env = os.environ if environ is None else environ
+    raw = (env.get(ENV_GUARD_ENABLED) or "").strip().lower()
+    if raw not in _FLAG_TRUTHY:
+        return None
+    if decision is None:
+        raise _guard_unconfigured(
+            "no approval decision supplied — mint is approval-gated"
+        )
+    if action is None:
+        raise _guard_unconfigured(
+            "unmappable write method — no v1 token verb"
+        )
+    if doctype is None:
+        raise _guard_unconfigured(
+            "write client declares no governed doctype"
+        )
+    keyring = _load_keyring(env)
+    key_id = (env.get(ENV_TOKEN_KEY_ID) or "").strip()
+    if not key_id:
+        if len(keyring) == 1:
+            key_id = next(iter(keyring))
+        else:
+            raise _guard_unconfigured(
+                f"{ENV_TOKEN_KEY_ID} unset on a multi-key keyring"
+            )
+    if key_id not in keyring:
+        raise _guard_unconfigured(f"key_id {key_id!r} not in the keyring")
+    site_id = (env.get(ENV_SITE_ID) or "").strip()
+    if not site_id:
+        raise _guard_unconfigured(f"{ENV_SITE_ID} unset")
+    try:
+        ttl_s = int(
+            (env.get(ENV_TOKEN_TTL_S) or "").strip() or WRITE_TOKEN_TTL_S
+        )
+    except ValueError as exc:
+        raise _guard_unconfigured(
+            f"{ENV_TOKEN_TTL_S} is not an integer"
+        ) from exc
+    if ttl_s <= 0:
+        raise _guard_unconfigured(f"{ENV_TOKEN_TTL_S} must be positive")
+    return WriteGuardContext(
+        keyring=keyring,
+        key_id=key_id,
+        ttl_s=ttl_s,
+        site_id=site_id,
+        workrun_id=workrun_id,
+        action=action,
+        doctype=doctype,
+        docname=docname,
+        decision=decision,
+    )
+
+
+def mint_for_dispatch(
+    pa: Mapping[str, Any], guard: WriteGuardContext, *, now: float
+) -> MintedToken:
+    """The approval-gated mint inside the dispatch seam (§3.1).
+
+    Fail-closed, in order:
+
+    1. ``verify_executable`` re-proves the approval binding against the
+       REAL HumanDecision row — the embedded ``pa.decision`` subtree is
+       unhashed bookkeeping and is never trusted alone;
+    2. the hashed ``pa.source_refs.workrun_id`` must equal the run's
+       kernel id (§3.7.1) — a token may never attest a run it is not
+       stamped to;
+    3. ``mint_write_token`` runs with ``allow_mint=True`` — permitted
+       here only because the caller passed both proofs.
+
+    The claims carry ``idempotency_key`` (the workrun's dedupe key) +
+    ``workrun_id``, so a replayed dispatch presents an already-consumed
+    token → deny (§2.3/§3.3).
+    """
+    from .proposed_action import verify_executable
+
+    verify_executable(pa, guard.decision, now=now)
+    source_refs = pa.get("source_refs")
+    stamped_wid = (
+        source_refs.get("workrun_id")
+        if isinstance(source_refs, Mapping)
+        else None
+    )
+    if stamped_wid != guard.workrun_id:
+        raise WriteTokenError(
+            "ewcp_write_workrun_mismatch",
+            "proposed action is not stamped to this workrun — the token "
+            "would attest a run it does not name (§3.7.1)",
+        )
+    return mint_write_token(
+        pa,
+        workrun_id=guard.workrun_id,
+        action=guard.action,
+        doctype=guard.doctype,
+        docname=guard.docname,
+        keyring=guard.keyring,
+        key_id=guard.key_id,
+        ttl_s=guard.ttl_s,
+        now=now,
+        site_id=guard.site_id,
+        tenant_id=pa["tenant_id"],
+        allow_mint=True,
+    )

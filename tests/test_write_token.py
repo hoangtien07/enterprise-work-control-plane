@@ -388,3 +388,242 @@ def test_registry_is_consumed_lookup():
     assert reg.is_consumed(sha) is False
     reg.consume(sha, {"workrun_id": "wr-1"})
     assert reg.is_consumed(sha) is True
+
+
+# --- flag-gated dispatch wiring (S5 activation prep) -------------------
+
+import json as _json
+import os as _os
+
+from ewcp.kernel.models import HumanDecision
+from ewcp.kernel.proposed_action import (
+    ProposalError,
+    payload_hash_of,
+    canonical_payload,
+)
+
+
+def _approved_pa(**over):
+    """A ProposedAction past the approval gate — status=approved, the
+    embedded decision subtree bound, the payload_hash recomputed over
+    the FINAL payload so verify_executable's H′ check passes."""
+    pa = _pa(**over)
+    pa["payload_hash"] = payload_hash_of(canonical_payload(pa))
+    pa["status"] = "approved"
+    pa["decision"] = {
+        "decision_id": "hd-test-1",
+        "approved_by": "user:founder@tenant:tenant-a",
+        "approved_at": NOW,
+        "payload_hash": pa["payload_hash"],
+    }
+    return pa
+
+
+def _decision(pa, **over):
+    """The HumanDecision row verify_executable checks the embedded
+    subtree against — DECIDED/approve with the bound payload_hash."""
+    d = HumanDecision(
+        workrun_id="wr-1",
+        prompt="approve?",
+        options=("approve", "reject"),
+        payload_hash=pa["payload_hash"],
+    )
+    d = d.decide(by="user:founder@tenant:tenant-a", answer="approve")
+    object.__setattr__(d, "decision_id", "hd-test-1")
+    for k, v in over.items():
+        object.__setattr__(d, k, v)
+    return d
+
+
+def _guard(pa=None, **over):
+    pa = pa or _approved_pa()
+    ctx = dict(
+        keyring=KEYRING,
+        key_id="k-alpha-1",
+        ttl_s=WRITE_TOKEN_TTL_S,
+        site_id=SITE_ID,
+        workrun_id="wr-1",
+        action="create",
+        doctype="Purchase Order",
+        docname="",
+        decision=_decision(pa),
+    )
+    ctx.update(over)
+    return write_token.WriteGuardContext(**ctx)
+
+
+def test_mint_for_dispatch_roundtrip():
+    """Approval-gated mint: verify re-passes + workrun stamp asserted →
+    token + claims bound to the workrun's dedupe key."""
+    pa = _approved_pa()
+    minted = write_token.mint_for_dispatch(pa, _guard(pa), now=NOW)
+    claims = minted.claims
+    assert claims["workrun_id"] == "wr-1"
+    assert claims["idempotency_key"] == pa["idempotency_key"]
+    assert claims["payload_hash"] == pa["payload_hash"]
+    assert _verify(minted)["idempotency_key"] == pa["idempotency_key"]
+
+
+def test_mint_for_dispatch_requires_approval():
+    """No verified approval → no mint: an unapproved pa fails the
+    in-seam re-verify before any token exists."""
+    pa = _pa()  # no status/decision — never approved
+    pa["payload_hash"] = payload_hash_of(canonical_payload(pa))
+    with pytest.raises(ProposalError) as e:
+        write_token.mint_for_dispatch(pa, _guard(pa), now=NOW)
+    assert e.value.code == "proposal_not_approved"
+
+
+def test_mint_for_dispatch_dead_decision_denied():
+    """A decision row that no longer covers the payload fails closed —
+    the embedded pa.decision subtree alone never proves approval."""
+    pa = _approved_pa()
+    dead = _decision(pa)
+    object.__setattr__(dead, "answer", "reject")
+    guard = _guard(pa, decision=dead)
+    with pytest.raises(ProposalError) as e:
+        write_token.mint_for_dispatch(pa, guard, now=NOW)
+    assert e.value.code == "approval_invalid"
+
+
+def test_mint_for_dispatch_workrun_mismatch_denied():
+    """§3.7.1 — a token may never attest a run it isn't stamped to:
+    pa.source_refs.workrun_id must equal the run's kernel id."""
+    pa = _approved_pa(source_refs={"workrun_id": "wr-OTHER"})
+    with pytest.raises(WriteTokenError) as e:
+        write_token.mint_for_dispatch(
+            pa, _guard(pa), now=NOW
+        )
+    assert e.value.code == "ewcp_write_workrun_mismatch"
+
+
+def test_mint_for_dispatch_missing_stamp_denied():
+    pa = _approved_pa(source_refs={"source_doc_ids": ["d1"]})
+    with pytest.raises(WriteTokenError) as e:
+        write_token.mint_for_dispatch(pa, _guard(pa), now=NOW)
+    assert e.value.code == "ewcp_write_workrun_mismatch"
+
+
+def test_flag_off_returns_none():
+    env = {
+        "EWCP_WRITE_GUARD_ENABLED": "0",
+        "EWCP_WRITE_TOKEN_KEYS": _json.dumps(KEYRING),
+        "EWCP_ERP_SITE_ID": SITE_ID,
+    }
+    assert (
+        write_token.write_guard_from_env(
+            env,
+            workrun_id="wr-1",
+            decision=object(),
+            action="create",
+            doctype="Purchase Order",
+        )
+        is None
+    )
+    assert (
+        write_token.write_guard_from_env(
+            {},
+            workrun_id="wr-1",
+            decision=None,
+            action=None,
+            doctype=None,
+        )
+        is None
+    )
+
+
+def test_flag_on_builds_context_from_keys_env():
+    env = {
+        "EWCP_WRITE_GUARD_ENABLED": "1",
+        "EWCP_WRITE_TOKEN_KEYS": _json.dumps(KEYRING),
+        "EWCP_ERP_WRITE_TOKEN_KEY_ID": "k-alpha-2",
+        "EWCP_ERP_SITE_ID": SITE_ID,
+        "EWCP_WRITE_TOKEN_TTL_S": "60",
+    }
+    g = write_token.write_guard_from_env(
+        env,
+        workrun_id="wr-9",
+        decision=object(),
+        action="create",
+        doctype="Purchase Order",
+    )
+    assert g.keyring == KEYRING
+    assert g.key_id == "k-alpha-2"
+    assert g.ttl_s == 60
+    assert g.site_id == SITE_ID
+    assert g.workrun_id == "wr-9"
+
+
+def test_flag_on_single_key_env_pair():
+    """The design §3.5 deploy shape — SECRET + KEY_ID synthesizes a
+    one-entry keyring and implies the active key."""
+    env = {
+        "EWCP_WRITE_GUARD_ENABLED": "yes",
+        "EWCP_ERP_WRITE_TOKEN_SECRET": "cc" * 32,
+        "EWCP_ERP_WRITE_TOKEN_KEY_ID": "k-prod",
+        "EWCP_ERP_SITE_ID": SITE_ID,
+    }
+    g = write_token.write_guard_from_env(
+        env,
+        workrun_id="wr-1",
+        decision=object(),
+        action="create",
+        doctype="Purchase Order",
+    )
+    assert g.keyring == {"k-prod": "cc" * 32}
+    assert g.key_id == "k-prod"
+
+
+def test_flag_on_missing_config_fails_closed():
+    def _unconfigured(env, **kw):
+        with pytest.raises(WriteTokenError) as e:
+            write_token.write_guard_from_env(env, **kw)
+        assert e.value.code == "ewcp_write_guard_unconfigured"
+
+    base = {"EWCP_WRITE_GUARD_ENABLED": "1"}
+    kw = dict(
+        workrun_id="w", decision=object(),
+        action="create", doctype="Purchase Order",
+    )
+    _unconfigured(base, **kw)  # no keyring at all
+    # malformed keyring JSON
+    _unconfigured({**base, "EWCP_WRITE_TOKEN_KEYS": "{bad"}, **kw)
+    # non-hex secret value
+    _unconfigured(
+        {**base, "EWCP_WRITE_TOKEN_KEYS": _json.dumps({"k": "zz"})}, **kw
+    )
+    # missing site_id
+    _unconfigured(
+        {**base, "EWCP_WRITE_TOKEN_KEYS": _json.dumps(KEYRING)}, **kw
+    )
+    env = {
+        **base,
+        "EWCP_WRITE_TOKEN_KEYS": _json.dumps(KEYRING),
+        "EWCP_ERP_SITE_ID": SITE_ID,
+    }
+    # missing approval decision
+    _unconfigured(env, **{**kw, "decision": None})
+    # unmappable method → no v1 verb
+    _unconfigured(env, **{**kw, "action": None})
+    # no doctype binding on the client
+    _unconfigured(env, **{**kw, "doctype": None})
+    # unknown key_id on multi-key keyring
+    _unconfigured(
+        {**env, "EWCP_ERP_WRITE_TOKEN_KEY_ID": "k-nope"}, **kw
+    )
+
+
+def test_keyring_values_never_echoed_in_errors():
+    """§3.5 — config errors name env vars + key_ids, never secrets."""
+    secret = "deadbeef" * 8
+    env = {
+        "EWCP_WRITE_GUARD_ENABLED": "1",
+        "EWCP_WRITE_TOKEN_KEYS": _json.dumps({"k1": secret, "k2": "bad!"}),
+        "EWCP_ERP_SITE_ID": SITE_ID,
+    }
+    with pytest.raises(WriteTokenError) as e:
+        write_token.write_guard_from_env(
+            env, workrun_id="w", decision=object(),
+            action="create", doctype="Purchase Order",
+        )
+    assert secret not in str(e.value)
