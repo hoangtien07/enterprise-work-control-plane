@@ -98,6 +98,11 @@ Hai nhóm: (A) bẫy của chính project v1 — thứ đã làm ta chệch hư�
 23. **Checklist-compliance theater.** Trả lời checklist mà không thật
     sự tra atlas/corpus. → Rule: khi checklist hỏi tra cứu, dán kết quả
     cụ thể (dòng atlas, dòng digest) vào output.
+24. **Verification-ceremony creep.** Áp governed ceremony
+    (pack/contract/seal/manifest) lên ordinary workspace task — hoặc
+    ngược lại, gọi workspace-lane close là "verified". → Check
+    (PRODUCT_THESIS_V2 §3, ADR 0008): manifest chỉ khi elected governed;
+    không verified label mà không manifest thật.
 
 ## Checklist trước khi quyết định (4 câu)
 
