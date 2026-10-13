@@ -87,7 +87,7 @@ class _MiniPipeline:
         export_step = _MiniStep(
             "export",
             self.export,
-            requires=("write", str(self.out_dir).lstrip("/")),
+            requires=("write", self.out_dir.as_posix().lstrip("/")),
         )
         base = self.export
 
@@ -100,7 +100,7 @@ class _MiniPipeline:
             _MiniStep(
                 "ingest",
                 self.ingest,
-                requires=("read", str(self.input_dir).lstrip("/")),
+                requires=("read", self.input_dir.as_posix().lstrip("/")),
             ),
             _MiniStep("analyze", self.analyze),
             export_step,

@@ -38,7 +38,7 @@ def _quarantine(errors: list[str], name: str, exc: Exception) -> None:
 
 def _res(p: Path) -> str:
     """Canonical resource form for capability checks."""
-    return str(p).lstrip("/")
+    return p.as_posix().lstrip("/")
 
 
 def _sha_or_none(p: Path) -> str | None:
