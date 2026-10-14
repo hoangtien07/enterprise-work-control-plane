@@ -43,7 +43,7 @@ from ewcp.runtime.router import route_intent
 
 
 def _res(p: Path) -> str:
-    return str(p).lstrip("/")
+    return p.as_posix().lstrip("/")
 
 
 @dataclass

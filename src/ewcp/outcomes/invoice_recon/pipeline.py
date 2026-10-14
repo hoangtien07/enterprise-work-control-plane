@@ -38,7 +38,7 @@ def _quarantine(errors: list[str], name: str, exc: Exception) -> None:
 def _res(p: Path) -> str:
     """Canonical resource form for capability checks (no leading slash,
     no wildcards — those are only legal in grant patterns)."""
-    return str(p).lstrip("/")
+    return p.as_posix().lstrip("/")
 
 
 def _sha_or_none(p: Path) -> str | None:

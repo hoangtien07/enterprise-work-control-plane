@@ -150,6 +150,10 @@ def descriptor_for(
             "required_scopes": _required_scopes(spec),
         },
         "side_effect_class": spec.side_effect_class,
+        # route context_hint carries LLM-facing context guidance (e.g.
+        # the pack's allowed capability values) — expose it so invoke
+        # clients can pick valid context values without guessing
+        "context_hint": (spec.route.context_hint if spec.route else ""),
         "idempotency": {
             "key_header": "Idempotency-Key",
             "ttl_s": idempotency_ttl_s,

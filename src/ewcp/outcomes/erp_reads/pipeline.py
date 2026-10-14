@@ -52,7 +52,7 @@ class ErpRequestError(Exception):
 
 
 def _res(p: Path) -> str:
-    return str(p).lstrip("/")
+    return p.as_posix().lstrip("/")
 
 
 def _sha(p: Path) -> str:
