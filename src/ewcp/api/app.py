@@ -3481,13 +3481,27 @@ def create_app(
             raise HTTPException(
                 422, "Idempotency-Key too long (max 255 chars)"
             )
+        # The dedupe identity is (tenant, execution_run_id, key) — a
+        # key names one logical call of ONE run: re-using a key under
+        # a different run is a distinct call that must face its own
+        # cap precheck, never borrow the first run's pending
+        # reservation (which would skip that run's deny-before-call
+        # check and misattribute the settled charge). Length-prefix
+        # on the run id keeps the composite unambiguous — both fields
+        # are caller-controlled, so a bare separator is forgeable.
+        admission_key = (
+            f"{len(body.execution_run_id)}:{body.execution_run_id}:"
+            f"{idem_key}"
+            if idem_key
+            else None
+        )
         try:
             result = store.admit_spend(
                 tenant_id=tenant,
                 execution_run_id=body.execution_run_id,
                 cap_usd=body.cap_usd,
                 reserve_usd=body.reserve_usd,
-                admission_key=idem_key or None,
+                admission_key=admission_key,
                 ttl_s=budget_admission_ttl_s,
                 run_cap_usd=run_cap,
                 tenant_window_caps=tenant_window_caps,
@@ -3532,6 +3546,37 @@ def create_app(
             )
         except KernelError as exc:
             raise HTTPException(422, str(exc))
+        if result["replayed"]:
+            # a replay binds the FIRST request's reservation — money
+            # params that drifted on retry are a caller conflict
+            # (invoke-path parity: 409 idempotency_payload_mismatch),
+            # never a silent re-bind to different terms
+            if result["cap_usd"] != body.cap_usd:
+                raise HTTPException(
+                    409,
+                    _budget_detail(
+                        BudgetCapMismatch(
+                            f"{body.execution_run_id}: replayed key "
+                            f"declares cap {body.cap_usd} != recorded "
+                            f"cap {result['cap_usd']}"
+                        ),
+                        "cap_mismatch",
+                        cap_usd=str(result["cap_usd"]),
+                    ),
+                )
+            if result["reserve_usd"] != body.reserve_usd:
+                raise HTTPException(
+                    409,
+                    _budget_detail(
+                        KernelError(
+                            "Idempotency-Key already used with a "
+                            "different reserve_usd"
+                        ),
+                        "idempotency_payload_mismatch",
+                        admission_id=result["admission_id"],
+                        reserve_usd=str(result["reserve_usd"]),
+                    ),
+                )
         payload = {
             "admission_id": result["admission_id"],
             "execution_run_id": body.execution_run_id,
