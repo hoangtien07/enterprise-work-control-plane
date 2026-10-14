@@ -174,7 +174,8 @@ class TestSettledRunUsageRecord:
         assert Decimal(reserve) == Decimal("0.02")
         assert Decimal(settled_usd) == Decimal("0.015")
         assert settled_tokens == 500
-        assert adm_key == "call-1"
+        # K1 namespacing: stored key = "{len(run)}:{run}:{logical}".
+        assert adm_key == "6:erun-1:call-1"
 
     def test_usage_record_queryable_after_restart(self, tmp_path):
         """The receipt is durable: a fresh app over the same store_dir
@@ -284,7 +285,8 @@ class TestReceiptIdentity:
             ).fetchone()
         finally:
             conn.close()
-        assert row == ("acme", "erun-1", "call-join")
+        # K1 namespacing: stored key = "{len(run)}:{run}:{logical}".
+        assert row == ("acme", "erun-1", "6:erun-1:call-join")
 
     def test_foreign_principal_cannot_touch_the_receipt(self, client):
         """Actor binding = the tenant credential: beta's key gets 404
