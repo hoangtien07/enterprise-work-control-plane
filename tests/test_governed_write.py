@@ -90,7 +90,7 @@ WRITE_SPEC = OutcomeSpec(
 
 def _pa(**over):
     pa = {
-        "version": "1",
+        "version": "2",
         "action_type": "erp.draft_po",
         "capability_id": "pack:erp_write_po",
         "method": "create_draft_po",
@@ -104,6 +104,7 @@ def _pa(**over):
         "transaction_date": "2026-10-10",
         "source_refs": {"source_doc_ids": ["doc-1"]},
         "requester": "user:req@tenant:tenant-a",
+        "mandate": {"id": "mandate-test-01", "version": "7"},
         "permission_policy": {
             "role": "EWCP Write",
             "user_permissions": {},
@@ -116,6 +117,36 @@ def _pa(**over):
     }
     pa.update(over)
     return pa
+
+
+def _mandate_resolver(tenant, mandate_id, version):
+    if (tenant, mandate_id, version) != (
+        "tenant-a", "mandate-test-01", "7"
+    ):
+        return None
+    return {
+        "tenant_id": "tenant-a",
+        "subject": "user:req@tenant:tenant-a",
+        "action_types": ["erp.draft_po"],
+        "capability_ids": ["pack:erp_write_po"],
+        "companies": ["Cty A"],
+        "suppliers": ["NCC-01"],
+        "not_before": 0,
+        "expires_at": 2_000_000_000,
+        "revoked_at": None,
+        "brief_revision": None,
+    }
+
+
+def _revocable_mandate_resolver(policy):
+    def resolve(tenant, mandate_id, version):
+        if (tenant, mandate_id, version) != (
+            "tenant-a", "mandate-test-01", "7"
+        ):
+            return None
+        return policy
+
+    return resolve
 
 
 @pytest.fixture()
@@ -131,6 +162,7 @@ def env(tmp_path):
         tenant_keys=dict(KEYS),
         extra_specs=[WRITE_SPEC],
         external_write_allowlist={"erp_write_po"},
+        mandate_resolver=_mandate_resolver,
     )
     return {
         "client": TestClient(app),
@@ -332,6 +364,7 @@ def test_approver_allowlist_denies_stranger(tmp_path):
         extra_specs=[WRITE_SPEC],
         external_write_allowlist={"erp_write_po"},
         write_approvers={"user:boss@tenant:tenant-a"},
+        mandate_resolver=_mandate_resolver,
     )
     client = TestClient(app)
     wid = _propose(client, headers=REQ).json()["workrun_id"]
@@ -415,6 +448,31 @@ def test_execute_without_approval_409(env):
     assert not STUB.calls  # the bridge was never touched
 
 
+def test_external_write_without_trusted_mandate_policy_fails_closed(tmp_path):
+    app = create_app(
+        store_dir=tmp_path / "store",
+        work_dir=tmp_path / "work",
+        tenant_keys=dict(KEYS),
+        extra_specs=[WRITE_SPEC],
+        external_write_allowlist={"erp_write_po"},
+    )
+    response = _propose(TestClient(app), headers=REQ)
+    assert response.status_code == 503
+    assert "mandate_policy_unavailable" in response.text
+    assert not STUB.calls
+
+
+def test_unknown_mandate_fails_before_run_or_bridge(env):
+    response = _propose(
+        env["client"],
+        pa=_pa(mandate={"id": "forged", "version": "7"}),
+        headers=REQ,
+    )
+    assert response.status_code == 403
+    assert "mandate_invalid" in response.text
+    assert not STUB.calls
+
+
 def test_mutated_payload_post_approval_409(env):
     """§8.1 — approval for H invalid for H′: tamper the stored payload
     after approval, execute recomputes and rejects."""
@@ -456,6 +514,29 @@ def test_execute_happy_path(env):
         STUB.last_payload["decision"]["approved_by"]
         == "user:app@tenant:tenant-a"
     )
+
+
+def test_revoked_mandate_after_approval_denies_before_bridge(env, tmp_path):
+    policy = _mandate_resolver("tenant-a", "mandate-test-01", "7")
+    # Use a second app with a mutable policy source to model operator-side
+    # revocation between approval and dispatch.
+    record = policy
+    app = create_app(
+        store_dir=tmp_path / "revocation-store",
+        work_dir=tmp_path / "work-revocation",
+        tenant_keys=dict(KEYS),
+        extra_specs=[WRITE_SPEC],
+        external_write_allowlist={"erp_write_po"},
+        mandate_resolver=_revocable_mandate_resolver(record),
+    )
+    client = TestClient(app)
+    wid = _approved_wid(client)
+    record["revoked_at"] = time.time() - 1
+    STUB.calls.clear()
+    response = _execute(client, wid)
+    assert response.status_code == 403
+    assert "mandate_revoked" in response.text
+    assert not STUB.calls
 
 
 # --- reconcile / UNKNOWN ----------------------------------------------

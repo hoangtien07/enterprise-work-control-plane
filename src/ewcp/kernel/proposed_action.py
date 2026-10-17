@@ -44,7 +44,8 @@ from .models import (
     WorkRun,
 )
 
-PROPOSED_ACTION_VERSION = "1"
+PROPOSED_ACTION_VERSION = "2"
+SUPPORTED_PROPOSED_ACTION_VERSIONS = frozenset({"1", "2"})
 # plan §12 Q2 demo default — the founder may override per deployment;
 # `expires_at` in the payload always wins when supplied
 PROPOSED_ACTION_TTL_S = 24 * 3600
@@ -76,6 +77,10 @@ PAYLOAD_FIELDS = (
     "permission_policy",
     "idempotency_key",
     "expires_at",
+    # Version 2 binds the trusted mandate reference and the brief revision
+    # (when relevant) into the same approval digest as the action payload.
+    "mandate",
+    "brief_revision",
 )
 
 _ITEM_FIELDS = frozenset(
@@ -297,13 +302,13 @@ def validate_proposed_action(
             "schema_invalid", "proposed_action must be a JSON object"
         )
     version = raw.get("version")
-    if version != PROPOSED_ACTION_VERSION:
+    if version not in SUPPORTED_PROPOSED_ACTION_VERSIONS:
         raise ProposalError(
             "unsupported_version",
             f"proposed_action.version {version!r} unsupported "
-            f"(this kernel speaks {PROPOSED_ACTION_VERSION!r})",
+            f"(supported: {sorted(SUPPORTED_PROPOSED_ACTION_VERSIONS)!r})",
             status=409,
-            supported=[PROPOSED_ACTION_VERSION],
+            supported=sorted(SUPPORTED_PROPOSED_ACTION_VERSIONS),
         )
     action_type = raw.get("action_type")
     if action_type not in WRITE_ACTION_TYPES:
@@ -409,6 +414,23 @@ def validate_proposed_action(
         "idempotency_key": idem,
         "expires_at": expires_at,
     }
+    if version == "2":
+        mandate = raw.get("mandate")
+        if not isinstance(mandate, Mapping) or set(mandate) != {"id", "version"}:
+            raise ProposalError(
+                "schema_invalid", "version 2 requires mandate {id, version}"
+            )
+        for field in ("id", "version"):
+            if not isinstance(mandate.get(field), str) or not mandate[field].strip():
+                raise ProposalError(
+                    "schema_invalid", f"mandate.{field} must be a non-empty string"
+                )
+        pa["mandate"] = {"id": mandate["id"], "version": mandate["version"]}
+        brief_revision = raw.get("brief_revision")
+        if brief_revision is not None:
+            pa["brief_revision"] = _nonempty_str(
+                brief_revision, "brief_revision"
+            )
     pa["payload_hash"] = payload_hash_of(canonical_payload(pa))
     pa["status"] = "proposed"
     pa["proposed_at"] = now

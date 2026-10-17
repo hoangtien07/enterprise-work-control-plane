@@ -125,6 +125,11 @@ from ewcp.kernel.email_ingest import (
     sender_hash,
 )
 from ewcp.kernel.persistence import SqliteStore
+from ewcp.kernel.finance_mandate import (
+    MandateError,
+    MandateResolver,
+    authorize_financial_action,
+)
 from ewcp.kernel.proposed_action import (
     ProposalError,
     bind_approval,
@@ -506,6 +511,7 @@ def create_app(
     external_write_allowlist: frozenset[str] | set[str] | None = None,
     write_approvers: frozenset[str] | set[str] | None = None,
     write_allow_self_approval: bool | None = None,
+    mandate_resolver: MandateResolver | None = None,
 ) -> FastAPI:
     store_dir = Path(store_dir)
     work_dir = Path(work_dir)
@@ -1160,6 +1166,7 @@ def create_app(
         now = time.time()
         if opt.id == "approve":
             try:
+                authorize_financial_action(pa, mandate_resolver, now=now)
                 check_approval_allowed(
                     pa,
                     actor,
@@ -1171,6 +1178,8 @@ def create_app(
                 raise HTTPException(
                     exc.status, f"{exc.code}: {exc}"
                 )
+            except MandateError as exc:
+                raise HTTPException(exc.status, f"{exc.code}: {exc}")
         try:
             decided = pending.decide(
                 by=actor, answer=opt.id, label=body.decided_by
@@ -2385,10 +2394,15 @@ def create_app(
                     requester=_actor(request, None),
                     now=time.time(),
                 )
+                authorize_financial_action(
+                    pa_ctx, mandate_resolver, now=time.time()
+                )
             except ProposalError as exc:
                 return _invoke_error(
                     exc.status, exc.code, str(exc), **exc.extra
                 )
+            except MandateError as exc:
+                return _invoke_error(exc.status, exc.code, str(exc))
             # replay binds the CANONICAL payload — a re-encoded but
             # semantically identical proposed_action still matches
             fp_overrides = {
@@ -3264,6 +3278,10 @@ def create_app(
                 except InvalidTransition:
                     pass
                 store.save_run(run)
+            raise HTTPException(exc.status, f"{exc.code}: {exc}")
+        try:
+            authorize_financial_action(pa, mandate_resolver, now=time.time())
+        except MandateError as exc:
             raise HTTPException(exc.status, f"{exc.code}: {exc}")
         factory = getattr(spec, "write_client_factory", None)
         if not callable(factory):

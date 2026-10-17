@@ -301,6 +301,7 @@ def test_pack_registered_when_allowlisted(tmp_path, monkeypatch):
         work_dir=tmp_path / "w",
         tenant_keys=dict(KEYS),
         external_write_allowlist={"erp_write_po"},
+        mandate_resolver=_mandate_resolver,
     )
     r = TestClient(app).post(
         "/outcomes/erp_write_po/run",
@@ -347,6 +348,8 @@ class _Stub:
 
 def _wire_pa(**over):
     pa = _wire()
+    pa["version"] = "2"
+    pa["mandate"] = {"id": "mandate-test-01", "version": "7"}
     pa.pop("decision")
     pa.pop("payload_hash")
     pa["expires_at"] = 1893456000
@@ -357,6 +360,25 @@ def _wire_pa(**over):
     }
     pa.update(over)
     return pa
+
+
+def _mandate_resolver(tenant, mandate_id, version):
+    if (tenant, mandate_id, version) != (
+        "tenant-a", "mandate-test-01", "7"
+    ):
+        return None
+    return {
+        "tenant_id": "tenant-a",
+        "subject": "user:req@tenant:tenant-a",
+        "action_types": ["erp.draft_po"],
+        "capability_ids": ["pack:erp_write_po"],
+        "companies": ["EWCP Dev Company A"],
+        "suppliers": ["EWCP Dev Supplier A1"],
+        "not_before": 0,
+        "expires_at": 2_000_000_000,
+        "revoked_at": None,
+        "brief_revision": None,
+    }
 
 
 def test_governed_write_e2e_stubbed_transport(tmp_path, monkeypatch):
@@ -373,6 +395,7 @@ def test_governed_write_e2e_stubbed_transport(tmp_path, monkeypatch):
         work_dir=tmp_path / "w",
         tenant_keys=dict(KEYS),
         external_write_allowlist={"erp_write_po"},
+        mandate_resolver=_mandate_resolver,
     )
     c = TestClient(app)
     r = c.post(
@@ -459,6 +482,7 @@ def test_seal_refuses_unreconciled_write(tmp_path, monkeypatch):
         work_dir=tmp_path / "w",
         tenant_keys=dict(KEYS),
         external_write_allowlist={"erp_write_po"},
+        mandate_resolver=_mandate_resolver,
     )
     c = TestClient(app)
     wid = c.post(
@@ -520,6 +544,7 @@ def test_readback_missing_hash_fails_run_no_seal(tmp_path, monkeypatch):
         work_dir=tmp_path / "w",
         tenant_keys=dict(KEYS),
         external_write_allowlist={"erp_write_po"},
+        mandate_resolver=_mandate_resolver,
     )
     c = TestClient(app)
     wid = c.post(
