@@ -82,7 +82,13 @@ _ITEM_FIELDS = frozenset(
     {"item_code", "qty", "uom", "rate", "schedule_date", "warehouse"}
 )
 _SOURCE_REF_FIELDS = frozenset(
-    {"workrun_id", "invocation_id", "execution_run_id", "source_doc_ids"}
+    {
+        "workrun_id",
+        "invocation_id",
+        "execution_run_id",
+        "source_doc_ids",
+        "source_namespace",
+    }
 )
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")  # ISO 4217 alpha-3
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -218,7 +224,12 @@ def _validate_source_refs(raw: Any) -> dict:
             f"source_refs carries undeclared fields: {sorted(extra)}",
         )
     out: dict[str, Any] = {}
-    for k in ("workrun_id", "invocation_id", "execution_run_id"):
+    for k in (
+        "workrun_id",
+        "invocation_id",
+        "execution_run_id",
+        "source_namespace",
+    ):
         if raw.get(k) is not None:
             out[k] = _nonempty_str(raw[k], f"source_refs.{k}")
     ids = raw.get("source_doc_ids")

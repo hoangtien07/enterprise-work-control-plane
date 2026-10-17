@@ -62,6 +62,7 @@ import unicodedata
 import uuid
 import zipfile
 from collections import Counter
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from decimal import Decimal
@@ -137,6 +138,13 @@ from ewcp.kernel.proposed_action import (
     sweep_expired,
     validate_proposed_action,
     verify_executable,
+)
+from ewcp.kernel.source_events import (
+    DENY_USE_DISPOSITIONS,
+    SourceEventError,
+    event_fingerprint,
+    event_view,
+    validate_source_event,
 )
 from ewcp.kernel.write_dispatch import (
     WriteBridgeError,
@@ -1018,6 +1026,45 @@ def create_app(
         if tenant is not None and run.task.tenant_id != tenant:
             raise HTTPException(404, f"unknown workrun {workrun_id}")
         return run
+
+    def _denied_source_error(tenant: str, pa) -> ProposalError | None:
+        """R2-07 deny-use gate: a governed write whose declared
+        `source_refs.source_doc_ids` intersect a deny-use tombstone is
+        refused before any dispatch. The check runs at propose AND
+        re-runs at execute so an invalidation landing mid-flight still
+        blocks the effect.
+
+        `source_refs.source_namespace` scopes the lookup; when it is
+        absent the check can only be meaningful if the tenant has no
+        tombstones at all — otherwise the proposal fails closed and the
+        caller must declare the namespace."""
+        refs = pa.get("source_refs") if isinstance(pa, dict) else None
+        ids = (refs or {}).get("source_doc_ids") or []
+        if not ids:
+            return None
+        namespace = (refs or {}).get("source_namespace")
+        if namespace is None:
+            if store.tenant_has_tombstones(tenant):
+                return ProposalError(
+                    "source_namespace_required",
+                    "source_refs.source_namespace is required while "
+                    "deny-use tombstones exist for this tenant",
+                    status=422,
+                )
+            return None
+        for nid in ids:
+            hit = store.source_tombstone_hit(tenant, namespace, nid)
+            if hit is not None and hit["disposition"] in (
+                DENY_USE_DISPOSITIONS
+            ):
+                return ProposalError(
+                    "source_invalidated",
+                    f"source {namespace}:{nid} is denied for reuse "
+                    f"(event {hit['event_id']}, disposition "
+                    f"{hit['disposition']})",
+                    status=409,
+                )
+        return None
 
     def _summary_path(task_id: str) -> Path:
         return work_dir / task_id / "run_summary.json"
@@ -2385,6 +2432,9 @@ def create_app(
                     requester=_actor(request, None),
                     now=time.time(),
                 )
+                denied = _denied_source_error(tenant, pa_ctx)
+                if denied is not None:
+                    raise denied
             except ProposalError as exc:
                 return _invoke_error(
                     exc.status, exc.code, str(exc), **exc.extra
@@ -2504,6 +2554,176 @@ def create_app(
         app.state.pipelines[run.workrun_id] = pipeline
         _post_run_decisions(run, pipeline)
         return _run_view(run)
+
+    # --- R2-07 durable source-state events ---------------------------
+    #
+    # Authenticated-tenant surface for the source-invalidation contract:
+    # producers POST events (idempotent on (tenant, event_id)); consumers
+    # replay the feed with a durable `seq` cursor and query the derived
+    # tombstone view before reusing source-derived state. Events are
+    # audit-spine rows — retention sweeps and run deletion never touch
+    # them. The kernel records policy provenance; it does not choose
+    # retention durations or audit exceptions.
+
+    @app.post("/source-events", status_code=201)
+    async def ingest_source_event(request: Request):
+        """Record a tenant-scoped source-state decision.
+
+        Idempotent on (tenant_id, event_id): a byte-identical replay
+        returns the stored row with `Idempotent-Replay: true`; the same
+        id with a different payload is a 409 conflict — an event id is
+        write-once."""
+        try:
+            tenant = _auth_tenant(request)
+        except HTTPException as exc:
+            return _invoke_exc(exc)
+        if tenant is None:
+            return _invoke_error(
+                403,
+                "unauthenticated",
+                "source events require a tenant key — the dev-anon "
+                "surface cannot publish durable invalidations",
+            )
+        try:
+            body = await request.json()
+        except Exception:
+            return _invoke_error(
+                422, "schema_invalid", "request body is not valid JSON"
+            )
+        try:
+            event = validate_source_event(body, tenant)
+        except SourceEventError as exc:
+            return _invoke_error(exc.status, exc.code, str(exc))
+        outcome, row = store.record_source_event(
+            event, event_fingerprint(event), time.time()
+        )
+        view = {"event": event_view(row)}
+        if outcome == "conflict":
+            return _invoke_error(
+                409,
+                "source_event_conflict",
+                "event_id is already recorded with a different payload",
+                event_id=event["event_id"],
+            )
+        if outcome == "replayed":
+            view["replayed"] = True
+            return JSONResponse(
+                view, headers={"Idempotent-Replay": "true"}
+            )
+        view["replayed"] = False
+        return JSONResponse(view, status_code=201)
+
+    @app.get("/source-events")
+    def list_source_events(
+        request: Request,
+        since_seq: int = Query(default=0, ge=0),
+        limit: int = Query(default=100, ge=1, le=500),
+    ):
+        """The replay feed: tenant events with `seq > since_seq` in
+        cursor order. Consumers persist `next_since_seq` and resume
+        after restarts — delivery is at-least-once, consumption must be
+        idempotent (event_id dedup)."""
+        try:
+            tenant = _auth_tenant(request)
+        except HTTPException as exc:
+            return _invoke_exc(exc)
+        if tenant is None:
+            return _invoke_error(
+                403,
+                "unauthenticated",
+                "source events require a tenant key",
+            )
+        rows = store.list_source_events(tenant, since_seq, limit)
+        events = [event_view(r) for r in rows]
+        return {
+            "events": events,
+            "next_since_seq": events[-1]["seq"] if events else since_seq,
+            "has_more": len(events) == limit,
+        }
+
+    @app.get("/source-tombstones")
+    def list_source_tombstones(request: Request):
+        """Current deny-use view: the newest event per source identity
+        whose disposition denies reuse."""
+        try:
+            tenant = _auth_tenant(request)
+        except HTTPException as exc:
+            return _invoke_exc(exc)
+        if tenant is None:
+            return _invoke_error(
+                403,
+                "unauthenticated",
+                "source tombstones require a tenant key",
+            )
+        tombstoned = [
+            event_view(r)
+            for r in store.latest_source_states(tenant)
+            if r["disposition"] in DENY_USE_DISPOSITIONS
+        ]
+        return {"tombstones": tombstoned}
+
+    @app.post("/source-tombstones/check")
+    async def check_source_tombstones(request: Request):
+        """Batch deny-use lookup for consumers (e.g. the product
+        adapter before reusing derived state). Answers per identity:
+        the newest recorded disposition and whether it denies reuse."""
+        try:
+            tenant = _auth_tenant(request)
+        except HTTPException as exc:
+            return _invoke_exc(exc)
+        if tenant is None:
+            return _invoke_error(
+                403,
+                "unauthenticated",
+                "source tombstones require a tenant key",
+            )
+        try:
+            body = await request.json()
+        except Exception:
+            return _invoke_error(
+                422, "schema_invalid", "request body is not valid JSON"
+            )
+        sources = body.get("sources") if isinstance(body, dict) else None
+        if (
+            not isinstance(sources, list)
+            or len(sources) > 500
+            or any(
+                not isinstance(s, Mapping)
+                or set(s) != {"namespace", "native_id"}
+                or not isinstance(s.get("namespace"), str)
+                or not isinstance(s.get("native_id"), str)
+                for s in sources
+            )
+        ):
+            return _invoke_error(
+                422,
+                "schema_invalid",
+                "sources must be a list of at most 500 "
+                "{namespace, native_id} objects",
+            )
+        results = []
+        for s in sources:
+            hit = store.source_tombstone_hit(
+                tenant, s["namespace"], s["native_id"]
+            )
+            results.append(
+                {
+                    "namespace": s["namespace"],
+                    "native_id": s["native_id"],
+                    "denied": (
+                        hit is not None
+                        and hit["disposition"] in DENY_USE_DISPOSITIONS
+                    ),
+                    "disposition": (
+                        hit["disposition"] if hit is not None else None
+                    ),
+                    "event_id": (
+                        hit["event_id"] if hit is not None else None
+                    ),
+                    "seq": hit["seq"] if hit is not None else None,
+                }
+            )
+        return {"results": results}
 
     @app.get("/workruns")
     def list_runs(
@@ -3246,6 +3466,11 @@ def create_app(
         )
         try:
             verify_executable(pa, dec, now=time.time())
+            denied = _denied_source_error(
+                run.task.tenant_id or "", pa
+            )
+            if denied is not None:
+                raise denied
         except ProposalError as exc:
             if exc.code in {"proposal_hash_mismatch", "approval_invalid"}:
                 # a drifted or forged binding is terminal — the proposal

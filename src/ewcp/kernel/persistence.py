@@ -25,7 +25,7 @@ import time
 import uuid
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from .errors import (
     BudgetAdmissionStateError,
@@ -222,6 +222,26 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_budget_admissions_key
     WHERE admission_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_budget_admissions_run
     ON budget_admissions(tenant_id, execution_run_id, status);
+-- R2-07 durable source-state events: append-only per-tenant log; `seq`
+-- is the replay cursor consumers resume from; the (tenant, event_id)
+-- uniqueness makes ingest idempotent (replay returns the stored row,
+-- a payload drift conflicts).
+CREATE TABLE IF NOT EXISTS source_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    native_id TEXT NOT NULL,
+    disposition TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    recorded_at REAL NOT NULL,
+    UNIQUE(tenant_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_source_events_tenant_seq
+    ON source_events(tenant_id, seq);
+CREATE INDEX IF NOT EXISTS idx_source_events_source
+    ON source_events(tenant_id, namespace, native_id, seq);
 """
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -2125,6 +2145,158 @@ class SqliteStore:
                 f" ({','.join('?' for _ in self._SWEEPABLE_STATUSES)})",
                 (cutoff_epoch, *self._SWEEPABLE_STATUSES),
             ).fetchall()
+
+    # --- Source events (R2-07 durable invalidation contract) ---
+    #
+    # Append-only per-tenant log. `seq` is the authoritative replay
+    # cursor: ingest order is the kernel's ordering guarantee (producers
+    # needing causal order publish serially). Rows are audit-spine —
+    # delete_run/sweeps never touch this table.
+
+    _SOURCE_EVENT_COLS = (
+        "seq, tenant_id, event_id, namespace, native_id, disposition,"
+        " payload_json, fingerprint, recorded_at"
+    )
+
+    @staticmethod
+    def _source_event_from_row(row: tuple[Any, ...]) -> dict[str, Any]:
+        return {
+            "seq": row[0],
+            "tenant_id": row[1],
+            "event_id": row[2],
+            "namespace": row[3],
+            "native_id": row[4],
+            "disposition": row[5],
+            "payload": json.loads(row[6]),
+            "recorded_at": row[8],
+        }
+
+    def record_source_event(
+        self,
+        event: Mapping[str, Any],
+        fingerprint: str,
+        recorded_at: float,
+    ) -> tuple[str, dict[str, Any]]:
+        """Idempotent ingest keyed on (tenant_id, event_id).
+
+        Returns ("recorded"|"replayed"|"conflict", row). A replayed
+        ingest returns the stored row unchanged; a fingerprint drift on
+        a claimed event_id returns "conflict" with the stored row and
+        writes nothing.
+        """
+        with self._lock, self._conn:
+            try:
+                cur = self._conn.execute(
+                    "INSERT INTO source_events"
+                    " (tenant_id, event_id, namespace, native_id,"
+                    " disposition, payload_json, fingerprint, recorded_at)"
+                    " VALUES (?,?,?,?,?,?,?,?)",
+                    (
+                        event["tenant_id"],
+                        event["event_id"],
+                        event["source"]["namespace"],
+                        event["source"]["native_id"],
+                        event["disposition"],
+                        json.dumps(event, ensure_ascii=False),
+                        fingerprint,
+                        recorded_at,
+                    ),
+                )
+                seq = cur.lastrowid
+            except sqlite3.IntegrityError:
+                row = self._conn.execute(
+                    f"SELECT {self._SOURCE_EVENT_COLS} FROM source_events"
+                    " WHERE tenant_id=? AND event_id=?",
+                    (event["tenant_id"], event["event_id"]),
+                ).fetchone()
+                stored = self._source_event_from_row(row)
+                outcome = "replayed" if row[7] == fingerprint else "conflict"
+                return outcome, stored
+            stored = self._source_event_from_row(
+                self._conn.execute(
+                    f"SELECT {self._SOURCE_EVENT_COLS} FROM source_events"
+                    " WHERE seq=?",
+                    (seq,),
+                ).fetchone()
+            )
+            return "recorded", stored
+
+    def list_source_events(
+        self, tenant_id: str, since_seq: int, limit: int
+    ) -> list[dict[str, Any]]:
+        """Replay feed: tenant events with seq > since_seq, seq-ordered."""
+        with self._lock:
+            return [
+                self._source_event_from_row(r)
+                for r in self._conn.execute(
+                    f"SELECT {self._SOURCE_EVENT_COLS} FROM source_events"
+                    " WHERE tenant_id=? AND seq>?"
+                    " ORDER BY seq LIMIT ?",
+                    (tenant_id, since_seq, limit),
+                )
+            ]
+
+    def latest_source_states(
+        self, tenant_id: str
+    ) -> list[dict[str, Any]]:
+        """Newest event per (namespace, native_id) — the tombstone view
+        a deny-use check consumes."""
+        with self._lock:
+            return [
+                self._source_event_from_row(r)
+                for r in self._conn.execute(
+                    f"SELECT {self._SOURCE_EVENT_COLS}"
+                    " FROM source_events e"
+                    " WHERE e.tenant_id=?"
+                    " AND NOT EXISTS ("
+                    "  SELECT 1 FROM source_events n"
+                    "  WHERE n.tenant_id=e.tenant_id"
+                    "  AND n.namespace=e.namespace"
+                    "  AND n.native_id=e.native_id"
+                    "  AND n.seq>e.seq)",
+                    (tenant_id,),
+                )
+            ]
+
+    def tenant_has_tombstones(self, tenant_id: str) -> bool:
+        """True when any source's latest disposition denies reuse."""
+        from .source_events import DENY_USE_DISPOSITIONS
+
+        marks = tuple(sorted(DENY_USE_DISPOSITIONS))
+        with self._lock:
+            return (
+                self._conn.execute(
+                    "SELECT 1 FROM source_events e"
+                    " WHERE e.tenant_id=?"
+                    f" AND e.disposition IN"
+                    f" ({','.join('?' for _ in marks)})"
+                    " AND NOT EXISTS ("
+                    "  SELECT 1 FROM source_events n"
+                    "  WHERE n.tenant_id=e.tenant_id"
+                    "  AND n.namespace=e.namespace"
+                    "  AND n.native_id=e.native_id"
+                    "  AND n.seq>e.seq)"
+                    " LIMIT 1",
+                    (tenant_id, *marks),
+                ).fetchone()
+                is not None
+            )
+
+    def source_tombstone_hit(
+        self, tenant_id: str, namespace: str, native_id: str
+    ) -> dict[str, Any] | None:
+        """The newest event for (tenant, namespace, native_id), or None —
+        the deny-use lookup; the caller maps disposition -> deny/allow."""
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT {self._SOURCE_EVENT_COLS} FROM source_events"
+                " WHERE tenant_id=? AND namespace=? AND native_id=?"
+                " ORDER BY seq DESC LIMIT 1",
+                (tenant_id, namespace, native_id),
+            ).fetchone()
+            return (
+                self._source_event_from_row(row) if row is not None else None
+            )
 
     # --- Schedules (P2a: nhịp kế toán định kỳ) ---
     #
