@@ -1,0 +1,231 @@
+"""R5-04 K slice: source-native revision precondition on governed writes.
+
+`source_refs.source_revision` is hashed into the approved payload; at
+execute the dispatch must confirm the bound source still carries that
+revision before ANY create attempt — drift is a deterministic
+`precondition_conflict` (zero effect), an indeterminate read is
+`unknown`, a bridge without `source_state` fails closed. Synthetic
+stubs only — no real source authority.
+"""
+
+from ewcp.kernel.write_dispatch import (
+    BridgeTimeout,
+    WriteBridgeError,
+    WriteRejected,
+    WRITE_CREATED,
+    WRITE_PRECONDITION_CONFLICT,
+    WRITE_UNKNOWN,
+    execute_governed_write,
+)
+
+
+class Stub:
+    """Scriptable write client; `source_state` is present unless
+    `has_source_state=False` removes the attribute."""
+
+    def __init__(self, *, has_source_state=True):
+        self.calls = []
+        self.revision = "rev-1"
+        self.state_error = None
+        self.create_plan = []
+        self.lookup_rows = {}
+        if not has_source_state:
+            self._no_state = True
+
+    def create(self, payload, *, request_id):
+        self.calls.append(("create", request_id))
+        act = (
+            self.create_plan.pop(0)
+            if self.create_plan
+            else {
+                "po_name": "PO-1",
+                "docstatus": 0,
+                "ewcp_idempotency_key": payload["idempotency_key"],
+                "ewcp_payload_hash": payload["payload_hash"],
+            }
+        )
+        if isinstance(act, Exception):
+            raise act
+        return act
+
+    def lookup(self, key):
+        self.calls.append(("lookup", key))
+        return self.lookup_rows.get(key)
+
+    def source_state(self, refs):
+        if getattr(self, "_no_state", False):
+            raise AttributeError("no source_state")
+        self.calls.append(("precondition", refs))
+        if self.state_error is not None:
+            raise self.state_error
+        return {"revision": self.revision}
+
+
+class NoStateClient(Stub):
+    source_state = None  # attribute present but not callable
+
+
+PA = {
+    "action_type": "erp.draft_po",
+    "capability_id": "pack:erp_write_po",
+    "method": "create_draft_po",
+    "tenant_id": "tenant-a",
+    "source_refs": {
+        "source_doc_ids": ["CUST-001"],
+        "source_revision": "rev-1",
+    },
+    "idempotency_key": "po-1",
+    "payload_hash": "h-1",
+}
+
+
+def test_revision_match_proceeds_to_create():
+    c = Stub()
+    out = execute_governed_write(c, PA)
+    assert out.state == WRITE_CREATED
+    kinds = [e["kind"] for e in out.events]
+    assert kinds[:2] == ["precondition", "create"]
+
+
+def test_revision_drift_is_conflict_with_zero_creates():
+    c = Stub()
+    c.revision = "rev-2"  # source moved since approval
+    out = execute_governed_write(c, PA)
+    assert out.state == WRITE_PRECONDITION_CONFLICT
+    assert out.error == "source_revision_conflict"
+    assert out.observed == {"revision": "rev-2"}
+    assert not any(e["kind"] == "create" for e in out.events)
+
+
+def test_undeclared_revision_skips_check():
+    c = Stub()
+    pa = {**PA, "source_refs": {"source_doc_ids": ["CUST-001"]}}
+    out = execute_governed_write(c, pa)
+    assert out.state == WRITE_CREATED
+    assert not any(e["kind"] == "precondition" for e in out.events)
+
+
+def test_unsupported_bridge_fails_closed_not_silent():
+    c = Stub()
+    c.source_state = None  # client cannot check at all
+    out = execute_governed_write(c, PA)
+    assert out.state == WRITE_PRECONDITION_CONFLICT
+    assert out.error == "precondition_unsupported"
+    assert not any(e["kind"] == "create" for e in out.events)
+
+
+def test_unreachable_check_is_unknown_no_effect():
+    c = Stub()
+    c.state_error = WriteBridgeError("offline")
+    out = execute_governed_write(c, PA)
+    assert out.state == WRITE_UNKNOWN
+    assert out.error == "precondition_unreachable"
+    assert not any(e["kind"] == "create" for e in out.events)
+
+
+def test_drift_during_reconcile_blocks_second_attempt():
+    """attempt1 timeout -> lookup empty -> source moved -> attempt2
+    must NOT fire: exactly one create, deterministic conflict."""
+    c = Stub()
+    c.create_plan = [BridgeTimeout("t/o"), {"po_name": "PO-1"}]
+
+    orig_state = c.source_state
+    seen = {"n": 0}
+
+    def drifting(refs):
+        seen["n"] += 1
+        if seen["n"] > 1:
+            return {"revision": "rev-2"}
+        return orig_state(refs)
+
+    c.source_state = drifting
+    out = execute_governed_write(c, PA)
+    assert out.state == WRITE_PRECONDITION_CONFLICT
+    creates = [e for e in out.events if e["kind"] == "create"]
+    assert len(creates) == 1
+
+
+def test_stable_revision_allows_retry_create():
+    c = Stub()
+    c.create_plan = [BridgeTimeout("t/o")]
+    out = execute_governed_write(c, PA)
+    assert out.state == WRITE_CREATED
+    creates = [e for e in out.events if e["kind"] == "create"]
+    assert len(creates) == 2
+
+
+def test_source_state_receives_source_refs():
+    c = Stub()
+    execute_governed_write(c, PA)
+    pre = [call for call in c.calls if call[0] == "precondition"]
+    assert pre and pre[0][1] == PA["source_refs"]
+
+
+def test_rejected_still_maps_through():
+    c = Stub()
+    c.create_plan = [WriteRejected("permission_denied", "no")]
+    out = execute_governed_write(c, PA)
+    assert out.state == "rejected"
+    assert out.error == "permission_denied"
+
+
+# --- schema: source_revision rides the hashed subtree -------------------
+
+
+def test_source_revision_is_validated_and_hashed():
+    from ewcp.kernel.proposed_action import (
+        canonical_payload,
+        payload_hash_of,
+        validate_proposed_action,
+    )
+
+    base = {
+        "version": "2",
+        "action_type": "erp.draft_po",
+        "capability_id": "pack:erp_write_po",
+        "method": "create_draft_po",
+        "tenant_id": "tenant-a",
+        "company": "C",
+        "supplier": "S",
+        "items": [{"item_code": "I", "qty": "1", "rate": "1.00"}],
+        "currency": "VND",
+        "transaction_date": "2026-10-18",
+        "source_refs": {
+            "source_doc_ids": ["d1"],
+            "source_revision": "rev-1",
+        },
+        "requester": "user:req@tenant:tenant-a",
+        "mandate": {"id": "m-1", "version": "1"},
+        "permission_policy": {"role": "EWCP Write", "user_permissions": {}, "strict_user_permissions": True},
+        "idempotency_key": "k1",
+        "expires_at": 1893456000,
+    }
+    pa = validate_proposed_action(
+        base,
+        capability_id="pack:erp_write_po",
+        tenant_id="tenant-a",
+        requester="user:req@tenant:tenant-a",
+        now=1800000000.0,
+    )
+    assert pa["source_refs"]["source_revision"] == "rev-1"
+    h1 = payload_hash_of(canonical_payload(pa))
+    pa2 = validate_proposed_action(
+        {**base, "source_refs": {
+            "source_doc_ids": ["d1"], "source_revision": "rev-2"}},
+        capability_id="pack:erp_write_po",
+        tenant_id="tenant-a",
+        requester="user:req@tenant:tenant-a",
+        now=1800000000.0,
+    )
+    assert payload_hash_of(canonical_payload(pa2)) != h1
+    import pytest
+
+    with pytest.raises(Exception):
+        validate_proposed_action(
+            {**base, "source_refs": {
+                "source_doc_ids": ["d1"], "source_revision": "  "}},
+            capability_id="pack:erp_write_po",
+            tenant_id="tenant-a",
+            requester="user:req@tenant:tenant-a",
+            now=1800000000.0,
+        )
