@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -21,7 +22,19 @@ class MandateError(Exception):
         self.status = status
 
 
-MandateResolver = Callable[[str, str, str], Mapping[str, Any] | None]
+@dataclass(frozen=True)
+class StaleMandateVersion:
+    """Trusted resolver result for a known mandate ID with a stale version.
+
+    Resolvers must perform tenant-scoped lookup and return this only when the
+    caller is authorized to learn that the ID exists. Unknown and
+    cross-tenant IDs must remain indistinguishable as ``None``.
+    """
+
+
+MandateResolver = Callable[
+    [str, str, str], Mapping[str, Any] | StaleMandateVersion | None
+]
 _RECORD_FIELDS = frozenset(
     {
         "tenant_id",
@@ -92,6 +105,12 @@ def authorize_financial_action(
         ) from exc
     if record is None:
         raise MandateError("mandate_invalid", "mandate is unknown")
+    if isinstance(record, StaleMandateVersion):
+        raise MandateError(
+            "mandate_version_stale",
+            "mandate version is superseded; propose again with the current version",
+            409,
+        )
     if not isinstance(record, Mapping) or set(record) != _RECORD_FIELDS:
         raise MandateError("mandate_invalid", "trusted mandate record is malformed")
 

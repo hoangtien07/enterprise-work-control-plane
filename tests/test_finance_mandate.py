@@ -1,5 +1,6 @@
 from ewcp.kernel.finance_mandate import (
     MandateError,
+    StaleMandateVersion,
     authorize_financial_action,
 )
 
@@ -44,6 +45,15 @@ def test_missing_or_forged_mandate_fails_closed():
     with __import__("pytest").raises(MandateError) as exc:
         authorize_financial_action(action, _resolve(None), now=NOW)
     assert exc.value.code == "mandate_invalid"
+
+
+def test_trusted_resolver_marks_superseded_version_as_conflict():
+    with __import__("pytest").raises(MandateError) as exc:
+        authorize_financial_action(
+            ACTION, _resolve(StaleMandateVersion()), now=NOW
+        )
+    assert exc.value.code == "mandate_version_stale"
+    assert exc.value.status == 409
 
 
 def test_expired_and_revoked_mandates_are_denied():
