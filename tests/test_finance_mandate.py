@@ -56,6 +56,14 @@ def test_trusted_resolver_marks_superseded_version_as_conflict():
     assert exc.value.status == 409
 
 
+def test_cross_tenant_resolver_mismatch_is_indistinguishable_from_unknown():
+    foreign_record = {**RECORD, "tenant_id": "tenant-other"}
+    with __import__("pytest").raises(MandateError) as exc:
+        authorize_financial_action(ACTION, _resolve(foreign_record), now=NOW)
+    assert exc.value.code == "mandate_invalid"
+    assert exc.value.status == 403
+
+
 def test_expired_and_revoked_mandates_are_denied():
     for patch, expected in (
         ({"expires_at": NOW}, "mandate_expired"),

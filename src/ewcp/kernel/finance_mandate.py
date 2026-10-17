@@ -115,7 +115,10 @@ def authorize_financial_action(
         raise MandateError("mandate_invalid", "trusted mandate record is malformed")
 
     tenant = action.get("tenant_id")
-    if record.get("tenant_id") != tenant or record.get("subject") != action.get("requester"):
+    if record.get("tenant_id") != tenant:
+        # Do not let a mis-scoped resolver distinguish another tenant's ID.
+        raise MandateError("mandate_invalid", "mandate is unknown")
+    if record.get("subject") != action.get("requester"):
         raise MandateError("mandate_scope_denied", "mandate does not authorize this principal")
     if action.get("action_type") not in _string_set(record, "action_types"):
         raise MandateError("mandate_scope_denied", "mandate does not authorize this action")
