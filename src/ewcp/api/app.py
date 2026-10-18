@@ -1037,7 +1037,15 @@ def create_app(
         `source_refs.source_namespace` scopes the lookup; when it is
         absent the check can only be meaningful if the tenant has no
         tombstones at all — otherwise the proposal fails closed and the
-        caller must declare the namespace."""
+        caller must declare the namespace.
+
+        Honest limits: enforcement is against the CALLER-DECLARED
+        identity — `source_refs` sits inside the approval-bound hash so
+        the approver/policy is the check against mis-declaration, not
+        this gate. And the execute-time re-check narrows but does not
+        eliminate the TOCTOU window to bridge dispatch (a tombstone
+        landing in the gap dispatches anyway — the contract promises
+        re-check-at-execute, not atomicity)."""
         refs = pa.get("source_refs") if isinstance(pa, dict) else None
         ids = (refs or {}).get("source_doc_ids") or []
         if not ids:
@@ -1054,9 +1062,7 @@ def create_app(
             return None
         for nid in ids:
             hit = store.source_tombstone_hit(tenant, namespace, nid)
-            if hit is not None and hit["disposition"] in (
-                DENY_USE_DISPOSITIONS
-            ):
+            if hit is not None and hit["disposition"] in DENY_USE_DISPOSITIONS:
                 return ProposalError(
                     "source_invalidated",
                     f"source {namespace}:{nid} is denied for reuse "
@@ -2616,8 +2622,8 @@ def create_app(
     @app.get("/source-events")
     def list_source_events(
         request: Request,
-        since_seq: int = Query(default=0, ge=0),
-        limit: int = Query(default=100, ge=1, le=500),
+        since_seq: int = Query(default=0),
+        limit: int = Query(default=100),
     ):
         """The replay feed: tenant events with `seq > since_seq` in
         cursor order. Consumers persist `next_since_seq` and resume
@@ -2632,6 +2638,17 @@ def create_app(
                 403,
                 "unauthenticated",
                 "source events require a tenant key",
+            )
+        if (
+            not isinstance(since_seq, int)
+            or since_seq < 0
+            or not isinstance(limit, int)
+            or not 1 <= limit <= 500
+        ):
+            return _invoke_error(
+                422,
+                "schema_invalid",
+                "since_seq must be >= 0 and limit within 1..500",
             )
         rows = store.list_source_events(tenant, since_seq, limit)
         events = [event_view(r) for r in rows]

@@ -419,6 +419,75 @@ def test_other_namespace_same_native_id_not_denied(env):
     assert r.status_code == 200, r.text
 
 
+def test_whitespace_cannot_evasion_denial(env):
+    """Review regression: padded namespace/native_id must hit the SAME
+    tombstone — identity components are stored stripped."""
+    c = env["client"]
+    _post(c, _event("e-1", ns="erp.customer ", nid=" CUST-001",
+                    disposition="deny_reuse"))
+    pa = _pa()
+    pa["source_refs"]["source_namespace"] = "erp.customer"
+    pa["source_refs"]["source_doc_ids"] = ["CUST-001"]
+    r = _propose(c, pa)
+    assert r.status_code == 409
+    # and the reverse direction — padded declaration hits clean tombstone
+    pa["source_refs"]["source_doc_ids"] = ["CUST-001 "]
+    assert _propose(c, pa).status_code == 409
+
+
+def test_source_doc_ids_null_and_empty_rejected(env):
+    c = env["client"]
+    pa = _pa()
+    pa["source_refs"]["source_doc_ids"] = None
+    assert _propose(c, pa).status_code == 422
+    pa["source_refs"]["source_doc_ids"] = []
+    assert _propose(c, pa).status_code == 422
+    pa["source_refs"]["source_doc_ids"] = ["ok", "  "]
+    assert _propose(c, pa).status_code == 422
+    pa["source_refs"]["source_namespace"] = None
+    pa["source_refs"]["source_doc_ids"] = ["CUST-001"]
+    assert _propose(c, pa).status_code == 422
+
+
+def test_allow_reuse_then_hold_stays_lifted(env):
+    """hold after allow_reuse must NOT resurrect a denial."""
+    c = env["client"]
+    _post(c, _event("e-1", disposition="deny_reuse"))
+    _post(c, _event("e-2", disposition="allow_reuse"))
+    _post(c, _event("e-3", disposition="hold"))
+    assert (
+        c.get("/source-tombstones", headers=H_A).json()["tombstones"] == []
+    )
+    assert _propose(c).status_code == 200
+
+
+def test_execute_time_namespace_required_when_tombstone_mid_flight(env):
+    c = env["client"]
+    pa = _pa()
+    del pa["source_refs"]["source_namespace"]
+    r = _propose(c, pa)
+    assert r.status_code == 200, r.text
+    wid = r.json()["workrun_id"]
+    run = c.get(f"/workruns/{wid}", headers=H_A).json()
+    did = next(
+        d["decision_id"]
+        for d in run["pending_questions"]
+        if d.get("payload_hash")
+    )
+    assert (
+        c.post(
+            f"/workruns/{wid}/decisions",
+            json={"decision_id": did, "answer": "approve"},
+            headers={**H_A, **APP},
+        ).status_code
+        == 200
+    )
+    _post(c, _event("e-mid", disposition="deny_reuse"))
+    r = c.post(f"/workruns/{wid}/execute", headers=H_A)
+    assert r.status_code == 422
+    assert "source_namespace_required" in r.text
+
+
 def test_allow_reuse_after_tombstone_restores_write_path(env):
     c = env["client"]
     _post(c, _event("e-1", disposition="deny_reuse"))

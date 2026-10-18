@@ -55,7 +55,10 @@ def _nonempty_str(value: Any, field: str, max_len: int = _MAX_NAME) -> str:
             "schema_invalid",
             f"{field} must be a non-empty string of at most {max_len} chars",
         )
-    return value
+    # Identity components are stored in their canonical stripped form —
+    # the tombstone lookup is an exact match, so padding whitespace must
+    # not produce a distinct (missed) identity.
+    return value.strip()
 
 
 def validate_source_event(raw: Any, tenant: str) -> dict[str, Any]:
