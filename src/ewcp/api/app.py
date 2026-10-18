@@ -2519,7 +2519,6 @@ def create_app(
     from ewcp.kernel.release_gate import (
         ReleaseGateError,
         release_view,
-        unsatisfied,
         validate_check_record,
         validate_release_policy,
         validate_sha,
@@ -2583,6 +2582,19 @@ def create_app(
                 "artifact has no declared release policy — a check "
                 "without a gate is meaningless",
             )
+        if row == "released":
+            return _invoke_error(
+                409,
+                "release_sealed",
+                "artifact is released — the binding's check evidence is "
+                "immutable; declare a new artifact revision",
+            )
+        if row == "checks_full":
+            return _invoke_error(
+                422,
+                "schema_invalid",
+                "check evidence limit reached",
+            )
         return release_view(row)
 
     @app.post("/artifacts/{artifact_sha}/release")
@@ -2602,26 +2614,26 @@ def create_app(
         except ReleaseGateError as exc:
             return _invoke_error(exc.status, exc.code, str(exc))
         actor = _actor(request, None)
-        row = store.get_artifact_release(t, sha)
-        if row is None:
+        outcome, payload = store.try_release(
+            t, sha, actor, time.time()
+        )
+        if outcome == "absent":
             return _invoke_error(
                 422,
                 "release_policy_absent",
                 "artifact has no declared release policy — an approved "
                 "label cannot be minted without an operator gate",
             )
-        missing = unsatisfied(
-            {"required_checks": row["required_checks"]}, row["checks"]
-        )
-        if missing:
+        if outcome == "missing":
             return _invoke_error(
                 409,
                 "release_checks_unsatisfied",
-                f"required checks missing or failed: {missing}",
-                missing=missing,
+                f"required checks missing or failed: {payload}",
+                missing=payload,
             )
-        row = store.apply_release(t, sha, actor, time.time())
-        return release_view(row)
+        # "released" stamps; "already" replays the sealed binding —
+        # either way the wire shows the SAME original release record
+        return release_view(payload)
 
     @app.get("/artifacts/{artifact_sha}/release")
     def artifact_release_status(request: Request, artifact_sha: str):

@@ -150,15 +150,23 @@ def unsatisfied(policy: Mapping[str, Any], checks: list[dict]) -> list[str]:
 
 
 def release_view(row: Mapping[str, Any] | None) -> dict[str, Any]:
-    """The wire view — `none` when the artifact never got a gate."""
+    """The wire view — `none` when the artifact never got a gate. The
+    release binding is read ONLY from the immutable released_* columns
+    so a later policy re-declare can never repoint it."""
     if row is None:
         return {"status": RELEASE_NONE}
-    return {
+    view: dict[str, Any] = {
         "status": row["status"],
         "policy_version": row["policy_version"],
         "required_checks": row["required_checks"],
         "checks": row["checks"],
-        "released_by": row["released_by"],
-        "released_at": row["released_at"],
         "updated_at": row["updated_at"],
     }
+    if row["status"] == RELEASE_RELEASED:
+        view["release"] = {
+            "policy_version": row["released_policy_version"],
+            "checks": row["released_checks"],
+            "released_by": row["released_by"],
+            "released_at": row["released_at"],
+        }
+    return view

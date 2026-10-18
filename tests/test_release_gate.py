@@ -61,8 +61,8 @@ def test_full_gate_flow(c):
     assert r.status_code == 200
     body = r.json()
     assert body["status"] == "released"
-    assert body["policy_version"] == "v1"
-    assert body["released_by"] == "user:app@tenant:tenant-a"
+    assert body["release"]["policy_version"] == "v1"
+    assert body["release"]["released_by"] == "user:app@tenant:tenant-a"
 
 
 def test_edit_invalidates_disposition(c):
@@ -73,7 +73,6 @@ def test_edit_invalidates_disposition(c):
     r = c.get(f"/artifacts/{SHA2}/release", headers=H_A)
     assert r.json()["status"] == "none"
     assert c.post(f"/artifacts/{SHA2}/release", headers={**H_A, "X-Ewcp-Actor": "user:app"}).status_code == 422
-    assert r is not None
 
 
 def test_check_without_policy_is_meaningless(c):
@@ -100,6 +99,58 @@ def test_schema_fail_closed(c):
         assert r.json()["error"] == "schema_invalid"
     r = c.post(f"/artifacts/{SHA}/checks", json={"name": "x", "passed": "yes", "verifier": "v"}, headers=H_A)
     assert r.status_code == 422
+
+
+def _released(c):
+    """Drive one artifact through policy->check->release."""
+    c.put(f"/artifacts/{SHA}/release-policy",
+          json={"required_checks": ["x"], "policy_version": "v1"},
+          headers=H_A)
+    c.post(f"/artifacts/{SHA}/checks",
+           json={"name": "x", "passed": True, "verifier": "v"},
+           headers=H_A)
+    return c.post(f"/artifacts/{SHA}/release",
+                  headers={**H_A, "X-Ewcp-Actor": "user:app"})
+
+
+def test_policy_redeclare_keeps_immutable_binding(c):
+    """Review F1: re-declaring the gate AFTER release must not repoint
+    the binding — released_policy_version stays v1 while the current
+    gate may be v2."""
+    _released(c)
+    c.put(f"/artifacts/{SHA}/release-policy",
+          json={"required_checks": ["y"], "policy_version": "v2"},
+          headers=H_A)
+    body = c.get(f"/artifacts/{SHA}/release", headers=H_A).json()
+    assert body["status"] == "released"
+    assert body["policy_version"] == "v2"          # current gate moved
+    assert body["release"]["policy_version"] == "v1"  # binding didn't
+    assert body["release"]["checks"][0]["name"] == "x"
+    assert body["release"]["released_by"] == "user:app@tenant:tenant-a"
+
+
+def test_rerelease_never_rewrites_approver(c):
+    """Review F3: a second /release by ANY holder of the tenant key is
+    an idempotent replay — the recorded approver is never laundered."""
+    _released(c)
+    r = c.post(f"/artifacts/{SHA}/release",
+               headers={**H_A, "X-Ewcp-Actor": "user:mallory"})
+    assert r.status_code == 200
+    rel = r.json()["release"]
+    assert rel["released_by"] == "user:app@tenant:tenant-a"  # not mallory
+
+
+def test_post_release_check_rejected(c):
+    """Review F4: check writes against a sealed binding are rejected —
+    the release evidence snapshot is the truth."""
+    _released(c)
+    r = c.post(f"/artifacts/{SHA}/checks",
+               json={"name": "x", "passed": False, "verifier": "v"},
+               headers=H_A)
+    assert r.status_code == 409
+    assert r.json()["error"] == "release_sealed"
+    body = c.get(f"/artifacts/{SHA}/release", headers=H_A).json()
+    assert body["release"]["checks"][0]["passed"] is True
 
 
 def test_tenant_isolation(c):
