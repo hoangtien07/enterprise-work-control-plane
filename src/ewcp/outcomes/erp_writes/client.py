@@ -112,6 +112,8 @@ _KNOWN_ERRCODES = frozenset(
         "proposal_hash_mismatch",
         "idempotency_payload_mismatch",
         "draft_violation",
+        "source_revision_conflict",
+        "source_missing",
         "unauthenticated",
         "validation_error",
         "upstream_error",
