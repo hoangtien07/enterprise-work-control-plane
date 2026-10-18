@@ -2553,6 +2553,13 @@ def create_app(
             t, sha, policy["required_checks"], policy["policy_version"],
             time.time(),
         )
+        if row == "released":
+            return _invoke_error(
+                409,
+                "release_sealed",
+                "artifact is released — the binding is sealed; a new "
+                "policy binds a new artifact revision (new sha)",
+            )
         return release_view(row)
 
     @app.post("/artifacts/{artifact_sha}/checks", status_code=201)
@@ -2592,7 +2599,7 @@ def create_app(
         if row == "checks_full":
             return _invoke_error(
                 422,
-                "schema_invalid",
+                "release_checks_full",
                 "check evidence limit reached",
             )
         return release_view(row)

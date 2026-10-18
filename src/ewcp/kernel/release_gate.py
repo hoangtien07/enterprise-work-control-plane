@@ -68,9 +68,9 @@ def _check_name(value: Any, field: str) -> str:
 
 def validate_release_policy(raw: Any) -> dict[str, Any]:
     """Declare the gate for one artifact — required check names +
-    policy_version. Re-declaring replaces the policy AND clears prior
-    check results + any pending (unreleased) state; a released row is
-    superseded only by an explicit new release."""
+    policy_version. Re-declaring on a PENDING row replaces the policy
+    AND clears prior check results; on a released row it is rejected
+    (release_sealed) — a new policy binds a new artifact revision."""
     if not isinstance(raw, Mapping):
         raise ReleaseGateError(
             "schema_invalid", "release policy must be an object"
@@ -96,9 +96,11 @@ def validate_release_policy(raw: Any) -> dict[str, Any]:
         )
     names = [_check_name(c, "required_checks[]") for c in checks]
     pv = raw.get("policy_version")
-    if not isinstance(pv, str) or not pv.strip():
+    if not isinstance(pv, str) or not pv.strip() or len(pv.strip()) > 128:
         raise ReleaseGateError(
-            "schema_invalid", "policy_version must be a non-empty string"
+            "schema_invalid",
+            "policy_version must be a non-empty string of at most "
+            "128 characters",
         )
     return {"required_checks": names, "policy_version": pv.strip()}
 
@@ -125,9 +127,15 @@ def validate_check_record(raw: Any) -> dict[str, Any]:
             "schema_invalid", "passed must be a bool"
         )
     verifier = raw.get("verifier")
-    if not isinstance(verifier, str) or not verifier.strip():
+    if (
+        not isinstance(verifier, str)
+        or not verifier.strip()
+        or len(verifier.strip()) > 256
+    ):
         raise ReleaseGateError(
-            "schema_invalid", "verifier must be a non-empty string"
+            "schema_invalid",
+            "verifier must be a non-empty string of at most 256 "
+            "characters",
         )
     return {
         "name": name,

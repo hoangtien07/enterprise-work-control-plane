@@ -2196,16 +2196,24 @@ class SqliteStore:
         policy_version: str,
         updated_at: float,
     ) -> dict[str, Any]:
-        """(Re)declare the gate: replaces policy, clears prior check
-        evidence and any pending state. A released row keeps its
-        release until a NEW release — the gate re-declare cannot
-        silently strip an approved disposition."""
+        """(Re)declare the gate on a PENDING row: replaces policy,
+        clears prior check evidence. On a released row returns the
+        literal ``"released"`` — a released binding is sealed; a new
+        policy binds a new artifact revision (new sha), never this
+        row."""
         with self._lock, self._conn:
             row = self._conn.execute(
                 "SELECT status FROM artifact_releases"
                 " WHERE tenant_id=? AND artifact_sha=?",
                 (tenant_id, artifact_sha),
             ).fetchone()
+            # A released row is SEALED — a new policy on the same sha
+            # would create dead config the gate could never honor
+            # (checks can't be recorded, release is already stamped).
+            # Content-addressing doctrine: a new policy binds a new
+            # artifact revision, not this sha.
+            if row is not None and row[0] == "released":
+                return "released"
             status = row[0] if row else "pending"
             self._conn.execute(
                 "INSERT INTO artifact_releases"

@@ -114,17 +114,18 @@ def _released(c):
 
 
 def test_policy_redeclare_keeps_immutable_binding(c):
-    """Review F1: re-declaring the gate AFTER release must not repoint
-    the binding — released_policy_version stays v1 while the current
-    gate may be v2."""
+    """Review F1+r2: re-declaring on a RELEASED row is rejected —
+    sealed binding stays untouched; a new policy binds a new sha."""
     _released(c)
-    c.put(f"/artifacts/{SHA}/release-policy",
-          json={"required_checks": ["y"], "policy_version": "v2"},
-          headers=H_A)
+    r = c.put(f"/artifacts/{SHA}/release-policy",
+              json={"required_checks": ["y"], "policy_version": "v2"},
+              headers=H_A)
+    assert r.status_code == 409
+    assert r.json()["error"] == "release_sealed"
     body = c.get(f"/artifacts/{SHA}/release", headers=H_A).json()
     assert body["status"] == "released"
-    assert body["policy_version"] == "v2"          # current gate moved
-    assert body["release"]["policy_version"] == "v1"  # binding didn't
+    assert body["policy_version"] == "v1"
+    assert body["release"]["policy_version"] == "v1"
     assert body["release"]["checks"][0]["name"] == "x"
     assert body["release"]["released_by"] == "user:app@tenant:tenant-a"
 
