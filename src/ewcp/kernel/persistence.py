@@ -2195,7 +2195,7 @@ class SqliteStore:
         required_checks: list[str],
         policy_version: str,
         updated_at: float,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | str:
         """(Re)declare the gate on a PENDING row: replaces policy,
         clears prior check evidence. On a released row returns the
         literal ``"released"`` — a released binding is sealed; a new
