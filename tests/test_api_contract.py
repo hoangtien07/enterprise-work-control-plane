@@ -452,6 +452,14 @@ def test_verify_deep_echoed_fields_do_not_500(client):
         ],
     )
     assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code}"
+    if resp.status_code == 200:
+        # pins the fix: container echoes must be scalar-coerced —
+        # reverting _echo_scalar surfaces the raw lists here
+        body = resp.json()
+        assert body["manifest_hash"] == "list"
+        arts = body["artifacts"]
+        assert arts and arts[0]["expected_sha256"] == "list"
+        assert arts[0]["name"] == "list"
 
 
 # -- GET /workruns/{id} counts + /outcome payload ----------------------------
