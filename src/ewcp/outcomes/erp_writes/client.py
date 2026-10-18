@@ -288,6 +288,53 @@ class ErpWriteClient:
             )
         return rows[0] if rows else None
 
+    def source_state(self, source_refs: Mapping[str, Any]) -> dict | None:
+        """R5-04 precondition oracle (kernel ``WriteClient`` extension):
+        read the current revision of each bound source doc.
+
+        Mechanism-tier binding contract: ``source_refs.source_namespace``
+        is the ERP DocType the write depends on and each
+        ``source_doc_ids`` entry is a doc name in it; the revision is
+        the sorted join of the docs' ``modified`` stamps. A missing doc
+        yields a ``missing:<name>`` member (drift -> conflict, honest).
+        Any transport/HTTP/parse failure raises ``WriteBridgeError`` —
+        indeterminate, never guessed."""
+        ns = source_refs.get("source_namespace")
+        ids = source_refs.get("source_doc_ids") or []
+        if not ns or not ids:
+            raise WriteBridgeError(
+                "source_state requires source_namespace + source_doc_ids"
+            )
+        stamps: list[str] = []
+        for name in ids:
+            try:
+                resp = self._http.get(
+                    f"/api/resource/{ns}/{name}",
+                    params={"fields": json.dumps(["modified"])},
+                    headers=self._headers,
+                )
+            except Exception as exc:
+                raise WriteBridgeError(
+                    f"source_state transport error: {exc}"
+                ) from exc
+            if resp.status_code == 404:
+                stamps.append(f"missing:{name}")
+                continue
+            if resp.status_code != 200:
+                raise WriteBridgeError(
+                    f"source_state HTTP {resp.status_code}: "
+                    f"{resp.text[:200]}"
+                )
+            body = self._json(resp)
+            data = body.get("data") if isinstance(body, dict) else None
+            modified = data.get("modified") if isinstance(data, dict) else None
+            if not isinstance(modified, str) or not modified:
+                raise WriteBridgeError(
+                    f"source_state 200 without data.modified for {name!r}"
+                )
+            stamps.append(f"{name}@{modified}")
+        return {"revision": "|".join(sorted(stamps))}
+
     # -- low-level -------------------------------------------------------
 
     def _request(

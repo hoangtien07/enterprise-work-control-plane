@@ -72,6 +72,7 @@ PA = {
     "tenant_id": "tenant-a",
     "source_refs": {
         "source_doc_ids": ["CUST-001"],
+        "source_namespace": "Customer",
         "source_revision": "rev-1",
     },
     "idempotency_key": "po-1",
@@ -192,6 +193,7 @@ def test_source_revision_is_validated_and_hashed():
         "transaction_date": "2026-10-18",
         "source_refs": {
             "source_doc_ids": ["d1"],
+            "source_namespace": "Customer",
             "source_revision": "rev-1",
         },
         "requester": "user:req@tenant:tenant-a",
@@ -211,7 +213,8 @@ def test_source_revision_is_validated_and_hashed():
     h1 = payload_hash_of(canonical_payload(pa))
     pa2 = validate_proposed_action(
         {**base, "source_refs": {
-            "source_doc_ids": ["d1"], "source_revision": "rev-2"}},
+            "source_doc_ids": ["d1"], "source_namespace": "Customer",
+            "source_revision": "rev-2"}},
         capability_id="pack:erp_write_po",
         tenant_id="tenant-a",
         requester="user:req@tenant:tenant-a",
@@ -220,12 +223,64 @@ def test_source_revision_is_validated_and_hashed():
     assert payload_hash_of(canonical_payload(pa2)) != h1
     import pytest
 
+    # explicit null / blank revision is rejected, never silently skipped
+    for bad in (None, "  "):
+        with pytest.raises(Exception):
+            validate_proposed_action(
+                {**base, "source_refs": {
+                    "source_doc_ids": ["d1"], "source_namespace": "Customer",
+                    "source_revision": bad}},
+                capability_id="pack:erp_write_po",
+                tenant_id="tenant-a",
+                requester="user:req@tenant:tenant-a",
+                now=1800000000.0,
+            )
+    # revision without the identity it binds -> schema_invalid
+    for refs in (
+        {"source_doc_ids": ["d1"], "source_revision": "rev-1"},
+        {"source_namespace": "Customer", "source_revision": "rev-1"},
+    ):
+        with pytest.raises(Exception):
+            validate_proposed_action(
+                {**base, "source_refs": refs},
+                capability_id="pack:erp_write_po",
+                tenant_id="tenant-a",
+                requester="user:req@tenant:tenant-a",
+                now=1800000000.0,
+            )
+
+
+def test_production_client_source_state_via_mock():
+    """ErpWriteClient.source_state against httpx.MockTransport — the
+    production precondition oracle reads each bound doc's `modified`."""
+    import httpx
+    import json as _json
+    from ewcp.outcomes.erp_writes.client import ErpWriteClient
+
+    def handler(request):
+        if request.url.path == "/api/resource/Customer/CUST-001":
+            return httpx.Response(
+                200, json={"data": {"modified": "2026-10-17 10:00:00"}}
+            )
+        return httpx.Response(404, json={})
+
+    c = ErpWriteClient(
+        "https://erp.test", "k", "s",
+        http=httpx.Client(
+            base_url="https://erp.test",
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+    state = c.source_state(
+        {"source_namespace": "Customer", "source_doc_ids": ["CUST-001"]}
+    )
+    assert state == {"revision": "CUST-001@2026-10-17 10:00:00"}
+    # missing doc -> missing marker (conflict on compare, not a crash)
+    state2 = c.source_state(
+        {"source_namespace": "Customer", "source_doc_ids": ["GONE"]}
+    )
+    assert "missing:GONE" in state2["revision"]
+    import pytest
+
     with pytest.raises(Exception):
-        validate_proposed_action(
-            {**base, "source_refs": {
-                "source_doc_ids": ["d1"], "source_revision": "  "}},
-            capability_id="pack:erp_write_po",
-            tenant_id="tenant-a",
-            requester="user:req@tenant:tenant-a",
-            now=1800000000.0,
-        )
+        c.source_state({"source_doc_ids": ["x"]})

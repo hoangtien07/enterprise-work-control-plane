@@ -92,6 +92,7 @@ _SOURCE_REF_FIELDS = frozenset(
         "invocation_id",
         "execution_run_id",
         "source_doc_ids",
+        "source_namespace",
         "source_revision",
     }
 )
@@ -229,13 +230,15 @@ def _validate_source_refs(raw: Any) -> dict:
             f"source_refs carries undeclared fields: {sorted(extra)}",
         )
     out: dict[str, Any] = {}
+    # explicit null on a declared key is rejected, never silently skipped
     for k in (
         "workrun_id",
         "invocation_id",
         "execution_run_id",
+        "source_namespace",
         "source_revision",
     ):
-        if raw.get(k) is not None:
+        if k in raw:
             out[k] = _nonempty_str(raw[k], f"source_refs.{k}")
     ids = raw.get("source_doc_ids")
     if ids is not None:
@@ -247,6 +250,16 @@ def _validate_source_refs(raw: Any) -> dict:
                 "source_refs.source_doc_ids must be a string array",
             )
         out["source_doc_ids"] = list(ids)
+    # a declared revision is meaningless without the identity it
+    # binds — require the full (namespace + doc ids) tuple
+    if "source_revision" in out and (
+        "source_namespace" not in out or not out.get("source_doc_ids")
+    ):
+        raise ProposalError(
+            "schema_invalid",
+            "source_refs.source_revision requires source_namespace "
+            "and source_doc_ids",
+        )
     return out
 
 
