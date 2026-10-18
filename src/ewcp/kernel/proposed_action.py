@@ -167,7 +167,10 @@ def _nonempty_str(value: Any, field: str) -> str:
         raise ProposalError(
             "schema_invalid", f"{field} must be a non-empty string"
         )
-    return value
+    # Store the canonical stripped form — source identity fields are
+    # matched exactly at the bridge/precondition boundary, so padding
+    # must not create a silently-missed lookup.
+    return value.strip()
 
 
 def _validate_items(raw: Any) -> list[dict]:
@@ -240,16 +243,22 @@ def _validate_source_refs(raw: Any) -> dict:
     ):
         if k in raw:
             out[k] = _nonempty_str(raw[k], f"source_refs.{k}")
-    ids = raw.get("source_doc_ids")
-    if ids is not None:
-        if not isinstance(ids, list) or not all(
-            isinstance(s, str) for s in ids
+    if "source_doc_ids" in raw:
+        ids = raw["source_doc_ids"]
+        if (
+            not isinstance(ids, list)
+            or not ids
+            or len(ids) > 100
+            or not all(
+                isinstance(s, str) and s.strip() for s in ids
+            )
         ):
             raise ProposalError(
                 "schema_invalid",
-                "source_refs.source_doc_ids must be a string array",
+                "source_refs.source_doc_ids must be a non-empty string "
+                "array of at most 100 entries",
             )
-        out["source_doc_ids"] = list(ids)
+        out["source_doc_ids"] = [s.strip() for s in ids]
     # a declared revision is meaningless without the identity it
     # binds — require the full (namespace + doc ids) tuple
     if "source_revision" in out and (

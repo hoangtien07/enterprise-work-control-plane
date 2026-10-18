@@ -37,13 +37,25 @@ records the shipped semantics.
 
 3. **`UNKNOWN` representation.** Per §6/§10 no new TaskStatus: the
    reconcile outcome is a label on `proposed_action.write.state`
-   (`created|replayed|mismatch|rejected|unknown`). Run mapping: a
-   deterministic reject or hash mismatch → FAILED (a definitive
-   negative verdict IS the end-state); `created`/`replayed` →
-   CANDIDATE_COMPLETE (the write self-reports done — seal/acceptance
-   is the pack wave's manifest job); `unknown` → the run parks
-   AWAITING_INPUT — an operator reconcile is the missing input, the
-   attempt evidence (times, key, per-call `request_id`) rides the view.
+   (`created|replayed|mismatch|rejected|defect|unknown|
+   precondition_conflict`). Run mapping: a deterministic reject, hash
+   mismatch, readback contract violation (`defect`) or a declared
+   source precondition that conflicts (`precondition_conflict`, R5-04)
+   → FAILED (a definitive negative verdict IS the end-state);
+   `created`/`replayed` → CANDIDATE_COMPLETE (the write self-reports
+   done — seal/acceptance is the pack wave's manifest job);
+   `unknown` → the run parks AWAITING_INPUT — an operator reconcile is
+   the missing input, the attempt evidence (times, key, per-call
+   `request_id`) rides the view.
+
+   R5-04 amendment: when `source_refs` carries `source_revision`
+   (requires `source_namespace` + `source_doc_ids`), the dispatch
+   calls the bridge's `source_state` oracle before EVERY create
+   attempt; a drifted revision or a `missing` bound doc is a
+   deterministic `precondition_conflict` (zero effect), an
+   indeterminate read is `unknown`. The read→create pair is NOT
+   atomic — the precondition narrows the stale-approval window to the
+   dispatch gap; it is not a lock on the source (TOCTOU noted).
 
 4. **Per-attempt `request_id`.** §6 requires `X-Frappe-Request-Id` in
    `[0-9a-f]{8,64}` per bridge call; the kernel mints a uuid4-hex id

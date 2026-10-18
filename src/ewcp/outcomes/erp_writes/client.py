@@ -37,6 +37,7 @@ from __future__ import annotations
 import json
 import os
 from typing import Any, Mapping
+from urllib.parse import quote
 
 import httpx
 
@@ -294,22 +295,31 @@ class ErpWriteClient:
 
         Mechanism-tier binding contract: ``source_refs.source_namespace``
         is the ERP DocType the write depends on and each
-        ``source_doc_ids`` entry is a doc name in it; the revision is
-        the sorted join of the docs' ``modified`` stamps. A missing doc
-        yields a ``missing:<name>`` member (drift -> conflict, honest).
-        Any transport/HTTP/parse failure raises ``WriteBridgeError`` —
-        indeterminate, never guessed."""
+        ``source_doc_ids`` entry is a doc name in it.
+
+        The ``revision`` the proposer declares in
+        ``source_refs.source_revision`` must equal what this oracle
+        produces: canonical JSON of the sorted ``[name, modified]``
+        pairs — ``json.dumps(sorted([[name, modified], ...]),
+        separators=(",", ":"), ensure_ascii=False)`` — so arbitrary
+        doc-name/modified characters cannot alias a different doc set.
+        Missing docs report under ``missing`` (a structured field the
+        kernel treats as an unconditional conflict — never foldable
+        into a forgeable revision string). Any transport/HTTP/parse
+        failure raises ``WriteBridgeError`` — indeterminate, never
+        guessed."""
         ns = source_refs.get("source_namespace")
         ids = source_refs.get("source_doc_ids") or []
         if not ns or not ids:
             raise WriteBridgeError(
                 "source_state requires source_namespace + source_doc_ids"
             )
-        stamps: list[str] = []
+        pairs: list[list[str]] = []
+        missing: list[str] = []
         for name in ids:
             try:
                 resp = self._http.get(
-                    f"/api/resource/{ns}/{name}",
+                    f"/api/resource/{quote(ns, safe='')}/{quote(name, safe='')}",
                     params={"fields": json.dumps(["modified"])},
                     headers=self._headers,
                 )
@@ -318,7 +328,7 @@ class ErpWriteClient:
                     f"source_state transport error: {exc}"
                 ) from exc
             if resp.status_code == 404:
-                stamps.append(f"missing:{name}")
+                missing.append(name)
                 continue
             if resp.status_code != 200:
                 raise WriteBridgeError(
@@ -332,8 +342,15 @@ class ErpWriteClient:
                 raise WriteBridgeError(
                     f"source_state 200 without data.modified for {name!r}"
                 )
-            stamps.append(f"{name}@{modified}")
-        return {"revision": "|".join(sorted(stamps))}
+            pairs.append([name, modified])
+        out: dict[str, Any] = {
+            "revision": json.dumps(
+                sorted(pairs), separators=(",", ":"), ensure_ascii=False
+            )
+        }
+        if missing:
+            out["missing"] = missing
+        return out
 
     # -- low-level -------------------------------------------------------
 

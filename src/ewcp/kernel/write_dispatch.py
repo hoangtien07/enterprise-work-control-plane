@@ -350,9 +350,23 @@ def _check_source_precondition(
     attempt — a drift is a deterministic conflict, an indeterminate
     read is `unknown`, and a bridge without `source_state` fails closed
     rather than silently skipping the check. Returns None when the
-    precondition passes or was never declared."""
+    precondition passes or was never declared.
+
+    Honest limit: the revision read and the subsequent create are NOT
+    atomic — a source drifting between the two slips through (TOCTOU).
+    The precondition bounds the stale-approval window to the dispatch
+    gap; it is a narrow-at-execute control, not a lock on the source.
+
+    A returned `{"missing": [...]}` member means one or more bound docs
+    are GONE — that is an unconditional conflict, never comparable
+    against any declared revision (a "missing" string marker inside the
+    revision string itself would be forgeable in-band)."""
     refs = pa.get("source_refs")
-    expected = (refs or {}).get("source_revision") if isinstance(refs, Mapping) else None
+    expected = (
+        (refs or {}).get("source_revision")
+        if isinstance(refs, Mapping)
+        else None
+    )
     if expected is None:
         return None
     events.append(
@@ -379,6 +393,27 @@ def _check_source_precondition(
         return WriteOutcome(
             WRITE_UNKNOWN,
             error="precondition_unreachable",
+            events=tuple(events),
+        )
+    except Exception as exc:
+        # a checker that violates its own contract is indeterminate —
+        # fail safe as `unknown` with evidence, never propagate
+        events[-1]["outcome"] = "error"
+        events[-1]["error"] = type(exc).__name__
+        return WriteOutcome(
+            WRITE_UNKNOWN,
+            error="precondition_unreachable",
+            events=tuple(events),
+        )
+    missing = (
+        state.get("missing") if isinstance(state, Mapping) else None
+    )
+    if missing:
+        events[-1]["outcome"] = "conflict"
+        return WriteOutcome(
+            WRITE_PRECONDITION_CONFLICT,
+            error="source_missing",
+            observed=state if isinstance(state, Mapping) else None,
             events=tuple(events),
         )
     current = state.get("revision") if isinstance(state, Mapping) else None

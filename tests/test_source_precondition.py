@@ -23,14 +23,12 @@ class Stub:
     """Scriptable write client; `source_state` is present unless
     `has_source_state=False` removes the attribute."""
 
-    def __init__(self, *, has_source_state=True):
+    def __init__(self):
         self.calls = []
         self.revision = "rev-1"
         self.state_error = None
         self.create_plan = []
         self.lookup_rows = {}
-        if not has_source_state:
-            self._no_state = True
 
     def create(self, payload, *, request_id):
         self.calls.append(("create", request_id))
@@ -53,16 +51,10 @@ class Stub:
         return self.lookup_rows.get(key)
 
     def source_state(self, refs):
-        if getattr(self, "_no_state", False):
-            raise AttributeError("no source_state")
         self.calls.append(("precondition", refs))
         if self.state_error is not None:
             raise self.state_error
         return {"revision": self.revision}
-
-
-class NoStateClient(Stub):
-    source_state = None  # attribute present but not callable
 
 
 PA = {
@@ -121,6 +113,34 @@ def test_unreachable_check_is_unknown_no_effect():
     out = execute_governed_write(c, PA)
     assert out.state == WRITE_UNKNOWN
     assert out.error == "precondition_unreachable"
+    assert not any(e["kind"] == "create" for e in out.events)
+
+
+def test_checker_contract_violation_is_unknown_not_500():
+    """A source_state raising a non-WriteBridgeError must not propagate
+    as an HTTP 500 — the check is indeterminate."""
+    c = Stub()
+    c.state_error = RuntimeError("checker exploded")
+    out = execute_governed_write(c, PA)
+    assert out.state == WRITE_UNKNOWN
+    assert out.error == "precondition_unreachable"
+    assert out.events[0]["error"] == "RuntimeError"
+
+
+def test_missing_source_doc_is_unconditional_conflict():
+    """A bound doc that is GONE conflicts regardless of the declared
+    revision — the structured `missing` field cannot be forged as a
+    revision string."""
+    c = Stub()
+
+    def gone(refs):
+        return {"revision": "rev-1", "missing": ["CUST-001"]}
+
+    c.source_state = gone
+    # declared revision EQUALS the returned aggregate — still conflicts
+    out = execute_governed_write(c, PA)
+    assert out.state == WRITE_PRECONDITION_CONFLICT
+    assert out.error == "source_missing"
     assert not any(e["kind"] == "create" for e in out.events)
 
 
@@ -248,6 +268,17 @@ def test_source_revision_is_validated_and_hashed():
                 requester="user:req@tenant:tenant-a",
                 now=1800000000.0,
             )
+    # explicit null source_doc_ids is invalid — never silently dropped
+    with pytest.raises(Exception):
+        validate_proposed_action(
+            {**base, "source_refs": {
+                "source_doc_ids": None, "source_namespace": "Customer",
+                "source_revision": "rev-1"}},
+            capability_id="pack:erp_write_po",
+            tenant_id="tenant-a",
+            requester="user:req@tenant:tenant-a",
+            now=1800000000.0,
+        )
 
 
 def test_production_client_source_state_via_mock():
@@ -274,12 +305,13 @@ def test_production_client_source_state_via_mock():
     state = c.source_state(
         {"source_namespace": "Customer", "source_doc_ids": ["CUST-001"]}
     )
-    assert state == {"revision": "CUST-001@2026-10-17 10:00:00"}
-    # missing doc -> missing marker (conflict on compare, not a crash)
+    assert state == {"revision": '[["CUST-001","2026-10-17 10:00:00"]]'}
+    # missing doc -> structured `missing` field (unconditional conflict
+    # at the kernel — never an in-band revision marker)
     state2 = c.source_state(
         {"source_namespace": "Customer", "source_doc_ids": ["GONE"]}
     )
-    assert "missing:GONE" in state2["revision"]
+    assert state2 == {"revision": "[]", "missing": ["GONE"]}
     import pytest
 
     with pytest.raises(Exception):
