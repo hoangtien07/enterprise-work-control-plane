@@ -171,6 +171,15 @@ def test_create_posts_bound_payload_and_returns_read_back():
          "proposal_expired"),
         (_err("DefectAlarm", "draft_violation: docstatus 1", 500),
          "draft_violation"),
+        # R5-04 bridge precondition rejections (erp-r5-04 write-point
+        # check) map to their own codes, never collapse to
+        # upstream_error
+        (_err("SourcePreconditionConflict",
+              "source_revision_conflict: drifted", 409),
+         "source_revision_conflict"),
+        (_err("SourcePreconditionConflict",
+              "source_missing: bound source gone", 409),
+         "source_missing"),
         # untyped EWCPBridgeError — code recovered from message prefix
         (_err("EWCPBridgeError", "proposal_hash_mismatch: bound h",
               400), "proposal_hash_mismatch"),
