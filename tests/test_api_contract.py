@@ -320,9 +320,28 @@ def test_verify_tolerates_tuple_deliverable_refs(client):
     ev["manifest"] = man
     resp = client.post(
         "/verify",
-        files=[("evidence_json", ("evidence.json", json.dumps(ev)))],
+        files=[
+            ("evidence_json", ("evidence.json", json.dumps(ev))),
+            ("files", ("seed.bin", b"x")),
+        ],
     )
     # a verdict (or validation error) — never a 500 crash
+    assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code} {resp.text[:200]}"
+
+
+def test_verify_tolerates_malformed_checks(client):
+    """Non-dict check entries in an uploaded manifest must not crash
+    the canonical recompute — same class as the deliverable tuples."""
+    wid = _sealed_recon_run(client)
+    ev = client.get(f"/workruns/{wid}/evidence").json()
+    (ev.get("manifest") or {})["checks"] = ["not-a-dict", None, 42]
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", json.dumps(ev))),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
     assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code} {resp.text[:200]}"
 
 

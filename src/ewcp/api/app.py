@@ -5165,20 +5165,23 @@ def create_app(
                 }
             return {"deliverable_id": None, "sha256": None, "kind": None, "name": None}
 
+        def _check_ref(c):
+            return c if isinstance(c, dict) else {}
+
         man_pre = ev.get("manifest", {})
         loose_names = {
             (dd := _deliv_ref(d)).get("deliverable_id"): dd.get("name")
             for d in ev.get("deliverables", [])
         }
         declared = {
-            (dd := _deliv_ref(d))["deliverable_id"]: (
+            dd["deliverable_id"]: (
                 dd.get("sha256", ""),
                 dd.get("name")
                 or loose_names.get(dd["deliverable_id"])
                 or dd["deliverable_id"],
             )
             for d in man_pre.get("deliverables", ev.get("deliverables", []))
-            if dd["deliverable_id"]
+            if (dd := _deliv_ref(d))["deliverable_id"]
         }
         artifacts = []
         for did, (want_sha, want_name) in declared.items():
@@ -5210,11 +5213,11 @@ def create_app(
                 "workrun_id": man.get("workrun_id") or ev.get("workrun_id"),
                 "checks": [
                     [
-                        c.get("name"),
-                        c.get("result"),
-                        c.get("detail"),
-                        c.get("validator_ref"),
-                        c.get("evidence_hash"),
+                        (cc := _check_ref(c)).get("name"),
+                        cc.get("result"),
+                        cc.get("detail"),
+                        cc.get("validator_ref"),
+                        cc.get("evidence_hash"),
                     ]
                     for c in checks
                 ],
