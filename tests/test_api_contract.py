@@ -372,6 +372,39 @@ def test_verify_tolerates_malformed_container_shapes(client):
         ],
     )
     assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code} {resp.text[:200]}"
+    # truthy non-iterable array fields — `or []` alone doesn't guard 42
+    ev["manifest"] = {"deliverables": 42, "checks": 42}
+    ev["deliverables"] = 42
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", json.dumps(ev))),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
+    assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code} {resp.text[:200]}"
+    # unhashable deliverable_id (list/dict) — truthy but unhashable, used
+    # as dict key in loose_names/declared comprehensions
+    ev["deliverables"] = [{"deliverable_id": [1], "sha256": "x"}]
+    ev["manifest"] = {"deliverables": [{"deliverable_id": {"a": 1}}]}
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", json.dumps(ev))),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
+    assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code} {resp.text[:200]}"
+    # non-str manifest_hash/seal — _seal_ok must not crash
+    ev["manifest"] = {"manifest_hash": 42, "seal": {}}
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", json.dumps(ev))),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
+    assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code} {resp.text[:200]}"
 
 
 # -- GET /workruns/{id} counts + /outcome payload ----------------------------

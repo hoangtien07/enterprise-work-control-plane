@@ -5125,7 +5125,7 @@ def create_app(
         try:
             ev_bytes = await evidence_json.read(max_unpacked_bytes + 1)
             ev = json.loads(ev_bytes)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             raise HTTPException(400, f"evidence_json: not json ({exc})")
         # per-file caps alone can't bound a many-file request — track
         # aggregate so chunked-without-Content-Length uploads stop at
@@ -5168,14 +5168,23 @@ def create_app(
         def _check_ref(c):
             return c if isinstance(c, dict) else {}
 
+        def _as_list(v):
+            return v if isinstance(v, list) else []
+
+        def _hashable_id(v):
+            # an attacker can upload dict/list deliverable_ids — truthy
+            # but unhashable, so they crash the dict comprehensions below
+            return v if isinstance(v, (str, int, float, bool)) else None
+
         if not isinstance(ev, dict):
             raise HTTPException(400, "evidence_json must be a JSON object")
         man_pre = ev.get("manifest", {})
         if not isinstance(man_pre, dict):
             man_pre = {}
         loose_names = {
-            (dd := _deliv_ref(d)).get("deliverable_id"): dd.get("name")
-            for d in (ev.get("deliverables") or [])
+            dd["deliverable_id"]: dd.get("name")
+            for d in _as_list(ev.get("deliverables"))
+            if _hashable_id((dd := _deliv_ref(d)).get("deliverable_id")) is not None
         }
         declared = {
             dd["deliverable_id"]: (
@@ -5184,8 +5193,9 @@ def create_app(
                 or loose_names.get(dd["deliverable_id"])
                 or dd["deliverable_id"],
             )
-            for d in (man_pre.get("deliverables") or ev.get("deliverables") or [])
+            for d in _as_list(man_pre.get("deliverables")) or _as_list(ev.get("deliverables"))
             if (dd := _deliv_ref(d)).get("deliverable_id")
+            and _hashable_id(dd["deliverable_id"]) is not None
         }
         artifacts = []
         for did, (want_sha, want_name) in declared.items():
@@ -5213,7 +5223,7 @@ def create_app(
         man = ev.get("manifest", {})
         if not isinstance(man, dict):
             man = {}
-        checks = man.get("checks") or []
+        checks = man.get("checks")
         canonical = json.dumps(
             {
                 "workrun_id": man.get("workrun_id") or ev.get("workrun_id"),
@@ -5225,7 +5235,7 @@ def create_app(
                         cc.get("validator_ref"),
                         cc.get("evidence_hash"),
                     ]
-                    for c in checks
+                    for c in _as_list(checks)
                 ],
                 "deliverables": [
                     [
@@ -5233,7 +5243,7 @@ def create_app(
                         dd.get("kind"),
                         dd.get("sha256"),
                     ]
-                    for d in (man.get("deliverables") or [])
+                    for d in _as_list(man.get("deliverables"))
                 ],
             },
             sort_keys=True,
@@ -5248,7 +5258,13 @@ def create_app(
         # retired keys usable until removed). When a key is configured a
         # manifest without a valid seal fails closed; without a key
         # (dev) authenticity is unprovable and reported as such
-        seal_ok = _seal_ok(man.get("manifest_hash"), man.get("seal"))
+        # coerce to str — manifest_hash/seal come from the upload and may
+        # be non-str (42, {}, []) which AttributeError/TypeError inside
+        # compute_seal / hmac.compare_digest
+        seal_ok = _seal_ok(
+            str(man.get("manifest_hash")) if man.get("manifest_hash") is not None else None,
+            str(man.get("seal")) if man.get("seal") is not None else None,
+        )
         ok = (
             manifest_ok
             and seal_ok is not False
