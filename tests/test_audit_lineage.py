@@ -489,6 +489,43 @@ def test_schema_validation(env):
         assert r.json()["error"] == "schema_invalid", (url, r.text)
 
 
+def test_integrity_corrupt_payload_reports_altered_event(env):
+    """A non-JSON payload_json row must surface as altered_event via
+    the _corrupt sentinel — never an unhandled 500 (review r2 nit)."""
+    c = env["client"]
+    _propose(c)
+    db = _raw_db(env)
+    db.execute(
+        "UPDATE audit_events SET payload_json='not-json' WHERE seq=1"
+    )
+    db.commit()
+    db.close()
+    r = _integrity(c)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is False
+    assert any(f["kind"] == "altered_event" for f in body["failures"])
+
+
+def test_integrity_midchain_window_anchors(env):
+    """since_seq>0 verifies a window anchored on the stored
+    predecessor — and catches its absence."""
+    c = env["client"]
+    _propose(c)
+    _propose(c)
+    body = _integrity(c, since_seq=1).json()
+    assert body["ok"] is True, body["failures"]
+    assert body["checked_events"] >= 1
+    # predecessor row removed → window can no longer anchor
+    db = _raw_db(env)
+    db.execute("DELETE FROM audit_events WHERE seq=1")
+    db.commit()
+    db.close()
+    body = _integrity(c, since_seq=1).json()
+    assert body["ok"] is False
+    assert any(f["kind"] == "missing_segment" for f in body["failures"])
+
+
 def test_event_hash_is_recomputable(env):
     """Unit-level: stored event_hash must equal the canonical recompute
     — the link the integrity check relies on."""
