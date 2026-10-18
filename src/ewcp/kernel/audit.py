@@ -155,7 +155,11 @@ def check_payload(kind: str, payload: Mapping[str, Any]) -> None:
 
 def workrun_digest(task_json: str) -> str:
     """Digest over the stored task_json column text — recomputable
-    byte-for-byte from the row."""
+    byte-for-byte from the row. Deliberate scope: status/receipt/
+    deliverables columns legitimately change between saves and are NOT
+    covered — run-row edits of those fields are outside tamper
+    evidence (the sealed manifest is the attested readback); the
+    workrun subject exists for removal attestation."""
     return sha256_hex(task_json)
 
 

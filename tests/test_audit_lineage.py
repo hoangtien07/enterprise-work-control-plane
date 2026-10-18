@@ -401,6 +401,37 @@ def test_source_revocation_in_audit_no_derived_leak(env):
     assert "policy" not in ev["payload"]
 
 
+def test_purge_disposition_appears_in_trace_revocations(env):
+    """purge_content_retain_audit is the retain-audit disposition —
+    the trace must surface it, never silently drop it (review r1 F1)."""
+    c = env["client"]
+    wid = _propose(c).json()["workrun_id"]
+    c.post(
+        "/source-events",
+        json={
+            "version": "1",
+            "event_id": "rev-purge",
+            "tenant_id": "tenant-a",
+            "source": {"namespace": "erp.customer", "native_id": "CUST-001"},
+            "disposition": "purge_content_retain_audit",
+            "policy": {
+                "policy_id": "pol-1",
+                "policy_version": "1",
+                "reason_code": "source_revoked",
+            },
+            "emitted_at": 1_800_000_000.0,
+        },
+        headers=H_A,
+    )
+    tr = c.get(f"/audit/trace/{wid}", headers=H_A)
+    assert tr.status_code == 200, tr.text
+    revs = tr.json()["revocations"]
+    assert revs and revs[0]["disposition"] == (
+        "purge_content_retain_audit"
+    )
+    assert revs[0]["native_id"] == "CUST-001"
+
+
 # --- payload discipline: no secrets/PII ----------------------------------
 
 

@@ -349,6 +349,16 @@ def _checks_from_json(raw: str) -> tuple[StateCheck, ...]:
     )
 
 
+def _safe_json(raw: str) -> Any:
+    """Parse a stored JSON column; an unparseable value degrades to a
+    sentinel dict that can never recompute to a recorded hash —
+    corruption surfaces as a verification failure, not an exception."""
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        return {"_corrupt": True}
+
+
 def _receipt_to_json(receipt: ExecutionReceipt | None) -> str | None:
     if receipt is None:
         return None
@@ -1288,7 +1298,8 @@ class SqliteStore:
         be recorded — but never revive-eligible on its own; the revive
         path is admission_key replay in `admit_spend`."""
         expiring = self._conn.execute(
-            "SELECT admission_id, tenant_id FROM budget_admissions"
+            "SELECT admission_id, tenant_id, execution_run_id"
+            " FROM budget_admissions"
             " WHERE status='pending' AND expires_at<=?",
             (now,),
         ).fetchall()
@@ -1299,13 +1310,13 @@ class SqliteStore:
             " WHERE status='pending' AND expires_at<=?",
             (now,),
         )
-        for admission_id, tenant_id in expiring:
+        for admission_id, tenant_id, execution_run_id in expiring:
             self._append_audit(
                 tenant_id,
                 "admission_expired",
                 "budget_admission",
                 admission_id,
-                None,
+                execution_run_id,
                 {"status": "expired"},
                 subject_digest=self._audit_subject_digest_for(
                     "budget_admission", admission_id, tenant_id
@@ -1767,8 +1778,8 @@ class SqliteStore:
                 (admission_id,),
             )
             row = self._conn.execute(
-                "SELECT tenant_id FROM budget_admissions"
-                " WHERE admission_id=?",
+                "SELECT tenant_id, execution_run_id"
+                " FROM budget_admissions WHERE admission_id=?",
                 (admission_id,),
             ).fetchone()
             self._append_audit(
@@ -1776,7 +1787,7 @@ class SqliteStore:
                 "admission_released",
                 "budget_admission",
                 admission_id,
-                None,
+                row[1],
                 {"status": "released"},
                 subject_digest=self._audit_subject_digest_for(
                     "budget_admission", admission_id, row[0]
@@ -2835,7 +2846,10 @@ class SqliteStore:
             "subject_type": row[4],
             "subject_id": row[5],
             "parent_id": row[6],
-            "payload": json.loads(row[7]),
+            # an unparseable stored payload yields a sentinel that can
+            # never recompute to the recorded event_hash — corruption
+            # surfaces as altered_event, not a 500
+            "payload": _safe_json(row[7]),
             "subject_digest": row[8],
             "prev_hash": row[9],
             "event_hash": row[10],
@@ -3075,46 +3089,49 @@ class SqliteStore:
     ) -> dict[str, Any]:
         """Integrity check over the chain window and its evidence
         subjects — see ewcp.kernel.audit for the threat model."""
+        # one lock scope for the whole check: the chain window AND the
+        # evidence rows it cross-verifies must be one snapshot — a
+        # commit landing between two acquisitions would read a live row
+        # newer than the window's newest attestation and report a
+        # spurious altered_subject/unattested_removal
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT {self._AUDIT_COLS} FROM audit_events"
                 " WHERE tenant_id=? AND seq>? ORDER BY seq LIMIT ?",
                 (tenant_id, since_seq, limit + 1),
             ).fetchall()
-        truncated = len(rows) > limit
-        events = [
-            self._audit_event_view(r) for r in rows[:limit]
-        ]
-        anchored = since_seq <= 0
-        failures: list[dict[str, Any]] = []
-        if not anchored and events:
-            # a mid-chain window still anchors: the first row's
-            # prev_hash must match the stored predecessor's hash
-            with self._lock:
+            truncated = len(rows) > limit
+            events = [
+                self._audit_event_view(r) for r in rows[:limit]
+            ]
+            anchored = since_seq <= 0
+            failures: list[dict[str, Any]] = []
+            if not anchored and events:
+                # a mid-chain window still anchors: the first row's
+                # prev_hash must match the stored predecessor's hash
                 pred = self._conn.execute(
                     "SELECT event_hash FROM audit_events"
                     " WHERE tenant_id=? AND seq=?",
                     (tenant_id, events[0]["seq"] - 1),
                 ).fetchone()
-            if pred is None:
-                failures.append(
-                    {
-                        "kind": "missing_segment",
-                        "seq": events[0]["seq"] - 1,
-                        "detail": "the window's predecessor row is "
-                        "absent — the chain segment was cut",
-                    }
-                )
-            elif pred[0] != events[0]["prev_hash"]:
-                failures.append(
-                    {
-                        "kind": "broken_chain",
-                        "seq": events[0]["seq"],
-                        "detail": "window's first row does not link to "
-                        "its stored predecessor",
-                    }
-                )
-        with self._lock:
+                if pred is None:
+                    failures.append(
+                        {
+                            "kind": "missing_segment",
+                            "seq": events[0]["seq"] - 1,
+                            "detail": "the window's predecessor row is "
+                            "absent — the chain segment was cut",
+                        }
+                    )
+                elif pred[0] != events[0]["prev_hash"]:
+                    failures.append(
+                        {
+                            "kind": "broken_chain",
+                            "seq": events[0]["seq"],
+                            "detail": "window's first row does not link "
+                            "to its stored predecessor",
+                        }
+                    )
             report = audit.verify_chain(
                 events,
                 subject_lookup=lambda stype, sid: self._audit_subject_row(
@@ -3264,13 +3281,14 @@ class SqliteStore:
 
         revocations = []
         if pa_refs is not None and pa_refs["namespace"]:
+            from .source_events import DENY_USE_DISPOSITIONS
+
             for nid in pa_refs["doc_ids"]:
                 hit = self.source_tombstone_hit(
                     tenant_id, pa_refs["namespace"], nid
                 )
                 if hit is not None and hit["disposition"] in (
-                    "deny_reuse",
-                    "purge",
+                    DENY_USE_DISPOSITIONS
                 ):
                     revocations.append(
                         {
