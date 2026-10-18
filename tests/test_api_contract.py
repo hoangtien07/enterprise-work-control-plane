@@ -407,6 +407,32 @@ def test_verify_tolerates_malformed_container_shapes(client):
     assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code} {resp.text[:200]}"
 
 
+def test_verify_rejects_oversized_int_and_deep_nesting(client):
+    """json.loads raises raw ValueError on int tokens past the digit
+    limit (Python >=3.11) and RecursionError on deep nesting — both
+    must yield 400, not 500."""
+    big_int = b'{"x": 1' + b"0" * 5000 + b"}"
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", big_int)),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
+    assert resp.status_code in (400, 422), f"crashed: {resp.status_code}"
+    deep = b'{"manifest": {"checks": ' + b"[" * 980 + b"]" * 980 + b"}}"
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", deep)),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
+    # parses fine under the scanner's depth limit -> verdict path; only
+    # a 500 indicates an uncaught RecursionError
+    assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code}"
+
+
 # -- GET /workruns/{id} counts + /outcome payload ----------------------------
 
 def _assert_counts(counts: dict) -> None:

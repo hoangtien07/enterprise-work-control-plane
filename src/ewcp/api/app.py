@@ -5125,7 +5125,10 @@ def create_app(
         try:
             ev_bytes = await evidence_json.read(max_unpacked_bytes + 1)
             ev = json.loads(ev_bytes)
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        # ValueError covers JSONDecodeError + UnicodeDecodeError + the
+        # int-digit-limit raw ValueError on oversized integer tokens;
+        # RecursionError covers adversarially deep nesting
+        except (ValueError, RecursionError) as exc:
             raise HTTPException(400, f"evidence_json: not json ({exc})")
         # per-file caps alone can't bound a many-file request — track
         # aggregate so chunked-without-Content-Length uploads stop at
@@ -5224,31 +5227,34 @@ def create_app(
         if not isinstance(man, dict):
             man = {}
         checks = man.get("checks")
-        canonical = json.dumps(
-            {
-                "workrun_id": man.get("workrun_id") or ev.get("workrun_id"),
-                "checks": [
-                    [
-                        (cc := _check_ref(c)).get("name"),
-                        cc.get("result"),
-                        cc.get("detail"),
-                        cc.get("validator_ref"),
-                        cc.get("evidence_hash"),
-                    ]
-                    for c in _as_list(checks)
-                ],
-                "deliverables": [
-                    [
-                        (dd := _deliv_ref(d)).get("deliverable_id"),
-                        dd.get("kind"),
-                        dd.get("sha256"),
-                    ]
-                    for d in _as_list(man.get("deliverables"))
-                ],
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
+        try:
+            canonical = json.dumps(
+                {
+                    "workrun_id": man.get("workrun_id") or ev.get("workrun_id"),
+                    "checks": [
+                        [
+                            (cc := _check_ref(c)).get("name"),
+                            cc.get("result"),
+                            cc.get("detail"),
+                            cc.get("validator_ref"),
+                            cc.get("evidence_hash"),
+                        ]
+                        for c in _as_list(checks)
+                    ],
+                    "deliverables": [
+                        [
+                            (dd := _deliv_ref(d)).get("deliverable_id"),
+                            dd.get("kind"),
+                            dd.get("sha256"),
+                        ]
+                        for d in _as_list(man.get("deliverables"))
+                    ],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        except RecursionError:
+            raise HTTPException(400, "evidence_json: manifest too deeply nested")
         manifest_ok = (
             hashlib.sha256(canonical).hexdigest()
             == man.get("manifest_hash")
@@ -5261,10 +5267,13 @@ def create_app(
         # coerce to str — manifest_hash/seal come from the upload and may
         # be non-str (42, {}, []) which AttributeError/TypeError inside
         # compute_seal / hmac.compare_digest
-        seal_ok = _seal_ok(
-            str(man.get("manifest_hash")) if man.get("manifest_hash") is not None else None,
-            str(man.get("seal")) if man.get("seal") is not None else None,
-        )
+        try:
+            seal_ok = _seal_ok(
+                str(man.get("manifest_hash")) if man.get("manifest_hash") is not None else None,
+                str(man.get("seal")) if man.get("seal") is not None else None,
+            )
+        except (ValueError, TypeError, RecursionError):
+            seal_ok = False
         ok = (
             manifest_ok
             and seal_ok is not False
