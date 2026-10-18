@@ -3895,8 +3895,15 @@ def create_app(
         a retention act, never an audit escape hatch."""
         run = _load_scoped(workrun_id, request)
         # files first, rows second — if removal fails the run still
-        # exists so the delete can be retried (no silent orphans)
-        shutil.rmtree(work_dir / run.task.task_id)
+        # exists so the delete can be retried (no silent orphans).
+        # An absent artifact dir is not a failure: nothing was
+        # persisted (or it was already removed). Real filesystem
+        # errors still propagate — the delete stays retryable rather
+        # than silently orphaning files.
+        try:
+            shutil.rmtree(work_dir / run.task.task_id)
+        except FileNotFoundError:
+            pass
         tdir = _thread_dir(run.task.tenant_id, workrun_id)
         if tdir is not None:
             shutil.rmtree(tdir, ignore_errors=True)
