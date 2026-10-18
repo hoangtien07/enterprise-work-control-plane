@@ -2928,6 +2928,117 @@ def create_app(
             return _invoke_error(exc.status, exc.code, str(exc))
         return release_view(store.get_artifact_release(t, sha))
 
+    # --- R5-06 audit lineage -----------------------------------------
+    #
+    # Tenant-scoped audit surface: the hash-chained transition feed,
+    # the lineage trace for one workrun, and the integrity check that
+    # re-verifies chain links + evidence-store digests. All payloads
+    # are refs/digests/principals — prompts, intent text, source
+    # payloads and secrets never leave the store through this surface.
+
+    def _audit_tenant(request: Request) -> str | None | JSONResponse:
+        try:
+            t = _auth_tenant(request)
+        except HTTPException as exc:
+            return _invoke_exc(exc)
+        return t
+
+    @app.get("/audit/events")
+    def audit_events_feed(
+        request: Request,
+        since_seq: str = Query(default="0"),
+        limit: str = Query(default="200"),
+    ):
+        """The tenant's chained audit events with seq > since_seq —
+        cursor paged like /source-events."""
+        t = _audit_tenant(request)
+        if isinstance(t, JSONResponse):
+            return t
+        if t is None:
+            return _invoke_error(
+                403, "unauthenticated", "audit events require a tenant key"
+            )
+        try:
+            seq_cur = int(since_seq)
+            lim = int(limit)
+        except (TypeError, ValueError):
+            return _invoke_error(
+                422,
+                "schema_invalid",
+                "since_seq and limit must be integers",
+            )
+        if seq_cur < 0 or not 1 <= lim <= 500:
+            return _invoke_error(
+                422,
+                "schema_invalid",
+                "since_seq must be >= 0 and limit within 1..500",
+            )
+        events = store.audit_feed(t, seq_cur, lim)
+        return {
+            "events": events,
+            "next_since_seq": (
+                events[-1]["seq"] if events else seq_cur
+            ),
+            "has_more": len(events) == lim,
+        }
+
+    @app.get("/audit/trace/{workrun_id}")
+    def audit_trace(request: Request, workrun_id: str):
+        """Lineage trace parent→op→decision→effect→revision→readback
+        for one workrun; purged segments read `purged` with their
+        attesting events."""
+        t = _audit_tenant(request)
+        if isinstance(t, JSONResponse):
+            return t
+        if t is None:
+            return _invoke_error(
+                403, "unauthenticated", "audit trace requires a tenant key"
+            )
+        trace = store.audit_trace(t, workrun_id)
+        if trace is None:
+            return _invoke_error(
+                404,
+                "workrun_not_found",
+                "no run or audit history under that workrun_id",
+            )
+        return trace
+
+    @app.get("/audit/integrity")
+    def audit_integrity(
+        request: Request,
+        since_seq: str = Query(default="0"),
+        limit: str = Query(default="1000"),
+    ):
+        """Re-verify the tenant chain: seq contiguity, prev_hash links,
+        event-hash recompute, and evidence-row digest cross-checks.
+        `head` is returned so an operator can anchor it out-of-band —
+        tail truncation without a gap is the documented blind spot."""
+        t = _audit_tenant(request)
+        if isinstance(t, JSONResponse):
+            return t
+        if t is None:
+            return _invoke_error(
+                403,
+                "unauthenticated",
+                "audit integrity requires a tenant key",
+            )
+        try:
+            seq_cur = int(since_seq)
+            lim = int(limit)
+        except (TypeError, ValueError):
+            return _invoke_error(
+                422,
+                "schema_invalid",
+                "since_seq and limit must be integers",
+            )
+        if seq_cur < 0 or not 1 <= lim <= 10000:
+            return _invoke_error(
+                422,
+                "schema_invalid",
+                "since_seq must be >= 0 and limit within 1..10000",
+            )
+        return store.audit_verify(t, seq_cur, lim)
+
     @app.get("/workruns")
     def list_runs(
         request: Request,

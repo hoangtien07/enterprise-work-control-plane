@@ -83,7 +83,9 @@ WRITE_SPEC = OutcomeSpec(
 
 def _pa(**over):
     pa = {
-        "version": "1",
+        # contract v2 (R5-03): mandate reference is required
+        "version": "2",
+        "mandate": {"id": "mandate-test-01", "version": "7"},
         "action_type": "erp.draft_po",
         "capability_id": "pack:erp_write_po",
         "method": "create_draft_po",
@@ -110,6 +112,27 @@ def _pa(**over):
     return pa
 
 
+def _mandate_resolver(tenant, mandate_id, version):
+    """Synthetic trusted policy for the v2 mandate gate — same shape
+    as test_governed_write's fixture."""
+    if (tenant, mandate_id, version) != (
+        "tenant-a", "mandate-test-01", "7"
+    ):
+        return None
+    return {
+        "tenant_id": "tenant-a",
+        "subject": "user:req@tenant:tenant-a",
+        "action_types": ["erp.draft_po"],
+        "capability_ids": ["pack:erp_write_po"],
+        "companies": ["Cty A"],
+        "suppliers": ["NCC-01"],
+        "not_before": 0,
+        "expires_at": 2_000_000_000,
+        "revoked_at": None,
+        "brief_revision": None,
+    }
+
+
 @pytest.fixture()
 def env(tmp_path):
     STUB.calls.clear()
@@ -119,6 +142,7 @@ def env(tmp_path):
         tenant_keys=dict(KEYS),
         extra_specs=[WRITE_SPEC],
         external_write_allowlist={"erp_write_po"},
+        mandate_resolver=_mandate_resolver,
         scheduler_poll_s=0,
         retention_sweep_s=0,
     )
