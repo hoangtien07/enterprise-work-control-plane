@@ -561,6 +561,20 @@ def test_delete_run_tolerates_missing_artifact_dir(keyed_client, tmp_path):
     assert "run_purged" in kinds
 
 
+def test_audit_trace_tolerates_tuple_deliverable_refs(keyed_client):
+    """The recon pipeline stores deliverables_json as positional tuples
+    [deliverable_id, sha256, kind, uri]; audit_trace must resolve them —
+    previously it did d.get('sha256') and 500'd on every recon run."""
+    h = {"X-Ewcp-Api-Key": "k-a"}
+    body = _post_run_keyed(keyed_client, "k-a").json()
+    wid = body["workrun_id"]
+    tr = keyed_client.get(f"/audit/trace/{wid}", headers=h)
+    assert tr.status_code == 200, tr.text
+    delivs = tr.json()["segments"]["output_revision"]
+    assert delivs, "tuple refs should normalize into the deliverables segment"
+    assert all(d["deliverable_id"] and d["sha256"] for d in delivs)
+
+
 def test_verify_permalink_public_redacted_full_needs_key(keyed_client):
     """Founder Q6: public /verify/{hash} returns a redacted projection —
     existence + per-check verdict + seal, never approver principals or

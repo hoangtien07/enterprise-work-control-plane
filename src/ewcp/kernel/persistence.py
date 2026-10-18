@@ -3232,8 +3232,25 @@ class SqliteStore:
 
         deliverables: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
+
+        def _deliv(d):
+            """Deliverable refs are stored in two shapes: dicts
+            ({deliverable_id, name, sha256}) — and positional tuples
+            [deliverable_id, sha256, kind, uri] written by the recon
+            pipeline. Normalize both to the dict view."""
+            if isinstance(d, dict):
+                return d
+            if isinstance(d, (list, tuple)) and len(d) >= 2:
+                return {
+                    "deliverable_id": d[0],
+                    "sha256": d[1],
+                    "name": d[2] if len(d) > 2 else None,
+                }
+            return {"deliverable_id": None, "sha256": None, "name": None}
+
         for did, seq, astatus, djson, _rcpt in attempt_rows:
-            for d in json.loads(djson or "[]") or []:
+            for raw in json.loads(djson or "[]") or []:
+                d = _deliv(raw)
                 sha = d.get("sha256")
                 key = (d.get("deliverable_id") or "", sha or "")
                 if key in seen:
@@ -3248,7 +3265,8 @@ class SqliteStore:
                         "attempt_status": astatus,
                     }
                 )
-        for d in json.loads(run_row[3] or "[]") if run_row else []:
+        for raw in json.loads(run_row[3] or "[]") if run_row else []:
+            d = _deliv(raw)
             sha = d.get("sha256")
             key = (d.get("deliverable_id") or "", sha or "")
             if key in seen:
