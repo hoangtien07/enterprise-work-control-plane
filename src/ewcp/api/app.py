@@ -5149,19 +5149,36 @@ def create_app(
         # steer diagnostics (missing vs tampered), never the verdict —
         # the loose array may supply them for manifests sealed before
         # name was recorded.
+        # uploads are attacker-controlled — deliverable entries may be
+        # dicts OR positional tuples [id, sha256, kind, uri] (the recon
+        # write shape). Normalize before .get() so a malformed upload
+        # yields a FAIL verdict / validation error, never a 500.
+        def _deliv_ref(d):
+            if isinstance(d, dict):
+                return d
+            if isinstance(d, (list, tuple)) and len(d) >= 2:
+                return {
+                    "deliverable_id": d[0],
+                    "sha256": d[1],
+                    "kind": d[2] if len(d) > 2 else None,
+                    "name": None,
+                }
+            return {"deliverable_id": None, "sha256": None, "kind": None, "name": None}
+
         man_pre = ev.get("manifest", {})
         loose_names = {
-            d.get("deliverable_id"): d.get("name")
+            (dd := _deliv_ref(d)).get("deliverable_id"): dd.get("name")
             for d in ev.get("deliverables", [])
         }
         declared = {
-            d["deliverable_id"]: (
-                d.get("sha256", ""),
-                d.get("name")
-                or loose_names.get(d["deliverable_id"])
-                or d["deliverable_id"],
+            (dd := _deliv_ref(d))["deliverable_id"]: (
+                dd.get("sha256", ""),
+                dd.get("name")
+                or loose_names.get(dd["deliverable_id"])
+                or dd["deliverable_id"],
             )
             for d in man_pre.get("deliverables", ev.get("deliverables", []))
+            if dd["deliverable_id"]
         }
         artifacts = []
         for did, (want_sha, want_name) in declared.items():
@@ -5202,7 +5219,11 @@ def create_app(
                     for c in checks
                 ],
                 "deliverables": [
-                    [d.get("deliverable_id"), d.get("kind"), d.get("sha256")]
+                    [
+                        (dd := _deliv_ref(d)).get("deliverable_id"),
+                        dd.get("kind"),
+                        dd.get("sha256"),
+                    ]
                     for d in man.get("deliverables", [])
                 ],
             },

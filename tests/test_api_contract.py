@@ -299,6 +299,33 @@ def test_verify_response_contract(client):
     assert any(a["ok"] is False for a in body["artifacts"])
 
 
+def test_verify_tolerates_tuple_deliverable_refs(client):
+    """Uploads are attacker-controlled — a list-shaped deliverable entry
+    ([id, sha, kind, uri] positional tuple, the recon storage shape)
+    used to crash POST /verify with 500. It must yield a verdict."""
+    wid = _sealed_recon_run(client)
+    r = client.get(f"/workruns/{wid}/evidence")
+    assert r.status_code == 200, r.text
+    ev = r.json()
+    # rewrite every deliverable entry to the positional-tuple shape
+    if ev.get("deliverables"):
+        ev["deliverables"] = [
+            ["x-id", "deadbeef" * 8, "kind"] for _ in ev["deliverables"]
+        ]
+    man = ev.get("manifest") or {}
+    man["deliverables"] = [
+        ["x-id", "deadbeef" * 8, "kind", "u"]
+        for _ in (man.get("deliverables") or [1])
+    ]
+    ev["manifest"] = man
+    resp = client.post(
+        "/verify",
+        files=[("evidence_json", ("evidence.json", json.dumps(ev)))],
+    )
+    # a verdict (or validation error) — never a 500 crash
+    assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code} {resp.text[:200]}"
+
+
 # -- GET /workruns/{id} counts + /outcome payload ----------------------------
 
 def _assert_counts(counts: dict) -> None:
