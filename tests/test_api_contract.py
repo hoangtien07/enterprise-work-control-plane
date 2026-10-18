@@ -345,6 +345,35 @@ def test_verify_tolerates_malformed_checks(client):
     assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code} {resp.text[:200]}"
 
 
+def test_verify_tolerates_malformed_container_shapes(client):
+    """A malformed upload — missing deliverable_id keys, non-dict
+    manifest, null arrays — must yield a verdict or 400, never a 500."""
+    wid = _sealed_recon_run(client)
+    ev = client.get(f"/workruns/{wid}/evidence").json()
+    # dict entry missing deliverable_id — must be filtered, not KeyError
+    (ev.get("manifest") or {})["deliverables"] = [{"sha256": "x"}]
+    ev["deliverables"] = None
+    (ev.get("manifest") or {})["checks"] = None
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", json.dumps(ev))),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
+    assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code} {resp.text[:200]}"
+    # manifest as non-dict — man/man_pre coerce to {}
+    ev["manifest"] = 42
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", json.dumps(ev))),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
+    assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code} {resp.text[:200]}"
+
+
 # -- GET /workruns/{id} counts + /outcome payload ----------------------------
 
 def _assert_counts(counts: dict) -> None:

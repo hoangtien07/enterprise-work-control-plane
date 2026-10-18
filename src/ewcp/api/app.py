@@ -5168,10 +5168,14 @@ def create_app(
         def _check_ref(c):
             return c if isinstance(c, dict) else {}
 
+        if not isinstance(ev, dict):
+            raise HTTPException(400, "evidence_json must be a JSON object")
         man_pre = ev.get("manifest", {})
+        if not isinstance(man_pre, dict):
+            man_pre = {}
         loose_names = {
             (dd := _deliv_ref(d)).get("deliverable_id"): dd.get("name")
-            for d in ev.get("deliverables", [])
+            for d in (ev.get("deliverables") or [])
         }
         declared = {
             dd["deliverable_id"]: (
@@ -5180,8 +5184,8 @@ def create_app(
                 or loose_names.get(dd["deliverable_id"])
                 or dd["deliverable_id"],
             )
-            for d in man_pre.get("deliverables", ev.get("deliverables", []))
-            if (dd := _deliv_ref(d))["deliverable_id"]
+            for d in (man_pre.get("deliverables") or ev.get("deliverables") or [])
+            if (dd := _deliv_ref(d)).get("deliverable_id")
         }
         artifacts = []
         for did, (want_sha, want_name) in declared.items():
@@ -5207,7 +5211,9 @@ def create_app(
             )
         # manifest_hash recomputed over the sealed view's canonical form
         man = ev.get("manifest", {})
-        checks = man.get("checks", [])
+        if not isinstance(man, dict):
+            man = {}
+        checks = man.get("checks") or []
         canonical = json.dumps(
             {
                 "workrun_id": man.get("workrun_id") or ev.get("workrun_id"),
@@ -5227,7 +5233,7 @@ def create_app(
                         dd.get("kind"),
                         dd.get("sha256"),
                     ]
-                    for d in man.get("deliverables", [])
+                    for d in (man.get("deliverables") or [])
                 ],
             },
             sort_keys=True,
