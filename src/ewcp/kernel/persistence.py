@@ -222,6 +222,23 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_budget_admissions_key
     WHERE admission_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_budget_admissions_run
     ON budget_admissions(tenant_id, execution_run_id, status);
+-- R5-05 artifact release gate: one row per (tenant, artifact sha).
+-- Edit-invalidation is free — altered bytes are a different sha and
+-- therefore a different row; nothing needs tombstoning on content
+-- change. `checks_json` is append-evidence for the gate; the release
+-- itself binds policy_version + approver principal + check results.
+CREATE TABLE IF NOT EXISTS artifact_releases (
+    tenant_id TEXT NOT NULL,
+    artifact_sha TEXT NOT NULL,
+    status TEXT NOT NULL,
+    policy_version TEXT,
+    required_checks_json TEXT,
+    checks_json TEXT,
+    released_by TEXT,
+    released_at REAL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (tenant_id, artifact_sha)
+);
 """
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -2125,6 +2142,151 @@ class SqliteStore:
                 f" ({','.join('?' for _ in self._SWEEPABLE_STATUSES)})",
                 (cutoff_epoch, *self._SWEEPABLE_STATUSES),
             ).fetchall()
+
+    # --- Artifact release gate (R5-05) ---
+
+    _RELEASE_COLS = (
+        "tenant_id, artifact_sha, status, policy_version,"
+        " required_checks_json, checks_json, released_by,"
+        " released_at, updated_at"
+    )
+
+    @staticmethod
+    def _release_from_row(row: tuple[Any, ...]) -> dict[str, Any]:
+        return {
+            "tenant_id": row[0],
+            "artifact_sha": row[1],
+            "status": row[2],
+            "policy_version": row[3],
+            "required_checks": json.loads(row[4] or "[]"),
+            "checks": json.loads(row[5] or "[]"),
+            "released_by": row[6],
+            "released_at": row[7],
+            "updated_at": row[8],
+        }
+
+    def get_artifact_release(
+        self, tenant_id: str, artifact_sha: str
+    ) -> dict[str, Any] | None:
+        """The release row for (tenant, sha), or None — None means the
+        artifact has no gate at all (`status: none` at the wire)."""
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT {self._RELEASE_COLS} FROM artifact_releases"
+                " WHERE tenant_id=? AND artifact_sha=?",
+                (tenant_id, artifact_sha),
+            ).fetchone()
+            return self._release_from_row(row) if row else None
+
+    def declare_release_policy(
+        self,
+        tenant_id: str,
+        artifact_sha: str,
+        required_checks: list[str],
+        policy_version: str,
+        updated_at: float,
+    ) -> dict[str, Any]:
+        """(Re)declare the gate: replaces policy, clears prior check
+        evidence and any pending state. A released row keeps its
+        release until a NEW release — the gate re-declare cannot
+        silently strip an approved disposition."""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT status FROM artifact_releases"
+                " WHERE tenant_id=? AND artifact_sha=?",
+                (tenant_id, artifact_sha),
+            ).fetchone()
+            status = row[0] if row else "pending"
+            self._conn.execute(
+                "INSERT INTO artifact_releases"
+                " (tenant_id, artifact_sha, status, policy_version,"
+                "  required_checks_json, checks_json, released_by,"
+                "  released_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?)"
+                " ON CONFLICT (tenant_id, artifact_sha) DO UPDATE SET"
+                "  policy_version=excluded.policy_version,"
+                "  required_checks_json=excluded.required_checks_json,"
+                "  checks_json='[]',"
+                "  updated_at=excluded.updated_at",
+                (
+                    tenant_id,
+                    artifact_sha,
+                    status if row else "pending",
+                    policy_version,
+                    json.dumps(required_checks),
+                    "[]",
+                    None,
+                    None,
+                    updated_at,
+                ),
+            )
+            # non-reentrant lock — fetch inline, do NOT call
+            # get_artifact_release here
+            out = self._conn.execute(
+                f"SELECT {self._RELEASE_COLS} FROM artifact_releases"
+                " WHERE tenant_id=? AND artifact_sha=?",
+                (tenant_id, artifact_sha),
+            ).fetchone()
+            return self._release_from_row(out)
+
+    def record_release_check(
+        self,
+        tenant_id: str,
+        artifact_sha: str,
+        record: dict[str, Any],
+        updated_at: float,
+    ) -> dict[str, Any] | None:
+        """Append one check result to the gate evidence. Returns the
+        row, or None when the artifact has no declared policy (a check
+        against a gate that was never declared is meaningless)."""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT status, checks_json FROM artifact_releases"
+                " WHERE tenant_id=? AND artifact_sha=?",
+                (tenant_id, artifact_sha),
+            ).fetchone()
+            if row is None:
+                return None
+            checks = json.loads(row[1] or "[]")
+            checks.append(dict(record))
+            self._conn.execute(
+                "UPDATE artifact_releases SET checks_json=?, updated_at=?"
+                " WHERE tenant_id=? AND artifact_sha=?",
+                (json.dumps(checks), updated_at, tenant_id, artifact_sha),
+            )
+            # non-reentrant lock — fetch inline
+            out = self._conn.execute(
+                f"SELECT {self._RELEASE_COLS} FROM artifact_releases"
+                " WHERE tenant_id=? AND artifact_sha=?",
+                (tenant_id, artifact_sha),
+            ).fetchone()
+            return self._release_from_row(out)
+
+    def apply_release(
+        self,
+        tenant_id: str,
+        artifact_sha: str,
+        released_by: str,
+        released_at: float,
+    ) -> dict[str, Any]:
+        """Stamp the release — caller has already verified the gate is
+        satisfied (all required checks passed). Atomic upsert so the
+        binding is single-write."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE artifact_releases SET status='released',"
+                " released_by=?, released_at=?, updated_at=?"
+                " WHERE tenant_id=? AND artifact_sha=?",
+                (released_by, released_at, released_at,
+                 tenant_id, artifact_sha),
+            )
+            # non-reentrant lock — fetch inline
+            out = self._conn.execute(
+                f"SELECT {self._RELEASE_COLS} FROM artifact_releases"
+                " WHERE tenant_id=? AND artifact_sha=?",
+                (tenant_id, artifact_sha),
+            ).fetchone()
+            return self._release_from_row(out)
 
     # --- Schedules (P2a: nhịp kế toán định kỳ) ---
     #

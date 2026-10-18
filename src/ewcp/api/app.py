@@ -68,7 +68,7 @@ from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -2504,6 +2504,141 @@ def create_app(
         app.state.pipelines[run.workrun_id] = pipeline
         _post_run_decisions(run, pipeline)
         return _run_view(run)
+
+    # --- R5-05 artifact release gate ---------------------------------
+    #
+    # Opt-in per-artifact gate: a tenant declares a release policy
+    # (required named checks + policy_version) for a content-addressed
+    # artifact sha; releases bind sha + policy_version + approver
+    # principal + check evidence. Content edits produce a different
+    # sha -> a fresh `none` state (approval/checks can never be
+    # re-attributed to altered bytes). Artifacts with no declared gate
+    # read `status: none` — general/non-finance outputs carry no
+    # ceremony by construction.
+
+    from ewcp.kernel.release_gate import (
+        ReleaseGateError,
+        release_view,
+        unsatisfied,
+        validate_check_record,
+        validate_release_policy,
+        validate_sha,
+    )
+
+    def _release_tenant(request: Request) -> str | None | JSONResponse:
+        try:
+            t = _auth_tenant(request)
+        except HTTPException as exc:
+            return _invoke_exc(exc)
+        return t
+
+    @app.put("/artifacts/{artifact_sha}/release-policy")
+    def declare_release_policy(
+        request: Request, artifact_sha: str, body: dict = Body(...)
+    ):
+        """Declare the gate for one artifact (operator input — the
+        kernel does not choose WHICH checks a policy needs)."""
+        t = _release_tenant(request)
+        if isinstance(t, JSONResponse):
+            return t
+        if t is None:
+            return _invoke_error(
+                403, "unauthenticated", "release policies require a tenant key"
+            )
+        try:
+            sha = validate_sha(artifact_sha)
+            policy = validate_release_policy(body)
+        except ReleaseGateError as exc:
+            return _invoke_error(exc.status, exc.code, str(exc))
+        row = store.declare_release_policy(
+            t, sha, policy["required_checks"], policy["policy_version"],
+            time.time(),
+        )
+        return release_view(row)
+
+    @app.post("/artifacts/{artifact_sha}/checks", status_code=201)
+    def record_release_check(
+        request: Request, artifact_sha: str, body: dict = Body(...)
+    ):
+        """Append one check result — {name, passed, verifier} — to the
+        gate evidence. `verifier` labels the producer; the release
+        principal is the authenticated actor at /release, not this."""
+        t = _release_tenant(request)
+        if isinstance(t, JSONResponse):
+            return t
+        if t is None:
+            return _invoke_error(
+                403, "unauthenticated", "release checks require a tenant key"
+            )
+        try:
+            sha = validate_sha(artifact_sha)
+            rec = validate_check_record(body)
+        except ReleaseGateError as exc:
+            return _invoke_error(exc.status, exc.code, str(exc))
+        row = store.record_release_check(t, sha, rec, time.time())
+        if row is None:
+            return _invoke_error(
+                422,
+                "release_policy_absent",
+                "artifact has no declared release policy — a check "
+                "without a gate is meaningless",
+            )
+        return release_view(row)
+
+    @app.post("/artifacts/{artifact_sha}/release")
+    def release_artifact(request: Request, artifact_sha: str):
+        """Release only when every required check passed — the binding
+        records sha + policy_version + approver + evidence; a missing
+        policy or unsatisfied check is a deterministic 409."""
+        t = _release_tenant(request)
+        if isinstance(t, JSONResponse):
+            return t
+        if t is None:
+            return _invoke_error(
+                403, "unauthenticated", "releases require a tenant key"
+            )
+        try:
+            sha = validate_sha(artifact_sha)
+        except ReleaseGateError as exc:
+            return _invoke_error(exc.status, exc.code, str(exc))
+        actor = _actor(request, None)
+        row = store.get_artifact_release(t, sha)
+        if row is None:
+            return _invoke_error(
+                422,
+                "release_policy_absent",
+                "artifact has no declared release policy — an approved "
+                "label cannot be minted without an operator gate",
+            )
+        missing = unsatisfied(
+            {"required_checks": row["required_checks"]}, row["checks"]
+        )
+        if missing:
+            return _invoke_error(
+                409,
+                "release_checks_unsatisfied",
+                f"required checks missing or failed: {missing}",
+                missing=missing,
+            )
+        row = store.apply_release(t, sha, actor, time.time())
+        return release_view(row)
+
+    @app.get("/artifacts/{artifact_sha}/release")
+    def artifact_release_status(request: Request, artifact_sha: str):
+        """`none` when the artifact never got a gate — non-finance
+        outputs read this without ceremony by construction."""
+        t = _release_tenant(request)
+        if isinstance(t, JSONResponse):
+            return t
+        if t is None:
+            return _invoke_error(
+                403, "unauthenticated", "release status requires a tenant key"
+            )
+        try:
+            sha = validate_sha(artifact_sha)
+        except ReleaseGateError as exc:
+            return _invoke_error(exc.status, exc.code, str(exc))
+        return release_view(store.get_artifact_release(t, sha))
 
     @app.get("/workruns")
     def list_runs(
