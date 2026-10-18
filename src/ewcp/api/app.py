@@ -2622,8 +2622,8 @@ def create_app(
     @app.get("/source-events")
     def list_source_events(
         request: Request,
-        since_seq: int = Query(default=0),
-        limit: int = Query(default=100),
+        since_seq: str = Query(default="0"),
+        limit: str = Query(default="100"),
     ):
         """The replay feed: tenant events with `seq > since_seq` in
         cursor order. Consumers persist `next_since_seq` and resume
@@ -2639,17 +2639,25 @@ def create_app(
                 "unauthenticated",
                 "source events require a tenant key",
             )
-        if (
-            not isinstance(since_seq, int)
-            or since_seq < 0
-            or not isinstance(limit, int)
-            or not 1 <= limit <= 500
-        ):
+        # manual int parse so bad params return the contract envelope
+        # instead of FastAPI's default 422 detail-list shape
+        try:
+            seq_cur = int(since_seq)
+            lim = int(limit)
+        except (TypeError, ValueError):
+            return _invoke_error(
+                422,
+                "schema_invalid",
+                "since_seq and limit must be integers",
+            )
+        if seq_cur < 0 or not 1 <= lim <= 500:
             return _invoke_error(
                 422,
                 "schema_invalid",
                 "since_seq must be >= 0 and limit within 1..500",
             )
+        since_seq = seq_cur
+        limit = lim
         rows = store.list_source_events(tenant, since_seq, limit)
         events = [event_view(r) for r in rows]
         return {
@@ -2709,6 +2717,13 @@ def create_app(
                 or set(s) != {"namespace", "native_id"}
                 or not isinstance(s.get("namespace"), str)
                 or not isinstance(s.get("native_id"), str)
+                # tombstones exist only in canonical stripped form —
+                # non-canonical input can only mean "miss", so reject
+                # it rather than silently answering denied=false
+                or s["namespace"] != s["namespace"].strip()
+                or not s["namespace"]
+                or s["native_id"] != s["native_id"].strip()
+                or not s["native_id"]
                 for s in sources
             )
         ):
@@ -2716,7 +2731,8 @@ def create_app(
                 422,
                 "schema_invalid",
                 "sources must be a list of at most 500 "
-                "{namespace, native_id} objects",
+                "{namespace, native_id} objects with canonical "
+                "(stripped) identity strings",
             )
         results = []
         for s in sources:

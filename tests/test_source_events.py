@@ -353,6 +353,38 @@ def test_batch_check_schema_fail_closed(env):
         assert r.json()["error"] == "schema_invalid"
 
 
+def test_batch_check_rejects_noncanonical_identity(env):
+    """Round-2 review F-1: non-canonical (unstripped/empty) identity
+    must be REJECTED, never answered denied=false — tombstones only
+    exist in stripped form, so a non-canonical query is always a miss
+    and answering it would fail open."""
+    c = env["client"]
+    _post(c, _event("e-1", disposition="deny_reuse"))
+    for body in (
+        {"sources": [{"namespace": " erp.customer", "native_id": "CUST-001"}]},
+        {"sources": [{"namespace": "erp.customer", "native_id": "CUST-001 "}]},
+        {"sources": [{"namespace": "", "native_id": "x"}]},
+        {"sources": [{"namespace": "x", "native_id": ""}]},
+    ):
+        r = c.post("/source-tombstones/check", json=body, headers=H_A)
+        assert r.status_code == 422, r.text
+        assert r.json()["error"] == "schema_invalid"
+
+
+def test_feed_bad_params_contract_envelope(env):
+    c = env["client"]
+    for url in (
+        "/source-events?since_seq=abc",
+        "/source-events?limit=xyz",
+        "/source-events?since_seq=-1",
+        "/source-events?limit=0",
+        "/source-events?limit=501",
+    ):
+        r = c.get(url, headers=H_A)
+        assert r.status_code == 422, (url, r.text)
+        assert r.json()["error"] == "schema_invalid", (url, r.text)
+
+
 # --- deny-use on governed writes ---------------------------------------
 
 
