@@ -2236,11 +2236,24 @@ class SqliteStore:
                 )
             ]
 
+    # Tombstone semantics: a source's standing disposition is its newest
+    # DECISIVE event — deny_reuse / purge_content_retain_audit deny use,
+    # allow_reuse lifts. `hold` records a policy note but is inert: it
+    # never lifts a standing denial (denial ends only on an explicit
+    # allow_reuse, per the P retention contract).
+    _DECISIVE_DISPOSITIONS = (
+        "deny_reuse",
+        "purge_content_retain_audit",
+        "allow_reuse",
+    )
+
     def latest_source_states(
         self, tenant_id: str
     ) -> list[dict[str, Any]]:
-        """Newest event per (namespace, native_id) — the tombstone view
-        a deny-use check consumes."""
+        """Newest DECISIVE event per (namespace, native_id) — the
+        tombstone view a deny-use check consumes. `hold` events are
+        logged in the feed but do not alter the standing state."""
+        decisive = self._DECISIVE_DISPOSITIONS
         with self._lock:
             return [
                 self._source_event_from_row(r)
@@ -2248,21 +2261,26 @@ class SqliteStore:
                     f"SELECT {self._SOURCE_EVENT_COLS}"
                     " FROM source_events e"
                     " WHERE e.tenant_id=?"
+                    f" AND e.disposition IN"
+                    f" ({','.join('?' for _ in decisive)})"
                     " AND NOT EXISTS ("
                     "  SELECT 1 FROM source_events n"
                     "  WHERE n.tenant_id=e.tenant_id"
                     "  AND n.namespace=e.namespace"
                     "  AND n.native_id=e.native_id"
-                    "  AND n.seq>e.seq)",
-                    (tenant_id,),
+                    "  AND n.seq>e.seq"
+                    f"  AND n.disposition IN"
+                    f" ({','.join('?' for _ in decisive)}))",
+                    (tenant_id, *decisive, *decisive),
                 )
             ]
 
     def tenant_has_tombstones(self, tenant_id: str) -> bool:
-        """True when any source's latest disposition denies reuse."""
+        """True when any source's latest decisive disposition denies."""
         from .source_events import DENY_USE_DISPOSITIONS
 
         marks = tuple(sorted(DENY_USE_DISPOSITIONS))
+        decisive = self._DECISIVE_DISPOSITIONS
         with self._lock:
             return (
                 self._conn.execute(
@@ -2275,9 +2293,11 @@ class SqliteStore:
                     "  WHERE n.tenant_id=e.tenant_id"
                     "  AND n.namespace=e.namespace"
                     "  AND n.native_id=e.native_id"
-                    "  AND n.seq>e.seq)"
+                    "  AND n.seq>e.seq"
+                    f"  AND n.disposition IN"
+                    f" ({','.join('?' for _ in decisive)}))"
                     " LIMIT 1",
-                    (tenant_id, *marks),
+                    (tenant_id, *marks, *decisive),
                 ).fetchone()
                 is not None
             )
@@ -2285,14 +2305,18 @@ class SqliteStore:
     def source_tombstone_hit(
         self, tenant_id: str, namespace: str, native_id: str
     ) -> dict[str, Any] | None:
-        """The newest event for (tenant, namespace, native_id), or None —
-        the deny-use lookup; the caller maps disposition -> deny/allow."""
+        """The newest DECISIVE event for (tenant, namespace, native_id),
+        or None — the deny-use lookup; a later `hold` does not hide a
+        standing denial."""
+        decisive = self._DECISIVE_DISPOSITIONS
         with self._lock:
             row = self._conn.execute(
                 f"SELECT {self._SOURCE_EVENT_COLS} FROM source_events"
                 " WHERE tenant_id=? AND namespace=? AND native_id=?"
+                f" AND disposition IN"
+                f" ({','.join('?' for _ in decisive)})"
                 " ORDER BY seq DESC LIMIT 1",
-                (tenant_id, namespace, native_id),
+                (tenant_id, namespace, native_id, *decisive),
             ).fetchone()
             return (
                 self._source_event_from_row(row) if row is not None else None

@@ -284,6 +284,25 @@ def test_hold_is_not_a_tombstone(env):
     assert tombs == []
 
 
+def test_hold_does_not_lift_standing_denial(env):
+    """Reviewer regression: a `hold` after `deny_reuse` must NOT clear
+    the tombstone — denial ends only on explicit `allow_reuse`."""
+    c = env["client"]
+    _post(c, _event("e-1", disposition="deny_reuse"))
+    _post(c, _event("e-2", disposition="hold"))
+    tombs = c.get("/source-tombstones", headers=H_A).json()["tombstones"]
+    assert [t["source"]["native_id"] for t in tombs] == ["CUST-001"]
+    # the deny-use gate still blocks the write
+    assert _propose(c).status_code == 409
+    # and only allow_reuse lifts it
+    _post(c, _event("e-3", disposition="allow_reuse"))
+    assert (
+        c.get("/source-tombstones", headers=H_A).json()["tombstones"]
+        == []
+    )
+    assert _propose(c).status_code == 200
+
+
 def test_batch_check_answers_per_identity(env):
     c = env["client"]
     _post(c, _event("e-1", nid="CUST-001", disposition="deny_reuse"))
