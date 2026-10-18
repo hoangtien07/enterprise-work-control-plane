@@ -79,12 +79,16 @@ class WriteClient(Protocol):
 
     def source_state(self, source_refs: Mapping[str, Any]) -> dict | None:
         """OPTIONAL (R5-04): the bridge's read of the bound source's
-        current revision — `{revision: <opaque str>}` or None when the
-        source is gone. Only called when the proposal declared
-        `source_refs.source_revision`; a client that cannot answer
-        must omit the method — the dispatch then denies the declared
-        precondition instead of silently skipping it. Raises
-        WriteBridgeError when the read is indeterminate."""
+        current revision — `{"revision": <opaque str>, "missing"?: [...]}`
+        or None when the source is gone. The `missing` member lists
+        bound docs that are GONE; the kernel treats any truthy `missing`
+        as an unconditional conflict (never fold absence into the
+        revision string — an in-band marker would be forgeable). Only
+        called when the proposal declared `source_refs.source_revision`;
+        a client that cannot answer must omit the method — the dispatch
+        then denies the declared precondition instead of silently
+        skipping it. Raises WriteBridgeError when the read is
+        indeterminate."""
         ...
 
 
