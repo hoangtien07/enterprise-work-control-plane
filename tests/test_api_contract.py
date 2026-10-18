@@ -433,6 +433,27 @@ def test_verify_rejects_oversized_int_and_deep_nesting(client):
     assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code}"
 
 
+def test_verify_deep_echoed_fields_do_not_500(client):
+    """Nested values in fields that survive to the response (manifest_hash
+    echo, deliverable name/sha) must not RecursionError during response
+    serialization — they are scalar-coerced."""
+    wid = _sealed_recon_run(client)
+    ev = client.get(f"/workruns/{wid}/evidence").json()
+    deep_val = json.loads("[" * 200 + "]" * 200)  # parses; deep if echoed
+    ev["manifest"]["manifest_hash"] = deep_val
+    ev["manifest"]["deliverables"] = [
+        {"deliverable_id": "d1", "sha256": deep_val, "name": deep_val}
+    ]
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", json.dumps(ev))),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
+    assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code}"
+
+
 # -- GET /workruns/{id} counts + /outcome payload ----------------------------
 
 def _assert_counts(counts: dict) -> None:

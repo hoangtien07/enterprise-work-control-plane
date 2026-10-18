@@ -5179,6 +5179,14 @@ def create_app(
             # but unhashable, so they crash the dict comprehensions below
             return v if isinstance(v, (str, int, float, bool)) else None
 
+        def _echo_scalar(v):
+            # fields echoed into the JSON response must be flat scalars —
+            # a nested attacker value can RecursionError during
+            # jsonable_encoder/json.dumps outside our try/except
+            if v is None or isinstance(v, (str, int, float, bool)):
+                return v
+            return str(type(v).__name__)
+
         if not isinstance(ev, dict):
             raise HTTPException(400, "evidence_json must be a JSON object")
         man_pre = ev.get("manifest", {})
@@ -5213,8 +5221,8 @@ def create_app(
             artifacts.append(
                 {
                     "deliverable_id": did,
-                    "name": want_name,
-                    "expected_sha256": want_sha,
+                    "name": _echo_scalar(want_name),
+                    "expected_sha256": _echo_scalar(want_sha),
                     "got_sha256": got[1] if got else None,
                     "ok": bool(got and got[1] == want_sha),
                     # distinct from a digest mismatch: nothing to compare
@@ -5284,7 +5292,7 @@ def create_app(
             "verdict": "PASS" if ok else "FAIL",
             "manifest_ok": manifest_ok,
             "seal_ok": seal_ok,
-            "manifest_hash": man.get("manifest_hash"),
+            "manifest_hash": _echo_scalar(man.get("manifest_hash")),
             "recomputed_hash": hashlib.sha256(canonical).hexdigest(),
             "artifacts": artifacts,
         }
