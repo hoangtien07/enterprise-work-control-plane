@@ -954,6 +954,7 @@ class SqliteStore:
         tenant_id: str,
         workrun_ids: list[str] | None = None,
         actor: str | None = None,
+        known_outcome_types: set[str] | frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
         """A6-07 `workrun_status` list projection — ONE batched read.
 
@@ -962,13 +963,16 @@ class SqliteStore:
         `pending_decision` (a status='pending' decisions row exists —
         any kind), `last_event_at` (freshness bound: max of the workrun
         row's last write and any decision created_at/decided_at on the
-        run). `workrun_ids` scopes the projection to a caller's bound
-        set — still one query, never a per-row fetch.
-        Personal ERP rows are limited to the matching owner/requester
-        actor; without a valid actor they are omitted.
+        run), and `result_class` (`personal_erp`, `non_erp`, or
+        `restricted`). The class is based only on persisted outcome_type
+        plus the active registry vocabulary. Malformed task JSON is
+        omitted because its actor binding cannot be established. Personal
+        ERP rows are limited to the matching owner/requester actor.
+        `workrun_ids` scopes the projection to a caller's bound id set —
+        still one query, never a per-row fetch.
         """
         sql = (
-            "SELECT w.workrun_id, w.status, w.updated_at,"
+            "SELECT w.workrun_id, w.status, w.updated_at, w.task_json,"
             " EXISTS(SELECT 1 FROM decisions p"
             "        WHERE p.workrun_id = w.workrun_id"
             "          AND p.status = 'pending'),"
@@ -982,21 +986,6 @@ class SqliteStore:
             " FROM workruns w WHERE w.tenant_id = ?"
         )
         params: list[Any] = [tenant_id]
-        if actor is None:
-            sql += (
-                " AND COALESCE(json_extract(w.task_json,'$.outcome_type'),'')"
-                " NOT IN ('erp_reads','erp_write_po')"
-            )
-        else:
-            sql += (
-                " AND (COALESCE(json_extract(w.task_json,'$.outcome_type'),'')"
-                " NOT IN ('erp_reads','erp_write_po')"
-                " OR (json_extract(w.task_json,'$.outcome_type')='erp_reads'"
-                " AND json_extract(w.task_json,'$.context.delegated_erp_owner')=?)"
-                " OR (json_extract(w.task_json,'$.outcome_type')='erp_write_po'"
-                " AND json_extract(w.task_json,'$.context.proposed_action.requester')=?))"
-            )
-            params.extend((actor, f"{actor}@tenant:{tenant_id}"))
         if workrun_ids is not None:
             if not workrun_ids:
                 return []
@@ -1006,18 +995,58 @@ class SqliteStore:
         sql += " ORDER BY w.updated_at"
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
-        return [
-            {
-                "workrun_id": wid,
-                "status": status,
-                "pending_decision": bool(pending),
-                # decision activity counts toward freshness: a decision
-                # posted/decided after the last workrun-row write is
-                # still kernel-side change the consumer should see
-                "last_event_at": max(updated_at, last_decision or 0.0),
-            }
-            for wid, status, updated_at, pending, last_decision in rows
-        ]
+        result = []
+        personal_types = {"erp_reads", "erp_write_po"}
+        for wid, status, updated_at, task_json, pending, last_decision in rows:
+            try:
+                task = json.loads(task_json)
+            except (TypeError, json.JSONDecodeError):
+                # Without valid persisted context the actor boundary cannot
+                # be established, so this status row is not disclosed.
+                continue
+            if not isinstance(task, dict):
+                continue
+            outcome_type = task.get("outcome_type")
+            context = task.get("context")
+            if not isinstance(context, dict):
+                context = {}
+
+            if isinstance(outcome_type, str) and outcome_type in personal_types:
+                if actor is None:
+                    continue
+                if outcome_type == "erp_reads":
+                    owner_matches = context.get("delegated_erp_owner") == actor
+                else:
+                    proposed_action = context.get("proposed_action")
+                    requester = (
+                        proposed_action.get("requester")
+                        if isinstance(proposed_action, dict)
+                        else None
+                    )
+                    owner_matches = requester == f"{actor}@tenant:{tenant_id}"
+                if not owner_matches:
+                    continue
+                result_class = "personal_erp"
+            elif (
+                isinstance(outcome_type, str)
+                and outcome_type in known_outcome_types
+            ):
+                result_class = "non_erp"
+            else:
+                # Missing and legacy/unknown types remain status-only.
+                # Consumers must restrict all result-bearing routes.
+                result_class = "restricted"
+
+            result.append(
+                {
+                    "workrun_id": wid,
+                    "status": status,
+                    "pending_decision": bool(pending),
+                    "last_event_at": max(updated_at, last_decision or 0.0),
+                    "result_class": result_class,
+                }
+            )
+        return result
 
     # --- Idempotency keys (POST /tasks dedupe) ---
 
