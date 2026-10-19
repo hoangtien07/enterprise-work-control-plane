@@ -173,20 +173,22 @@ class ErpWriteClient:
     def __init__(
         self,
         base_url: str,
-        api_key: str,
-        api_secret: str,
+        api_key: str | None = None,
+        api_secret: str | None = None,
         *,
+        delegated_token: str | None = None,
         timeout: float = 30.0,
         http: httpx.Client | None = None,
     ) -> None:
-        if not base_url or not api_key or not api_secret:
+        if not base_url or not (delegated_token or (api_key and api_secret)):
             raise ErpConfigError(
-                "ErpWriteClient requires base_url, api_key and "
-                "api_secret (non-empty)"
+                "ErpWriteClient requires base_url and either delegated "
+                "identity or api_key/api_secret (non-empty)"
             )
         self.base_url = base_url.rstrip("/")
+        self._delegated_mode = delegated_token is not None
         self._headers = {
-            "Authorization": f"token {api_key}:{api_secret}",
+            **({} if delegated_token else {"Authorization": f"token {api_key}:{api_secret}"}),
             "Accept": "application/json",
         }
         self._timeout = timeout
@@ -196,9 +198,27 @@ class ErpWriteClient:
 
     @classmethod
     def from_env(
-        cls, environ: Mapping[str, str] | None = None
+        cls,
+        environ: Mapping[str, str] | None = None,
+        *,
+        http: httpx.Client | None = None,
     ) -> "ErpWriteClient":
         env = os.environ if environ is None else environ
+        from ewcp.erp_delegation import current_delegated_erp_context
+
+        delegated = current_delegated_erp_context()
+        if delegated is not None:
+            if not delegated.access_token:
+                raise ErpConfigError(
+                    "personal ERP request requires a bound delegated Frappe identity"
+                )
+            if not env.get(ENV_BASE_URL):
+                raise ErpConfigError("ERP site config missing â€” set " + ENV_BASE_URL)
+            return cls(
+                env[ENV_BASE_URL],  # type: ignore[index]
+                delegated_token=delegated.access_token,
+                http=http,
+            )
         missing = [
             name
             for name in (ENV_BASE_URL, ENV_API_KEY, ENV_API_SECRET)
@@ -214,6 +234,7 @@ class ErpWriteClient:
             env[ENV_BASE_URL],  # type: ignore[index]
             env[ENV_API_KEY],  # type: ignore[index]
             env[ENV_API_SECRET],  # type: ignore[index]
+            http=http,
         )
 
     # -- WriteClient protocol ------------------------------------------
@@ -364,14 +385,34 @@ class ErpWriteClient:
         request_id: str,
         **kwargs: Any,
     ) -> httpx.Response:
+        headers = {
+            **self._headers,
+            "X-Frappe-Request-Id": request_id,
+        }
+        if self._delegated_mode:
+            from ewcp.erp_delegation import (
+                current_delegated_erp_context,
+                verify_delegated_erp_identity,
+            )
+
+            context = current_delegated_erp_context()
+            if context is None or not context.access_token:
+                raise WriteBridgeError("delegated Frappe identity is not available in this request")
+            headers["Authorization"] = f"Bearer {context.access_token}"
+            try:
+                verify_delegated_erp_identity(
+                    self._http,
+                    base_url=self.base_url,
+                    context=context,
+                    headers=headers,
+                )
+            except RuntimeError as exc:
+                raise WriteBridgeError("delegated Frappe identity verification failed") from exc
         try:
             return self._http.request(
                 method,
                 path,
-                headers={
-                    **self._headers,
-                    "X-Frappe-Request-Id": request_id,
-                },
+                headers=headers,
                 **kwargs,
             )
         except (

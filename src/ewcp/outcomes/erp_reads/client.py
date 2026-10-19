@@ -99,20 +99,23 @@ class ErpClient:
     def __init__(
         self,
         base_url: str,
-        api_key: str,
-        api_secret: str,
+        api_key: str | None = None,
+        api_secret: str | None = None,
         *,
+        delegated_token: str | None = None,
         timeout: float = 30.0,
         http: httpx.Client | None = None,
     ) -> None:
-        if not base_url or not api_key or not api_secret:
+        if not base_url or not (delegated_token or (api_key and api_secret)):
             raise ErpConfigError(
-                "ErpClient requires base_url, api_key and api_secret "
+                "ErpClient requires base_url and either delegated identity or "
+                "api_key/api_secret "
                 "(non-empty)"
             )
         self.base_url = base_url.rstrip("/")
+        self._delegated_mode = delegated_token is not None
         self._headers = {
-            "Authorization": f"token {api_key}:{api_secret}",
+            **({} if delegated_token else {"Authorization": f"token {api_key}:{api_secret}"}),
             "Accept": "application/json",
         }
         self._http = http or httpx.Client(
@@ -121,8 +124,28 @@ class ErpClient:
         self.calls: list[ErpCall] = []
 
     @classmethod
-    def from_env(cls, environ: Mapping[str, str] | None = None) -> "ErpClient":
+    def from_env(
+        cls,
+        environ: Mapping[str, str] | None = None,
+        *,
+        http: httpx.Client | None = None,
+    ) -> "ErpClient":
         env = os.environ if environ is None else environ
+        from ewcp.erp_delegation import current_delegated_erp_context
+
+        delegated = current_delegated_erp_context()
+        if delegated is not None:
+            if not delegated.access_token:
+                raise ErpConfigError(
+                    "personal ERP request requires a bound delegated Frappe identity"
+                )
+            if not env.get(ENV_BASE_URL):
+                raise ErpConfigError("ERP site config missing â€” set " + ENV_BASE_URL)
+            return cls(
+                env[ENV_BASE_URL],  # type: ignore[index]
+                delegated_token=delegated.access_token,
+                http=http,
+            )
         missing = [
             name
             for name in (ENV_BASE_URL, ENV_API_KEY, ENV_API_SECRET)
@@ -138,6 +161,7 @@ class ErpClient:
             env[ENV_BASE_URL],  # type: ignore[index]
             env[ENV_API_KEY],   # type: ignore[index]
             env[ENV_API_SECRET],  # type: ignore[index]
+            http=http,
         )
 
     # -- low-level ---------------------------------------------------------
@@ -153,6 +177,29 @@ class ErpClient:
             )
         cid = uuid.uuid4().hex  # monitor-safe: fullmatch [0-9a-fA-F-]
         headers = {**self._headers, "X-Frappe-Request-Id": cid}
+        if self._delegated_mode:
+            from ewcp.erp_delegation import (
+                DelegatedErpIdentityError,
+                DelegatedErpUnavailableError,
+                current_delegated_erp_context,
+                verify_delegated_erp_identity,
+            )
+
+            context = current_delegated_erp_context()
+            if context is None or not context.access_token:
+                raise ErpConfigError("delegated ERP token escaped its request scope")
+            headers["Authorization"] = f"Bearer {context.access_token}"
+            try:
+                verify_delegated_erp_identity(
+                    self._http,
+                    base_url=self.base_url,
+                    context=context,
+                    headers=headers,
+                )
+            except DelegatedErpIdentityError as exc:
+                raise ErpApiError("unauthenticated", 401, str(exc)) from exc
+            except DelegatedErpUnavailableError as exc:
+                raise ErpApiError("upstream_error", 502, str(exc)) from exc
         resp = self._http.request(method, path, headers=headers, **kwargs)
         call = ErpCall(
             method=method,

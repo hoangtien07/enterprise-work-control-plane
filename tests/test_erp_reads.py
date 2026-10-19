@@ -15,6 +15,7 @@ import pytest
 
 from ewcp.kernel.evidence import CheckResult
 from ewcp.kernel.models import TaskRequest
+from ewcp.kernel.persistence import SqliteStore
 from ewcp.kernel.outcome import CheckContext, OutcomeRegistry
 from ewcp.outcomes.erp_reads import (
     ENV_API_KEY,
@@ -422,13 +423,28 @@ def test_invoke_run_survives_summarize(tmp_path, monkeypatch):
     from ewcp.api.app import create_app
 
     site = _FakeSite()
+
+    from ewcp.erp_delegation import current_delegated_erp_context
+
+    seen_contexts = []
+
+    def delegated_client(cls, environ=None, **kwargs):
+        context = current_delegated_erp_context()
+        seen_contexts.append(context)
+        assert context is not None
+        assert context.access_token == "synthetic-user-token"
+        assert context.expected_frappe_user == "jane@example.test"
+        return _client(site)
+
     monkeypatch.setattr(
         ErpClient,
         "from_env",
-        classmethod(lambda cls, environ=None: _client(site)),
+        classmethod(delegated_client),
     )
     app = create_app(
-        store_dir=tmp_path / "store", work_dir=tmp_path / "work"
+        store_dir=tmp_path / "store",
+        work_dir=tmp_path / "work",
+        tenant_keys={"kernel-key": "demo"},
     )
     client = TestClient(app)
     r = client.post(
@@ -442,7 +458,13 @@ def test_invoke_run_survives_summarize(tmp_path, monkeypatch):
             "doctype": "Sales Invoice",
             "name": "ACC-SINV-2026-00001",
         },
-        headers={"Idempotency-Key": "tt-invoke-1"},
+        headers={
+            "X-Ewcp-Api-Key": "kernel-key",
+            "Idempotency-Key": "tt-invoke-1",
+            "X-Ewcp-Actor": "user:product-user-a",
+            "X-Ewcp-Delegated-Erp-Token": "synthetic-user-token",
+            "X-Ewcp-Delegated-Erp-Subject": "jane@example.test",
+        },
     )
     assert r.status_code == 200, r.text
     view = r.json()
@@ -451,8 +473,44 @@ def test_invoke_run_survives_summarize(tmp_path, monkeypatch):
     assert view["invocation_id"] == "inv-test-1"
     assert view["execution_run_id"] == "erun-test-1"
     assert view["counts"] == {"docs": 1}
-    # the result is fetchable through the declared-deliverable route —
-    # result_basename must name the file the pipeline actually wrote
-    r2 = client.get(f"/workruns/{view['workrun_id']}/outcome")
-    assert r2.status_code == 200, r2.text
-    assert r2.json()["result"]["document"]["name"] == "ACC-SINV-2026-00001"
+    assert seen_contexts
+    persisted = SqliteStore(tmp_path / "store" / "runs.db").load_run(view["workrun_id"])
+    assert "synthetic-user-token" not in repr(persisted.task.context)
+    # Personal ERP results cannot be fetched from stored WorkRun content:
+    # the GET path has no current Frappe permission resolver yet.
+    owner_headers = {
+        "X-Ewcp-Api-Key": "kernel-key",
+        "X-Ewcp-Actor": "user:product-user-a",
+    }
+    other_user_headers = {
+        "X-Ewcp-Api-Key": "kernel-key",
+        "X-Ewcp-Actor": "user:product-user-b",
+    }
+    wid = view["workrun_id"]
+    assert client.get(f"/workruns/{wid}", headers=owner_headers).status_code == 403
+    assert client.get(f"/workruns/{wid}", headers=other_user_headers).status_code == 404
+    for path in (
+        f"/workruns/{wid}/outcome",
+        f"/workruns/{wid}/manifest",
+        f"/workruns/{wid}/evidence",
+        f"/workruns/{wid}/evidence.zip",
+    ):
+        assert client.get(path, headers=owner_headers).status_code == 403
+        assert client.get(path, headers=other_user_headers).status_code == 404
+    # A revoked/expired grant cannot make a persisted result readable;
+    # this endpoint intentionally has no bearer-based revalidation path.
+    revoked_headers = {
+        **owner_headers,
+        "X-Ewcp-Delegated-Erp-Token": "revoked-or-expired-token",
+        "X-Ewcp-Delegated-Erp-Subject": "jane@example.test",
+    }
+    assert client.get(
+        f"/workruns/{wid}/outcome", headers=revoked_headers
+    ).status_code == 403
+    deliverables = view["deliverables"]
+    assert deliverables
+    deliverable_path = (
+        f"/workruns/{wid}/deliverables/{deliverables[0]['deliverable_id']}"
+    )
+    assert client.get(deliverable_path, headers=owner_headers).status_code == 403
+    assert client.get(deliverable_path, headers=other_user_headers).status_code == 404

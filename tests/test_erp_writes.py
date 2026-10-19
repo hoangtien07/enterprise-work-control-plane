@@ -31,7 +31,12 @@ from ewcp.outcomes.erp_writes.client import (
 from ewcp.outcomes.erp_writes.spec import SPEC, build_checks
 
 KEYS = {"key-a": "tenant-a"}
-H_A = {"X-Ewcp-Api-Key": "key-a", "X-Ewcp-Actor": "user:req"}
+H_A = {
+    "X-Ewcp-Api-Key": "key-a",
+    "X-Ewcp-Actor": "user:req",
+    "X-Ewcp-Delegated-Erp-Token": "synthetic-jane-token",
+    "X-Ewcp-Delegated-Erp-Subject": "jane@example.test",
+}
 APP_H = {"X-Ewcp-Actor": "user:app"}
 
 IDEM = "po-req-0001"

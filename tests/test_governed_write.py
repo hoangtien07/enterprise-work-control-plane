@@ -30,8 +30,18 @@ from ewcp.kernel.write_dispatch import (
 )
 
 KEYS = {"key-a": "tenant-a", "key-b": "tenant-b"}
-H_A = {"X-Ewcp-Api-Key": "key-a"}
-H_B = {"X-Ewcp-Api-Key": "key-b"}
+H_A = {
+    "X-Ewcp-Api-Key": "key-a",
+    "X-Ewcp-Actor": "user:req",
+    "X-Ewcp-Delegated-Erp-Token": "synthetic-jane-token",
+    "X-Ewcp-Delegated-Erp-Subject": "jane@example.test",
+}
+H_B = {
+    "X-Ewcp-Api-Key": "key-b",
+    "X-Ewcp-Actor": "user:req-b",
+    "X-Ewcp-Delegated-Erp-Token": "synthetic-john-token",
+    "X-Ewcp-Delegated-Erp-Subject": "john@example.test",
+}
 # requester/approver principals — _actor() binds
 # `X-Ewcp-Actor: user:<name>` under the tenant key
 REQ = {"X-Ewcp-Actor": "user:req"}
@@ -174,6 +184,8 @@ def _propose(client, pa=None, headers=None, idem=None, actor="user:req"):
     h = dict(H_A)
     if actor is not None:
         h["X-Ewcp-Actor"] = actor
+    else:
+        h.pop("X-Ewcp-Actor", None)
     h.update(headers or {})
     if idem:
         h["Idempotency-Key"] = idem

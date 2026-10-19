@@ -17,8 +17,18 @@ from ewcp.api.app import create_app
 from ewcp.kernel.outcome import OutcomeSpec
 
 KEYS = {"key-a": "tenant-a", "key-b": "tenant-b"}
-H_A = {"X-Ewcp-Api-Key": "key-a"}
-H_B = {"X-Ewcp-Api-Key": "key-b"}
+H_A = {
+    "X-Ewcp-Api-Key": "key-a",
+    "X-Ewcp-Actor": "user:req",
+    "X-Ewcp-Delegated-Erp-Token": "synthetic-jane-token",
+    "X-Ewcp-Delegated-Erp-Subject": "jane@example.test",
+}
+H_B = {
+    "X-Ewcp-Api-Key": "key-b",
+    "X-Ewcp-Actor": "user:req-b",
+    "X-Ewcp-Delegated-Erp-Token": "synthetic-john-token",
+    "X-Ewcp-Delegated-Erp-Subject": "john@example.test",
+}
 REQ = {"X-Ewcp-Actor": "user:req"}
 APP = {"X-Ewcp-Actor": "user:app"}
 

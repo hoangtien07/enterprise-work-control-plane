@@ -1033,6 +1033,31 @@ def create_app(
             raise HTTPException(404, f"unknown workrun {workrun_id}")
         return run
 
+    def _guard_personal_erp_run_read(run: WorkRun, request: Request) -> None:
+        """Fail closed on stored personal ERP run content.
+
+        K currently has no use-time resolver that can recheck Frappe
+        permissions for every source in a persisted/derived result. Bind
+        the run to the trusted P actor to prevent same-tenant cross-user
+        reads, then deny even the owner until such a resolver exists.
+        """
+        if run.task.outcome_type != "erp_reads":
+            return
+        tenant = _auth_tenant(request)
+        owner = run.task.context.get("delegated_erp_owner")
+        actor = request.headers.get("x-ewcp-actor", "")
+        if (
+            tenant is None
+            or not isinstance(owner, str)
+            or not _ACTOR_HEADER.fullmatch(actor)
+            or actor != owner
+        ):
+            raise HTTPException(404, f"unknown workrun {run.workrun_id}")
+        raise HTTPException(
+            403,
+            "personal ERP WorkRun content requires a current Frappe permission resolver",
+        )
+
     def _denied_source_error(tenant: str, pa) -> ProposalError | None:
         """R2-07 deny-use gate: a governed write whose declared
         `source_refs.source_doc_ids` intersect a deny-use tombstone is
@@ -2286,6 +2311,27 @@ def create_app(
             tenant = _auth_tenant(request)
         except HTTPException as exc:
             return _invoke_exc(exc)
+        delegated_erp_token = None
+        if outcome_type == "erp_reads":
+            if tenant is None:
+                return _invoke_error(
+                    503,
+                    "delegated_erp_requires_tenant_auth",
+                    "personal ERP reads require a tenant-authenticated P-to-K request",
+                )
+            delegated_erp_token = request.headers.get("x-ewcp-delegated-erp-token")
+            delegated_erp_subject = request.headers.get("x-ewcp-delegated-erp-subject")
+            actor = request.headers.get("x-ewcp-actor", "")
+            if (
+                not delegated_erp_token
+                or not delegated_erp_subject
+                or not _ACTOR_HEADER.fullmatch(actor)
+            ):
+                return _invoke_error(
+                    401,
+                    "delegated_erp_identity_required",
+                    "ERP read requires a server-bound user and delegated Frappe identity",
+                )
         _sweep_retention()
         _sweep_expired_proposals()
         # cheap pre-check before multipart parsing spools the body
@@ -2485,6 +2531,10 @@ def create_app(
             "execution_run_id": execution_run_id,
             "fingerprint": fingerprint,
         }
+        if outcome_type == "erp_reads":
+            # This is an ownership label from the authenticated P-to-K
+            # channel, not ERP authority. Never persist the delegated token.
+            ctx["delegated_erp_owner"] = actor
         task = TaskRequest(
             intent=intent,
             mode=TaskMode.GOVERNED_OUTCOME,
@@ -2499,7 +2549,10 @@ def create_app(
         # means the request is a replay: conflict on a mismatched
         # fingerprint, else the stored run's view + Idempotent-Replay.
         run = WorkRun(task=task)
-        if idem_key:
+        # ERP reads are never replayed from a stored result: each use must
+        # reach Frappe again so token validity and current User Permissions
+        # are re-evaluated by the source system.
+        if idem_key and outcome_type != "erp_reads":
             claimed_wid = store.claim_idempotency_key(
                 tenant, idem_key, run, idempotency_ttl_s
             )
@@ -2559,8 +2612,21 @@ def create_app(
                 )
             )
             return _run_view(run)
-        pipeline = _pipeline_for(task)
+        call_scope = None
+        if outcome_type == "erp_reads":
+            from ewcp.erp_delegation import delegated_erp_call
+
+            call_scope = delegated_erp_call(
+                delegated_erp_token,
+                expected_frappe_user=delegated_erp_subject,
+                tenant_id=tenant,
+                actor=actor,
+                workrun_id=run.workrun_id,
+            )
+            call_scope.__enter__()
+        pipeline = None
         try:
+            pipeline = _pipeline_for(task)
             # worker thread — ingest/analysis CPU must not stall the loop
             run, pipeline = await run_in_threadpool(
                 _sync_execute, task, run.workrun_id
@@ -2572,7 +2638,10 @@ def create_app(
                 f"pipeline failed: {type(exc).__name__}",
             )
         finally:
-            _write_summary(task.task_id, outcome_type, pipeline)
+            if pipeline is not None:
+                _write_summary(task.task_id, outcome_type, pipeline)
+            if call_scope is not None:
+                call_scope.__exit__(None, None, None)
         app.state.pipelines[run.workrun_id] = pipeline
         _post_run_decisions(run, pipeline)
         return _run_view(run)
@@ -3069,7 +3138,9 @@ def create_app(
 
     @app.get("/workruns/{workrun_id}")
     def get_run(workrun_id: str, request: Request):
-        return _run_view(_load_scoped(workrun_id, request))
+        run = _load_scoped(workrun_id, request)
+        _guard_personal_erp_run_read(run, request)
+        return _run_view(run)
 
     @app.get("/metrics/summary")
     def metrics_summary(
@@ -3370,6 +3441,7 @@ def create_app(
         workrun_id: str, deliverable_id: str, request: Request
     ):
         run = _load_scoped(workrun_id, request)
+        _guard_personal_erp_run_read(run, request)
         d = next(
             (x for x in run.deliverables
              if x.deliverable_id == deliverable_id),
@@ -3770,6 +3842,30 @@ def create_app(
                 "execute applies to external_write runs only — "
                 "governed outcomes run their pipeline on invoke",
             )
+        delegated_erp_token = None
+        delegated_erp_subject = None
+        delegated_actor = request.headers.get("x-ewcp-actor", "")
+        if run.task.outcome_type == "erp_write_po":
+            try:
+                authenticated_tenant = _auth_tenant(request)
+            except HTTPException as exc:
+                raise exc
+            if authenticated_tenant is None:
+                raise HTTPException(
+                    503,
+                    "delegated_erp_requires_tenant_auth: personal ERP writes require a tenant-authenticated P-to-K request",
+                )
+            delegated_erp_token = request.headers.get("x-ewcp-delegated-erp-token")
+            delegated_erp_subject = request.headers.get("x-ewcp-delegated-erp-subject")
+            if (
+                not delegated_erp_token
+                or not delegated_erp_subject
+                or not _ACTOR_HEADER.fullmatch(delegated_actor)
+            ):
+                raise HTTPException(
+                    401,
+                    "delegated_erp_identity_required: a server-bound user and delegated Frappe identity are required",
+                )
         dec = next(
             (
                 d
@@ -3816,7 +3912,19 @@ def create_app(
                 "the bridge client the pack calls is not wired",
             )
         try:
-            client = factory(spec)
+            if run.task.outcome_type == "erp_write_po":
+                from ewcp.erp_delegation import delegated_erp_call
+
+                with delegated_erp_call(
+                    delegated_erp_token,
+                    expected_frappe_user=delegated_erp_subject,
+                    tenant_id=run.task.tenant_id,
+                    actor=delegated_actor,
+                    workrun_id=run.workrun_id,
+                ):
+                    client = factory(spec)
+            else:
+                client = factory(spec)
         except Exception as exc:
             # e.g. ErpConfigError — the deployment allowlisted the write
             # but never pointed it at a bridge; a configure fault, never
@@ -3828,9 +3936,23 @@ def create_app(
         run.start_attempt()
         store.save_run(run)
         try:
-            out = await run_in_threadpool(
-                execute_governed_write, client, pa
-            )
+            if run.task.outcome_type == "erp_write_po":
+                from ewcp.erp_delegation import delegated_erp_call
+
+                with delegated_erp_call(
+                    delegated_erp_token,
+                    expected_frappe_user=delegated_erp_subject,
+                    tenant_id=run.task.tenant_id,
+                    actor=delegated_actor,
+                    workrun_id=run.workrun_id,
+                ):
+                    out = await run_in_threadpool(
+                        execute_governed_write, client, pa
+                    )
+            else:
+                out = await run_in_threadpool(
+                    execute_governed_write, client, pa
+                )
         except WriteBridgeError as exc:
             raise HTTPException(
                 502, f"bridge_unavailable: {exc}"
@@ -3881,6 +4003,7 @@ def create_app(
     def manifest(workrun_id: str, request: Request):
 
         run = _load_scoped(workrun_id, request)
+        _guard_personal_erp_run_read(run, request)
         try:
             return _manifest_view(store.load_manifest(run.workrun_id))
         except Exception:
@@ -4924,6 +5047,7 @@ def create_app(
         run's DECLARED deliverables (never a directory scan), inside the
         work boundary."""
         run = _load_scoped(workrun_id, request)
+        _guard_personal_erp_run_read(run, request)
         # general lane resolves via _spec_view (synthesized, not in
         # the registry) — its spec has no result_basename → clean 404
         want = _spec_view(run).result_basename or None
@@ -4985,6 +5109,7 @@ def create_app(
     @app.get("/workruns/{workrun_id}/evidence")
     def evidence(workrun_id: str, request: Request):
         run = _load_scoped(workrun_id, request)
+        _guard_personal_erp_run_read(run, request)
         try:
             return _evidence_view(run)
         except Exception:
@@ -5001,6 +5126,7 @@ def create_app(
         declared uri resolving outside this task's work dir -> 403
         (same containment rule as the outcome/deliverable endpoints)."""
         run = _load_scoped(workrun_id, request)
+        _guard_personal_erp_run_read(run, request)
         try:
             ev = _evidence_view(run)
         except Exception:
