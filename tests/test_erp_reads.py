@@ -568,3 +568,313 @@ def test_invoke_run_survives_summarize(tmp_path, monkeypatch):
     assert purged_trace["segments"]["parent"]["outcome_type"] == "erp_reads"
     for headers in (owner_headers, other_user_headers, revoked_headers):
         assert client.get(f"/audit/trace/{wid}", headers=headers).status_code == 404
+
+
+def test_personal_doc_result_rechecks_current_frappe_authority_after_restart(
+    tmp_path, monkeypatch
+):
+    """A complete single-document source ref may be re-authorized at use
+    time; every stored result route must use the current delegated user.
+    """
+    from fastapi.testclient import TestClient
+
+    from ewcp.api.app import create_app
+    from ewcp.erp_delegation import current_delegated_erp_context
+    from ewcp.kernel.evidence import (
+        CheckResult,
+        StateCheck,
+        VerificationManifest,
+    )
+
+    actor = "user:product-user-a"
+    subject = "alice@example.test"
+    bearer = "synthetic-current-user-token"
+    doctype = "Sales Invoice"
+    doc_name = "ACC-SINV-USE-TIME-001"
+    stored_document = {
+        "name": doc_name,
+        "company": "COMPANY-A",
+        "grand_total": 123.45,
+    }
+
+    class UseTimeSite:
+        def __init__(self):
+            self.revoked = False
+            self.permission = True
+            self.requests: list[tuple[str, str, str | None]] = []
+
+        def __call__(self, request: httpx.Request) -> httpx.Response:
+            auth = request.headers.get("authorization")
+            self.requests.append((request.method, request.url.path, auth))
+            if auth != f"Bearer {bearer}" or self.revoked:
+                return httpx.Response(401, json={"errors": [{"type": "AuthenticationError"}]})
+            if request.url.path.endswith("frappe.auth.get_logged_user"):
+                return httpx.Response(200, json={"message": subject})
+            if request.url.path.endswith("/meta"):
+                return httpx.Response(200, json={"data": {"name": doctype}})
+            if "/api/v2/document/" in request.url.path:
+                if not self.permission:
+                    return httpx.Response(403, json={"errors": [{"type": "PermissionError"}]})
+                return httpx.Response(200, json={"data": stored_document})
+            return httpx.Response(404, json={"errors": [{"type": "NotFound"}]})
+
+    site = UseTimeSite()
+
+    def delegated_client(cls, environ=None, **kwargs):
+        context = current_delegated_erp_context()
+        assert context is not None
+        return ErpClient(
+            "http://erp.test",
+            delegated_token=context.access_token,
+            http=httpx.Client(
+                base_url="http://erp.test",
+                transport=httpx.MockTransport(site),
+            ),
+        )
+
+    monkeypatch.setattr(ErpClient, "from_env", classmethod(delegated_client))
+
+    def app():
+        return create_app(
+            store_dir=tmp_path / "store",
+            work_dir=tmp_path / "work",
+            tenant_keys={"tenant-a-key": "tenant-a", "tenant-b-key": "tenant-b"},
+            external_write_allowlist={"erp_write_po"},
+        )
+
+    invoke_headers = {
+        "X-Ewcp-Api-Key": "tenant-a-key",
+        "X-Ewcp-Actor": actor,
+        "X-Ewcp-Delegated-Erp-Token": bearer,
+        "X-Ewcp-Delegated-Erp-Subject": subject,
+    }
+    with TestClient(app()) as client:
+        response = client.post(
+            "/outcomes/erp_reads/run",
+            data={
+                "tenant_id": "tenant-a",
+                "contract_version": "1",
+                "invocation_id": "inv-use-time-doc",
+                "capability": CAP_READ_DOC,
+                "doctype": doctype,
+                "name": doc_name,
+                "fields": "name,company,grand_total",
+            },
+            headers=invoke_headers,
+        )
+        assert response.status_code == 200, response.text
+        wid = response.json()["workrun_id"]
+
+        metadata = client.post(
+            "/outcomes/erp_reads/run",
+            data={
+                "tenant_id": "tenant-a",
+                "contract_version": "1",
+                "invocation_id": "inv-use-time-meta",
+                "capability": CAP_META,
+                "doctype": doctype,
+            },
+            headers=invoke_headers,
+        )
+        assert metadata.status_code == 200, metadata.text
+        meta_wid = metadata.json()["workrun_id"]
+
+    # Reopen the persisted store and artifact directory to exercise the
+    # actual post-restart path, not a pipeline object kept in memory.
+    with TestClient(app()) as client:
+        store = SqliteStore(tmp_path / "store" / "runs.db")
+        run = store.load_run(wid)
+        run.task = __import__("dataclasses").replace(
+            run.task, context={**run.task.context, "thread_id": "thread-use-time"}
+        )
+        store.save_run(run)
+        manifest = VerificationManifest.create(
+            wid,
+            [StateCheck("use_time_check", CheckResult.PASS)],
+            tuple(run.deliverables),
+        )
+        store.save_manifest(manifest)
+
+        from ewcp.kernel.models import TaskMode, TaskRequest, WorkRun
+
+        write_run = WorkRun(
+            TaskRequest(
+                intent="personal ERP write result",
+                mode=TaskMode.GOVERNED_OUTCOME,
+                outcome_type="erp_write_po",
+                tenant_id="tenant-a",
+                context={
+                    "thread_id": "thread-personal-write",
+                    "proposed_action": {
+                        "requester": f"{actor}@tenant:tenant-a",
+                        "payload": {
+                            "supplier": "SUPPLIER-A",
+                            "grand_total": 400,
+                        },
+                        "source_refs": {
+                            "source_namespace": "Supplier",
+                            "source_doc_ids": ["SUPPLIER-A"],
+                        },
+                        "write": {"state": "created", "po_name": "PO-SYNTH-1"},
+                    },
+                },
+            )
+        )
+        # Keep real stored write content reachable through the same run,
+        # deliverable, evidence and permalink routes exercised by callers.
+        import hashlib
+
+        from ewcp.kernel.models import Deliverable
+
+        write_run.start_attempt()
+        write_dir = tmp_path / "work" / write_run.task.task_id
+        write_dir.mkdir(parents=True, exist_ok=True)
+        write_result_path = write_dir / "write-result.json"
+        write_result_path.write_text(
+            json.dumps({"purchase_order": {"name": "PO-SYNTH-1"}}),
+            encoding="utf-8",
+        )
+        write_bytes = write_result_path.read_bytes()
+        write_run.deliverables = [
+            Deliverable(
+                "erp-write-result",
+                hashlib.sha256(write_bytes).hexdigest(),
+                "result_json",
+                str(write_result_path),
+            )
+        ]
+        store.save_run(write_run)
+        write_manifest = VerificationManifest.create(
+            write_run.workrun_id,
+            [StateCheck("write_result_sealed", CheckResult.PASS)],
+            tuple(write_run.deliverables),
+        )
+        store.save_manifest(write_manifest)
+        other_actor = {
+            **invoke_headers,
+            "X-Ewcp-Actor": "user:product-user-b",
+        }
+        other_tenant = {
+            **invoke_headers,
+            "X-Ewcp-Api-Key": "tenant-b-key",
+        }
+        owner_summary_paths = (
+            f"/workruns/{write_run.workrun_id}",
+            "/tasks/thread-personal-write",
+        )
+        owner_result_paths = (
+            f"/workruns/{write_run.workrun_id}/outcome",
+            f"/workruns/{write_run.workrun_id}/evidence",
+            f"/workruns/{write_run.workrun_id}/evidence.zip",
+            f"/workruns/{write_run.workrun_id}/manifest",
+            f"/workruns/{write_run.workrun_id}/deliverables/erp-write-result",
+            f"/audit/trace/{write_run.workrun_id}",
+            f"/verify/{write_manifest.manifest_hash}?full=true",
+        )
+        site.permission = False
+        site.revoked = True
+        for write_path in owner_summary_paths:
+            owner_result = client.get(write_path, headers=invoke_headers)
+            assert owner_result.status_code == 200, (write_path, owner_result.text)
+            assert "PO-SYNTH-1" not in owner_result.text
+            assert "SUPPLIER-A" not in owner_result.text
+            assert '"write"' not in owner_result.text
+            assert client.get(write_path, headers=other_actor).status_code == 404
+            assert client.get(write_path, headers=other_tenant).status_code == 404
+        for write_path in owner_result_paths:
+            owner_result = client.get(write_path, headers=invoke_headers)
+            assert owner_result.status_code == 403, (write_path, owner_result.text)
+            assert client.get(write_path, headers=other_actor).status_code == 404
+            other_tenant_result = client.get(write_path, headers=other_tenant)
+            expected_tenant_status = 403 if write_path.startswith("/verify/") else 404
+            assert other_tenant_result.status_code == expected_tenant_status
+        owner_write_view = client.get(
+            f"/workruns/{write_run.workrun_id}", headers=invoke_headers
+        ).json()
+        assert owner_write_view["proposed_action"] == {
+            "status": None,
+            "result_redacted": True,
+        }
+        assert owner_write_view["deliverables"] == []
+        assert owner_write_view["attempts"] == []
+        site.permission = True
+        site.revoked = False
+
+        allowed_paths = [
+            f"/workruns/{wid}",
+            f"/workruns/{wid}/outcome",
+            f"/workruns/{wid}/manifest",
+            f"/workruns/{wid}/evidence",
+            f"/workruns/{wid}/evidence.zip",
+            "/tasks/thread-use-time",
+            f"/audit/trace/{wid}",
+            f"/verify/{manifest.manifest_hash}?full=true",
+        ]
+        deliverable = run.deliverables[0]
+        allowed_paths.append(
+            f"/workruns/{wid}/deliverables/{deliverable.deliverable_id}"
+        )
+        for path in allowed_paths:
+            result = client.get(path, headers=invoke_headers)
+            assert result.status_code == 200, (path, result.text)
+
+        assert (
+            client.get(f"/workruns/{wid}/outcome", headers=other_actor).status_code
+            == 404
+        )
+        other_tenant = {
+            **invoke_headers,
+            "X-Ewcp-Api-Key": "tenant-b-key",
+        }
+        assert (
+            client.get(f"/workruns/{wid}/outcome", headers=other_tenant).status_code
+            == 404
+        )
+        assert (
+            client.get(
+                f"/workruns/{meta_wid}/outcome", headers=invoke_headers
+            ).status_code
+            == 403
+        )
+
+        # Permission revocation takes effect at the next use even though
+        # the old result and its files remain on disk.
+        site.permission = False
+        denied = client.get(f"/workruns/{wid}/outcome", headers=invoke_headers)
+        assert denied.status_code == 403
+        site.permission = True
+        site.revoked = True
+        expired = client.get(f"/workruns/{wid}/outcome", headers=invoke_headers)
+        assert expired.status_code == 403
+        site.revoked = False
+        site.permission = True
+        evidence_deliverable = next(
+            d for d in run.deliverables if d.deliverable_id == "erp-read-evidence"
+        )
+        evidence_path = Path(evidence_deliverable.uri)
+        evidence_path.write_text(
+            evidence_path.read_text(encoding="utf-8") + " ",
+            encoding="utf-8",
+        )
+        tampered = client.get(f"/workruns/{wid}/outcome", headers=invoke_headers)
+        assert tampered.status_code == 403
+        evidence_payload = json.loads(evidence_path.read_text(encoding="utf-8").strip())
+        evidence_payload["principal"] = ["malformed-unhashable-principal"]
+        evidence_bytes = json.dumps(evidence_payload).encode("utf-8")
+        evidence_path.write_bytes(evidence_bytes)
+        from dataclasses import replace
+
+        persisted_run = store.load_run(wid)
+        evidence_index = next(
+            index
+            for index, item in enumerate(persisted_run.current_attempt.deliverables)
+            if item.deliverable_id == "erp-read-evidence"
+        )
+        persisted_run.current_attempt.deliverables[evidence_index] = replace(
+            persisted_run.current_attempt.deliverables[evidence_index],
+            sha256=hashlib.sha256(evidence_bytes).hexdigest(),
+        )
+        store.save_run(persisted_run)
+        malformed = client.get(f"/workruns/{wid}/outcome", headers=invoke_headers)
+        assert malformed.status_code == 403
+        assert all(auth == f"Bearer {bearer}" for _, _, auth in site.requests)

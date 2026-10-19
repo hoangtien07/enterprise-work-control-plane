@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from ewcp.api.app import create_app
 from ewcp.kernel.errors import KernelError
 from ewcp.kernel.outcome import CheckContext, OutcomeRegistry
+from ewcp.kernel.persistence import SqliteStore
 from ewcp.kernel.write_dispatch import (
     BridgeTimeout,
     WriteBridgeError,
@@ -443,30 +444,37 @@ def test_governed_write_e2e_stubbed_transport(tmp_path, monkeypatch):
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["status"] == "verified"
-    man = c.get(
-        f"/workruns/{wid}/manifest", headers=H_A
-    ).json()
-    assert man["manifest_hash"] == body["manifest_hash"]
-    names = {ch["name"] for ch in man["checks"]}
+    # A completed personal write cannot be read back through a tenant key
+    # without a current Frappe resolver. The sealed data remains available
+    # to the test harness for validating the write's internal evidence.
+    assert c.get(f"/workruns/{wid}/manifest", headers=H_A).status_code == 403
+    run_view = c.get(f"/workruns/{wid}", headers=H_A)
+    assert run_view.status_code == 200
+    assert run_view.json()["proposed_action"] == {
+        "status": "executed",
+        "result_redacted": True,
+    }
+    assert "PUR-ORD-2026-00001" not in run_view.text
+    manifest = SqliteStore(tmp_path / "s" / "runs.db").load_manifest(wid)
+    assert manifest.manifest_hash == body["manifest_hash"]
+    names = {check.name for check in manifest.checks}
     assert {
         "write_reconciled",
         "approval_binding",
         "evidence_join",
         "human_approval",
     } <= names
-    assert all(
-        ch["result"] == "pass" for ch in man["checks"]
-    )
+    assert all(check.result.value == "pass" for check in manifest.checks)
     # the sealed join reports the ERP-OBSERVED anchors (read-back row),
     # never the expected/proposal values as a stand-in
     ej = next(
-        json.loads(ch["detail"])
-        for ch in man["checks"]
-        if ch["name"] == "evidence_join"
+        json.loads(check.detail)
+        for check in manifest.checks
+        if check.name == "evidence_join"
     )
-    run_pa = c.get(f"/workruns/{wid}", headers=H_A).json()[
-        "proposed_action"
-    ]
+    run_pa = SqliteStore(tmp_path / "s" / "runs.db").load_run(
+        wid
+    ).task.context["proposed_action"]
     assert ej["docstatus"] == 0
     assert ej["ewcp_payload_hash"] == run_pa["payload_hash"]
     assert ej["ewcp_idempotency_key"] == run_pa["idempotency_key"]
@@ -474,7 +482,7 @@ def test_governed_write_e2e_stubbed_transport(tmp_path, monkeypatch):
     # W3 — the observed row's stamp equals the kernel-stamped
     # source_refs.workrun_id, i.e. this run's own id
     assert ej["ewcp_workrun_id"] == ej["workrun_id"] == wid
-    assert run_pa["payload"]["source_refs"]["workrun_id"] == wid
+    assert run_pa["source_refs"]["workrun_id"] == wid
 
 
 def test_seal_refuses_unreconciled_write(tmp_path, monkeypatch):
