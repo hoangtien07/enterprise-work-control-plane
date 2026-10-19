@@ -1147,6 +1147,21 @@ def create_app(
         from ewcp.outcomes.erp_reads.pipeline import _as_dict, _as_list
 
         try:
+            from ewcp.outcomes.erp_reads.source_refs import (
+                NS_DOC,
+                NS_SCOPE,
+                SOURCE_REF_SCHEMA,
+                SourceRefConfigError,
+                parse_doc_ref,
+                resolve_site_id,
+            )
+            from ewcp.kernel.source_events import DENY_USE_DISPOSITIONS
+
+            try:
+                expected_site = resolve_site_id()
+            except SourceRefConfigError as exc:
+                raise unavailable() from exc
+
             for evidence, stored_result in attempt_bindings:
                 refs = evidence.get("source_doc_ids")
                 doctype = evidence.get("doctype")
@@ -1159,6 +1174,52 @@ def create_app(
                     or doctype != context.get("doctype")
                 ):
                     raise unavailable()
+                # R2-10 canonical refs: schema/site/scope/doc-ref
+                # consistency, then a tombstone check per ref — a
+                # deny_use event on ANY source invalidates the stored
+                # result. Legacy rows without the schema marker deny.
+                if (
+                    evidence.get("source_ref_schema") != SOURCE_REF_SCHEMA
+                    or evidence.get("erp_site_id") != expected_site
+                ):
+                    raise unavailable()
+                scope = evidence.get("source_scope_ref")
+                if (
+                    not isinstance(scope, dict)
+                    or scope.get("namespace") != NS_SCOPE
+                    or not isinstance(scope.get("native_id"), str)
+                    or not scope["native_id"]
+                ):
+                    raise unavailable()
+                doc_refs = evidence.get("source_refs")
+                if not isinstance(doc_refs, list) or len(doc_refs) != len(refs):
+                    raise unavailable()
+                tombstone_refs: list[dict] = []
+                for ref, doc_id in zip(doc_refs, refs):
+                    if (
+                        not isinstance(ref, dict)
+                        or ref.get("namespace") != NS_DOC
+                        or not isinstance(ref.get("native_id"), str)
+                    ):
+                        raise unavailable()
+                    parsed = parse_doc_ref(ref["native_id"])
+                    if (
+                        parsed is None
+                        or parsed[0] != expected_site
+                        or parsed[1] != doctype
+                        or parsed[2] != doc_id
+                    ):
+                        raise unavailable()
+                    tombstone_refs.append(ref)
+                tombstone_refs.append(scope)
+                for ref in tombstone_refs:
+                    hit = store.source_tombstone_hit(
+                        run.task.tenant_id,
+                        ref["namespace"],
+                        ref["native_id"],
+                    )
+                    if hit is not None and hit["disposition"] in DENY_USE_DISPOSITIONS:
+                        raise unavailable()
 
             with delegated_erp_call(
                 access_token,

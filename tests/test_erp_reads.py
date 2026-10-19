@@ -40,6 +40,14 @@ from ewcp.outcomes.erp_reads.spec import build_checks
 _TRACE_RE = re.compile(r"[0-9a-fA-F-]{8,64}")
 
 
+@pytest.fixture(autouse=True)
+def _erp_site_id_env(monkeypatch):
+    """R2-10 canonical refs require a configured stable ERP site
+    identity — the producer fails closed without it (asserted in
+    test_missing_site_id_fails_closed, which deletes it explicitly)."""
+    monkeypatch.setenv("EWCP_ERP_SITE_ID", "site-test")
+
+
 # -- HTTP seam ------------------------------------------------------------
 
 
@@ -1053,3 +1061,349 @@ def test_full_verify_denies_purged_personal_erp_manifests(tmp_path):
     assert view.status_code == 200
     assert "PO-MUST-NOT-LEAK" not in view.text
     assert "SUPPLIER-MUST-NOT-LEAK" not in view.text
+
+
+# -- R2-10 canonical source refs + tombstone use-time -------------------------
+
+
+def test_missing_site_id_fails_closed(tmp_path, monkeypatch):
+    """No configured stable site identity -> no stored result bytes,
+    even though the ERP call itself succeeded."""
+    monkeypatch.delenv("EWCP_ERP_SITE_ID")
+    site = _FakeSite()
+    p = _pipe(
+        tmp_path, _client(site),
+        capability=CAP_READ_DOC, doctype="Sales Invoice",
+        name="ACC-SINV-2026-00001",
+    )
+    with pytest.raises(ErpConfigError):
+        p.run()
+
+
+def test_producer_emits_canonical_refs(tmp_path):
+    """Every document whose content entered the result gets an erp.doc
+    ref; the scope ref binds the result to (site, capability, query)."""
+    from ewcp.outcomes.erp_reads.source_refs import (
+        NS_DOC,
+        NS_SCOPE,
+        SOURCE_REF_SCHEMA,
+        parse_doc_ref,
+    )
+
+    site = _FakeSite()
+    p = _pipe(
+        tmp_path, _client(site),
+        capability=CAP_READ_LIST, doctype="Sales Invoice",
+    )
+    p.run()
+    ev = json.loads((tmp_path / "out" / "r1" / "evidence.json").read_text())
+    assert ev["source_ref_schema"] == SOURCE_REF_SCHEMA
+    assert ev["erp_site_id"] == "site-test"
+    assert all(r["namespace"] == NS_DOC for r in ev["source_refs"])
+    assert [parse_doc_ref(r["native_id"]) for r in ev["source_refs"]] == [
+        ("site-test", "Sales Invoice", "ACC-SINV-2026-00001"),
+        ("site-test", "Sales Invoice", "ACC-SINV-2026-00002"),
+    ]
+    assert ev["source_scope_ref"]["namespace"] == NS_SCOPE
+    assert ev["source_scope_ref"]["native_id"].startswith("v1:site-test:")
+    # doctype is percent-encoded — no separator ambiguity
+    assert "Sales%20Invoice" in ev["source_refs"][0]["native_id"]
+
+
+class _DelegatedErpSite:
+    """MockTransport Frappe site for use-time tests — bearer-bound doc
+    and list reads with a flippable permission/revocation switch."""
+
+    def __init__(self, bearer, subject, *, document=None, rows=None):
+        self.bearer = bearer
+        self.subject = subject
+        self.document = document
+        self.rows = rows
+        self.permission = True
+        self.revoked = False
+        self.requests: list[tuple[str, str, str | None]] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        auth = request.headers.get("authorization")
+        self.requests.append((request.method, request.url.path, auth))
+        if auth != f"Bearer {self.bearer}" or self.revoked:
+            return httpx.Response(401, json={"errors": [{"type": "AuthenticationError"}]})
+        if request.url.path.endswith("frappe.auth.get_logged_user"):
+            return httpx.Response(200, json={"message": self.subject})
+        if "/api/v2/document/" in request.url.path:
+            if not self.permission:
+                return httpx.Response(403, json={"errors": [{"type": "PermissionError"}]})
+            if request.url.path.count("/") >= 5:
+                return httpx.Response(200, json={"data": self.document})
+            return httpx.Response(
+                200, json={"data": self.rows or [], "has_next_page": False}
+            )
+        return httpx.Response(404, json={"errors": [{"type": "NotFound"}]})
+
+
+def _use_time_app(tmp_path, monkeypatch, site):
+    """create_app + patch ErpClient.from_env to the delegated-transport."""
+    from ewcp.api.app import create_app
+    from ewcp.erp_delegation import current_delegated_erp_context
+
+    def delegated_client(cls, environ=None, **kwargs):
+        ctx = current_delegated_erp_context()
+        assert ctx is not None
+        return ErpClient(
+            "http://erp.test",
+            delegated_token=ctx.access_token,
+            http=httpx.Client(
+                base_url="http://erp.test",
+                transport=httpx.MockTransport(site),
+            ),
+        )
+
+    monkeypatch.setattr(ErpClient, "from_env", classmethod(delegated_client))
+    return create_app(
+        store_dir=tmp_path / "store",
+        work_dir=tmp_path / "work",
+        tenant_keys={"tenant-a-key": "tenant-a"},
+        external_write_allowlist={"erp_write_po"},
+    )
+
+
+def _read_evidence(store, wid):
+    run = store.load_run(wid)
+    deliverable = next(
+        d
+        for d in run.current_attempt.deliverables
+        if d.deliverable_id == "erp-read-evidence"
+    )
+    return json.loads(Path(deliverable.uri).read_text())
+
+
+def _deny_event(store, tenant, namespace, native_id, event_id, disposition="deny_reuse"):
+    from ewcp.kernel.source_events import event_fingerprint, validate_source_event
+
+    event = validate_source_event(
+        {
+            "version": "1",
+            "event_id": event_id,
+            "tenant_id": tenant,
+            "source": {"namespace": namespace, "native_id": native_id},
+            "disposition": disposition,
+            "policy": {
+                "policy_id": "pol-test",
+                "policy_version": "1",
+                "reason_code": "source_revocation",
+            },
+            "emitted_at": 1700000000.0,
+        },
+        tenant,
+    )
+    outcome, _row = store.record_source_event(
+        event, event_fingerprint(event), 1700000001.0
+    )
+    assert outcome == "recorded"
+
+
+def test_stored_doc_read_denied_by_source_tombstone(tmp_path, monkeypatch):
+    """R2-10 red probe -> green: a deny_reuse tombstone on the single
+    doc ref invalidates the stored result at use time; a later
+    allow_reuse restores it (R2-07 decisive-event semantics)."""
+    from fastapi.testclient import TestClient
+
+    from ewcp.kernel.persistence import SqliteStore
+    from ewcp.outcomes.erp_reads.source_refs import NS_DOC
+
+    actor = "user:product-user-a"
+    subject = "alice@example.test"
+    bearer = "tok-tombstone"
+    doctype = "Sales Invoice"
+    doc_name = "ACC-SINV-TOMB-001"
+    site = _DelegatedErpSite(
+        bearer, subject, document={"name": doc_name, "company": "COMPANY-A"}
+    )
+    app = _use_time_app(tmp_path, monkeypatch, site)
+    headers = {
+        "X-Ewcp-Api-Key": "tenant-a-key",
+        "X-Ewcp-Actor": actor,
+        "X-Ewcp-Delegated-Erp-Token": bearer,
+        "X-Ewcp-Delegated-Erp-Subject": subject,
+    }
+    with TestClient(app) as client:
+        response = client.post(
+            "/outcomes/erp_reads/run",
+            data={
+                "tenant_id": "tenant-a",
+                "contract_version": "1",
+                "invocation_id": "inv-tomb-doc",
+                "capability": CAP_READ_DOC,
+                "doctype": doctype,
+                "name": doc_name,
+                "fields": "name,company",
+            },
+            headers=headers,
+        )
+        assert response.status_code == 200, response.text
+        wid = response.json()["workrun_id"]
+
+        allowed = client.get(f"/workruns/{wid}/outcome", headers=headers)
+        assert allowed.status_code == 200, allowed.text
+
+        store = SqliteStore(tmp_path / "store" / "runs.db")
+        evidence = _read_evidence(store, wid)
+        doc_ref = evidence["source_refs"][0]
+        assert doc_ref["namespace"] == NS_DOC
+        _deny_event(store, "tenant-a", NS_DOC, doc_ref["native_id"], "evt-deny-1")
+        denied = client.get(f"/workruns/{wid}/outcome", headers=headers)
+        assert denied.status_code == 403, denied.text
+
+        _deny_event(
+            store,
+            "tenant-a",
+            NS_DOC,
+            doc_ref["native_id"],
+            "evt-allow-1",
+            disposition="allow_reuse",
+        )
+        restored = client.get(f"/workruns/{wid}/outcome", headers=headers)
+        assert restored.status_code == 200, restored.text
+
+
+def test_stored_list_read_partial_and_scope_tombstone(tmp_path, monkeypatch):
+    """A tombstone on ANY row ref denies the whole stored list; a
+    tombstone on the scope ref alone denies it too."""
+    from fastapi.testclient import TestClient
+
+    from ewcp.kernel.persistence import SqliteStore
+    from ewcp.outcomes.erp_reads.source_refs import NS_DOC, NS_SCOPE
+
+    actor = "user:product-user-a"
+    subject = "alice@example.test"
+    bearer = "tok-tomb-list"
+    site = _DelegatedErpSite(
+        bearer,
+        subject,
+        rows=[{"name": "CUST-A"}, {"name": "CUST-B"}],
+    )
+    app = _use_time_app(tmp_path, monkeypatch, site)
+    headers = {
+        "X-Ewcp-Api-Key": "tenant-a-key",
+        "X-Ewcp-Actor": actor,
+        "X-Ewcp-Delegated-Erp-Token": bearer,
+        "X-Ewcp-Delegated-Erp-Subject": subject,
+    }
+    with TestClient(app) as client:
+        response = client.post(
+            "/outcomes/erp_reads/run",
+            data={
+                "tenant_id": "tenant-a",
+                "contract_version": "1",
+                "invocation_id": "inv-tomb-list",
+                "capability": CAP_READ_LIST,
+                "doctype": "Customer",
+            },
+            headers=headers,
+        )
+        assert response.status_code == 200, response.text
+        wid = response.json()["workrun_id"]
+
+        allowed = client.get(f"/workruns/{wid}/outcome", headers=headers)
+        assert allowed.status_code == 200, allowed.text
+
+        store = SqliteStore(tmp_path / "store" / "runs.db")
+        evidence = _read_evidence(store, wid)
+        assert [r["namespace"] for r in evidence["source_refs"]] == [
+            NS_DOC,
+            NS_DOC,
+        ]
+
+        # Partial revoke: only row CUST-B is tombstoned — whole result denies.
+        row_b = next(
+            r for r in evidence["source_refs"] if r["native_id"].endswith("CUST-B")
+        )
+        _deny_event(store, "tenant-a", NS_DOC, row_b["native_id"], "evt-deny-b")
+        denied = client.get(f"/workruns/{wid}/outcome", headers=headers)
+        assert denied.status_code == 403, denied.text
+        _deny_event(
+            store,
+            "tenant-a",
+            NS_DOC,
+            row_b["native_id"],
+            "evt-allow-b",
+            disposition="allow_reuse",
+        )
+        restored = client.get(f"/workruns/{wid}/outcome", headers=headers)
+        assert restored.status_code == 200, restored.text
+
+        # Scope tombstone denies even with all doc refs clean.
+        scope = evidence["source_scope_ref"]
+        assert scope["namespace"] == NS_SCOPE
+        _deny_event(store, "tenant-a", NS_SCOPE, scope["native_id"], "evt-deny-scope")
+        scoped = client.get(f"/workruns/{wid}/outcome", headers=headers)
+        assert scoped.status_code == 403, scoped.text
+
+
+def test_stored_read_denies_legacy_evidence_without_schema(tmp_path, monkeypatch):
+    """Rows sealed before erp-source-refs/1 (or with it stripped) have
+    no canonical provenance — deny even though the digest matches."""
+    import hashlib
+    from dataclasses import replace
+
+    from fastapi.testclient import TestClient
+
+    from ewcp.kernel.persistence import SqliteStore
+
+    actor = "user:product-user-a"
+    subject = "alice@example.test"
+    bearer = "tok-legacy"
+    doc_name = "ACC-SINV-LEGACY-1"
+    site = _DelegatedErpSite(
+        bearer, subject, document={"name": doc_name, "company": "COMPANY-A"}
+    )
+    app = _use_time_app(tmp_path, monkeypatch, site)
+    headers = {
+        "X-Ewcp-Api-Key": "tenant-a-key",
+        "X-Ewcp-Actor": actor,
+        "X-Ewcp-Delegated-Erp-Token": bearer,
+        "X-Ewcp-Delegated-Erp-Subject": subject,
+    }
+    with TestClient(app) as client:
+        response = client.post(
+            "/outcomes/erp_reads/run",
+            data={
+                "tenant_id": "tenant-a",
+                "contract_version": "1",
+                "invocation_id": "inv-legacy",
+                "capability": CAP_READ_DOC,
+                "doctype": "Sales Invoice",
+                "name": doc_name,
+                "fields": "name,company",
+            },
+            headers=headers,
+        )
+        assert response.status_code == 200, response.text
+        wid = response.json()["workrun_id"]
+
+        store = SqliteStore(tmp_path / "store" / "runs.db")
+        run = store.load_run(wid)
+        index = next(
+            i
+            for i, d in enumerate(run.current_attempt.deliverables)
+            if d.deliverable_id == "erp-read-evidence"
+        )
+        evidence_path = Path(run.current_attempt.deliverables[index].uri)
+        legacy = json.loads(evidence_path.read_text())
+        for key in (
+            "source_ref_schema",
+            "erp_site_id",
+            "source_refs",
+            "source_scope_ref",
+        ):
+            legacy.pop(key, None)
+        legacy_bytes = json.dumps(legacy, ensure_ascii=False).encode("utf-8")
+        evidence_path.write_bytes(legacy_bytes)
+        run.current_attempt.deliverables[index] = replace(
+            run.current_attempt.deliverables[index],
+            sha256=hashlib.sha256(legacy_bytes).hexdigest(),
+        )
+        store.save_run(run)
+
+        denied = client.get(f"/workruns/{wid}/outcome", headers=headers)
+        assert denied.status_code == 403, denied.text
