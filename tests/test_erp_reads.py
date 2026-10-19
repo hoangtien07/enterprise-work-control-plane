@@ -797,6 +797,22 @@ def test_personal_doc_result_rechecks_current_frappe_authority_after_restart(
         }
         assert owner_write_view["deliverables"] == []
         assert owner_write_view["attempts"] == []
+        assert set(owner_write_view) <= {
+            "workrun_id",
+            "tenant_id",
+            "outcome_type",
+            "status",
+            "step_label",
+            "capability_id",
+            "contract_version",
+            "invocation_id",
+            "execution_run_id",
+            "thread_id",
+            "proposed_action",
+            "spend",
+            "deliverables",
+            "attempts",
+        }
 
         legacy_write = WorkRun(
             TaskRequest(

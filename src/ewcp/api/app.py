@@ -1700,8 +1700,27 @@ def create_app(
             }
             view["deliverables"] = []
             view["attempts"] = []
-            view.pop("counts", None)
-            view.pop("error", None)
+            view = {
+                key: value
+                for key, value in view.items()
+                if key
+                in {
+                    "workrun_id",
+                    "tenant_id",
+                    "outcome_type",
+                    "status",
+                    "step_label",
+                    "capability_id",
+                    "contract_version",
+                    "invocation_id",
+                    "execution_run_id",
+                    "thread_id",
+                    "proposed_action",
+                    "spend",
+                    "deliverables",
+                    "attempts",
+                }
+            }
         return view
 
     def _read_zip_payloads(
