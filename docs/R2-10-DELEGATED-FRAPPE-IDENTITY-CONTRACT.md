@@ -17,6 +17,18 @@ ERP permission. The Frappe bearer is the authority and K checks its live
 `get_logged_user` result against the subject supplied by Product's binding.
 Browser/model input is never an identity or token source.
 
+Frappe's documented OAuth2 API supports authorization-code exchange,
+optional PKCE, refresh-token exchange, revocation, and OpenID profile claims.
+This establishes protocol compatibility from documentation; the deployed
+site's OAuth client settings and live callback remain unverified. Product must
+bind `(tenant, authenticated EWCP user id, Frappe site/issuer, Frappe user)`
+only after the callback's bearer resolves to that Frappe user. Store access and
+refresh tokens encrypted server-side, refresh/rotate inside that binding, and
+revoke/delete the grant on disconnect or account/session revocation. A failed
+refresh, revoke, subject check, or tenant/site binding yields no K request.
+See [Frappe OAuth2](https://docs.frappe.io/framework/user/en/guides/integration/rest_api/oauth-2)
+and [Frappe REST authentication](https://docs.frappe.io/framework-git/rest-api/authentication).
+
 ## P-to-K calls
 
 For personal ERP reads, Product calls `POST /outcomes/erp_reads/run` with:
@@ -40,9 +52,10 @@ K uses the tenant key before accepting these headers. The bearer exists only in
 the ASGI request and a request-scoped `ContextVar`; it is not copied to
 `TaskRequest`, WorkRun/checkpoint, audit payload, response, or logs. K does not
 refresh or persist it. A P binding service owns refresh, rotation, and revoke.
-K's audit log records tenant, Product actor assertion, WorkRun id, and the
-Frappe identity-verification request id; it deliberately omits Frappe username
-and bearer. Frappe's own audit trail records the actual ERP user.
+K's operational log records tenant, WorkRun id, and the Frappe
+identity-verification request id; it deliberately omits both Frappe username
+and Product actor label. The actor ownership label remains in WorkRun context
+for access control. Frappe's own audit trail records the actual ERP user.
 
 ## Fail-closed and compatibility
 
@@ -68,8 +81,10 @@ personal ERP runs K then returns 403 even to the owner because these routes curr
 recheck current Frappe permission for every source reference in the stored or
 derived result. Missing/legacy ownership binding and another actor are hidden
 as 404. This also denies a revoked or expired user; the result is never
-released based only on permission at invoke time. Other outcome types retain
-their existing tenant-scoped behavior.
+released based only on permission at invoke time. Retained audit traces keep
+the outcome classification needed to deny purged personal ERP trace reads;
+the purged trace is hidden as 404 because its owner binding has been deleted.
+Other outcome types retain their existing tenant-scoped behavior.
 
 Migration requirement: P must not depend on these stored-result GET routes for
 personal ERP content. A future result-delivery path must carry the current

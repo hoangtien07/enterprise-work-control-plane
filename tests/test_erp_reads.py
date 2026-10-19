@@ -561,3 +561,10 @@ def test_invoke_run_survives_summarize(tmp_path, monkeypatch):
     ]
     for path in personal_paths:
         assert client.get(path, headers=revoked_headers).status_code == 403
+    # Retention removes the run row but keeps audit events and manifests.
+    # A purged personal run must not fall through to the retained trace.
+    store.delete_run(wid)
+    purged_trace = store.audit_trace("demo", wid)
+    assert purged_trace["segments"]["parent"]["outcome_type"] == "erp_reads"
+    for headers in (owner_headers, other_user_headers, revoked_headers):
+        assert client.get(f"/audit/trace/{wid}", headers=headers).status_code == 404

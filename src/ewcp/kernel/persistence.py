@@ -3229,6 +3229,19 @@ class SqliteStore:
                         "namespace": refs.get("source_namespace"),
                         "doc_ids": list(refs["source_doc_ids"]),
                     }
+        else:
+            # Retention removes the task row but keeps the audit spine.
+            # Preserve only the outcome classification needed by API
+            # access guards; do not reconstruct or expose task content.
+            for event in reversed(events):
+                payload = event.get("payload")
+                if (
+                    event.get("kind") == "run_saved"
+                    and isinstance(payload, dict)
+                ):
+                    outcome_type = payload.get("outcome_type")
+                    if outcome_type is not None:
+                        break
 
         deliverables: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()

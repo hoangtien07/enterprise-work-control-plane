@@ -3063,11 +3063,30 @@ def create_app(
             return _invoke_error(
                 403, "unauthenticated", "audit trace requires a tenant key"
             )
-        try:
-            trace_run = store.load_run(workrun_id)
-        except Exception:
-            trace_run = None
-        if trace_run is not None:
+        trace = store.audit_trace(t, workrun_id)
+        if trace is None:
+            return _invoke_error(
+                404,
+                "workrun_not_found",
+                "no run or audit history under that workrun_id",
+            )
+        segments = trace.get("segments")
+        parent = segments.get("parent") if isinstance(segments, dict) else None
+        outcome_type = (
+            parent.get("outcome_type") if isinstance(parent, dict) else None
+        )
+        if outcome_type == "erp_reads":
+            try:
+                trace_run = store.load_run(workrun_id)
+            except Exception:
+                # The audit spine retains `run_saved.outcome_type` after
+                # retention but no longer retains enough owner binding to
+                # authorize a user. Hide purged personal ERP traces.
+                return _invoke_error(
+                    404,
+                    "workrun_not_found",
+                    "no run or audit history under that workrun_id",
+                )
             try:
                 _guard_personal_erp_run_read(trace_run, request)
             except HTTPException as exc:
@@ -3078,13 +3097,6 @@ def create_app(
                     else "personal_erp_result_unavailable",
                     str(exc.detail),
                 )
-        trace = store.audit_trace(t, workrun_id)
-        if trace is None:
-            return _invoke_error(
-                404,
-                "workrun_not_found",
-                "no run or audit history under that workrun_id",
-            )
         return trace
 
     @app.get("/audit/integrity")

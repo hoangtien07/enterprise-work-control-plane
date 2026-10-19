@@ -41,6 +41,7 @@ def test_personal_read_uses_bearer_identity_without_logging_token_or_frappe_pii(
     assert seen == ["Bearer user-bearer-token", "Bearer user-bearer-token"]
     assert "user-bearer-token" not in caplog.text
     assert "jane@example.test" not in caplog.text
+    assert "user:product-user-a" not in caplog.text
     assert "frappe_identity_request_id=" in caplog.text
 
 

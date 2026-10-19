@@ -96,9 +96,8 @@ def verify_delegated_erp_identity(
     if actual != context.expected_frappe_user:
         raise DelegatedErpIdentityError("delegated Frappe identity does not match its server binding")
     logging.getLogger("ewcp.erp_delegation").info(
-        "delegated_erp_identity_verified tenant=%s actor=%s frappe_identity_request_id=%s workrun=%s",
+        "delegated_erp_identity_verified tenant=%s frappe_identity_request_id=%s workrun=%s",
         context.tenant_id,
-        context.actor,
         verification_request_id,
         context.workrun_id,
     )
