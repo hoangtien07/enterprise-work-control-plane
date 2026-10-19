@@ -3063,6 +3063,21 @@ def create_app(
             return _invoke_error(
                 403, "unauthenticated", "audit trace requires a tenant key"
             )
+        try:
+            trace_run = store.load_run(workrun_id)
+        except Exception:
+            trace_run = None
+        if trace_run is not None:
+            try:
+                _guard_personal_erp_run_read(trace_run, request)
+            except HTTPException as exc:
+                return _invoke_error(
+                    exc.status_code,
+                    "workrun_not_found"
+                    if exc.status_code == 404
+                    else "personal_erp_result_unavailable",
+                    str(exc.detail),
+                )
         trace = store.audit_trace(t, workrun_id)
         if trace is None:
             return _invoke_error(
@@ -4768,6 +4783,8 @@ def create_app(
         runs = store.list_runs_by_thread(tenant, thread_id)
         if not runs:
             raise HTTPException(404, f"unknown thread {thread_id}")
+        for run in runs:
+            _guard_personal_erp_run_read(run, request)
         return {
             "thread_id": thread_id,
             "runs": [_run_view(r) for r in runs],
@@ -5215,6 +5232,13 @@ def create_app(
                 raise HTTPException(
                     403, "manifest belongs to another tenant"
                 )
+        if full:
+            try:
+                manifest_run = store.load_run(m.workrun_id)
+            except Exception:
+                manifest_run = None
+            if manifest_run is not None:
+                _guard_personal_erp_run_read(manifest_run, request)
         return {
             "manifest": (
                 _manifest_view(m) if full else _redacted_manifest_view(m)

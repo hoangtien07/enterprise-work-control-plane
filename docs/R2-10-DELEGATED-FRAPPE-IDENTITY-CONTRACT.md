@@ -62,8 +62,9 @@ and bearer. Frappe's own audit trail records the actual ERP user.
 K stores the trusted P actor label on a personal `erp_reads` WorkRun as an
 ownership label only; the delegated bearer and Frappe username are not stored.
 `GET /workruns/{id}`, `/outcome`, `/deliverables/{id}`, `/manifest`, `/evidence`,
-and `/evidence.zip` require the same tenant and actor. For personal ERP runs K
-then returns 403 even to the owner because these routes currently cannot
+`/evidence.zip`, `/tasks/{thread_id}`, `/audit/trace/{workrun_id}`, and full
+`/verify/{manifest_hash}?full=1` require the same tenant and actor. For
+personal ERP runs K then returns 403 even to the owner because these routes currently cannot
 recheck current Frappe permission for every source reference in the stored or
 derived result. Missing/legacy ownership binding and another actor are hidden
 as 404. This also denies a revoked or expired user; the result is never
@@ -74,8 +75,9 @@ Migration requirement: P must not depend on these stored-result GET routes for
 personal ERP content. A future result-delivery path must carry the current
 server-resolved delegated grant, bind the same actor/tenant, resolve complete
 source refs, and recheck every ref with Frappe at use time; unknown or
-unresolvable provenance stays denied. The current POST response is only the
-run view and does not make this deferred result path available.
+unresolvable provenance stays denied. The default redacted verify permalink
+remains unchanged. The current POST response is only the run view and does not
+make this deferred result path available.
 
 ## E bridge evidence
 

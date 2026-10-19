@@ -474,7 +474,8 @@ def test_invoke_run_survives_summarize(tmp_path, monkeypatch):
     assert view["execution_run_id"] == "erun-test-1"
     assert view["counts"] == {"docs": 1}
     assert seen_contexts
-    persisted = SqliteStore(tmp_path / "store" / "runs.db").load_run(view["workrun_id"])
+    store = SqliteStore(tmp_path / "store" / "runs.db")
+    persisted = store.load_run(view["workrun_id"])
     assert "synthetic-user-token" not in repr(persisted.task.context)
     # Personal ERP results cannot be fetched from stored WorkRun content:
     # the GET path has no current Frappe permission resolver yet.
@@ -487,6 +488,42 @@ def test_invoke_run_survives_summarize(tmp_path, monkeypatch):
         "X-Ewcp-Actor": "user:product-user-b",
     }
     wid = view["workrun_id"]
+    # Thread polling and audit lineage are alternate metadata routes to
+    # the same personal WorkRun and must follow the same deny boundary.
+    persisted.task.context["thread_id"] = "thread-personal-erp-test"
+    store.save_run(persisted)
+    for thread_headers, status in (
+        (owner_headers, 403),
+        (other_user_headers, 404),
+    ):
+        response = client.get(
+            "/tasks/thread-personal-erp-test", headers=thread_headers
+        )
+        assert response.status_code == status
+        trace = client.get(f"/audit/trace/{wid}", headers=thread_headers)
+        assert trace.status_code == status
+    from ewcp.kernel.evidence import (
+        CheckResult,
+        StateCheck,
+        VerificationManifest,
+    )
+
+    manifest = VerificationManifest.create(
+        wid,
+        [StateCheck("test-check", CheckResult.PASS)],
+        tuple(persisted.deliverables),
+    )
+    store.save_manifest(manifest)
+    for manifest_headers, status in (
+        (owner_headers, 403),
+        (other_user_headers, 404),
+    ):
+        response = client.get(
+            f"/verify/{manifest.manifest_hash}",
+            params={"full": "true"},
+            headers=manifest_headers,
+        )
+        assert response.status_code == status
     assert client.get(f"/workruns/{wid}", headers=owner_headers).status_code == 403
     assert client.get(f"/workruns/{wid}", headers=other_user_headers).status_code == 404
     for path in (
@@ -497,16 +534,13 @@ def test_invoke_run_survives_summarize(tmp_path, monkeypatch):
     ):
         assert client.get(path, headers=owner_headers).status_code == 403
         assert client.get(path, headers=other_user_headers).status_code == 404
-    # A revoked/expired grant cannot make a persisted result readable;
-    # this endpoint intentionally has no bearer-based revalidation path.
+    # A revoked/expired grant cannot make any persisted view readable;
+    # these endpoints intentionally have no bearer-based revalidation path.
     revoked_headers = {
         **owner_headers,
         "X-Ewcp-Delegated-Erp-Token": "revoked-or-expired-token",
         "X-Ewcp-Delegated-Erp-Subject": "jane@example.test",
     }
-    assert client.get(
-        f"/workruns/{wid}/outcome", headers=revoked_headers
-    ).status_code == 403
     deliverables = view["deliverables"]
     assert deliverables
     deliverable_path = (
@@ -514,3 +548,16 @@ def test_invoke_run_survives_summarize(tmp_path, monkeypatch):
     )
     assert client.get(deliverable_path, headers=owner_headers).status_code == 403
     assert client.get(deliverable_path, headers=other_user_headers).status_code == 404
+    personal_paths = [
+        f"/workruns/{wid}",
+        f"/workruns/{wid}/outcome",
+        f"/workruns/{wid}/manifest",
+        f"/workruns/{wid}/evidence",
+        f"/workruns/{wid}/evidence.zip",
+        deliverable_path,
+        "/tasks/thread-personal-erp-test",
+        f"/audit/trace/{wid}",
+        f"/verify/{manifest.manifest_hash}?full=true",
+    ]
+    for path in personal_paths:
+        assert client.get(path, headers=revoked_headers).status_code == 403
