@@ -21,7 +21,9 @@ def test_personal_read_uses_bearer_identity_without_logging_token_or_frappe_pii(
         seen.append(request.headers["authorization"])
         return httpx.Response(200, json={"message": "jane@example.test"})
 
-    http = httpx.Client(base_url="https://erp.example.test", transport=httpx.MockTransport(handler))
+    http = httpx.Client(
+        base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
+    )
     with delegated_erp_call(
         "user-bearer-token",
         expected_frappe_user="jane@example.test",
@@ -66,7 +68,9 @@ def test_personal_write_uses_bearer_identity() -> None:
             return httpx.Response(200, json={"message": "jane@example.test"})
         return httpx.Response(200, json={"message": {"name": "PO-1"}})
 
-    http = httpx.Client(base_url="https://erp.example.test", transport=httpx.MockTransport(handler))
+    http = httpx.Client(
+        base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
+    )
     with delegated_erp_call(
         "jane-bearer-token",
         expected_frappe_user="jane@example.test",
@@ -86,6 +90,119 @@ def test_personal_write_uses_bearer_identity() -> None:
     assert seen == ["Bearer jane-bearer-token", "Bearer jane-bearer-token"]
 
 
+def test_personal_write_lookup_verifies_subject_then_uses_bearer_without_service_fallback() -> (
+    None
+):
+    seen: list[tuple[str, str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(
+            (
+                request.method,
+                request.url.path,
+                request.headers.get("authorization"),
+            )
+        )
+        if request.url.path.endswith("frappe.auth.get_logged_user"):
+            return httpx.Response(200, json={"message": "jane@example.test"})
+        if request.url.path in {
+            "/api/resource/Purchase Order",
+            "/api/resource/Purchase%20Order",
+        }:
+            return httpx.Response(200, json={"data": []})
+        return httpx.Response(404, json={"errors": [{"type": "NotFound"}]})
+
+    http = httpx.Client(
+        base_url="https://erp.example.test",
+        transport=httpx.MockTransport(handler),
+    )
+    with delegated_erp_call(
+        "jane-bearer-token",
+        expected_frappe_user="jane@example.test",
+        tenant_id="tenant-a",
+        actor="user:product-user-a",
+        workrun_id="wr-test",
+    ):
+        client = ErpWriteClient.from_env(
+            {
+                "EWCP_ERP_BASE_URL": "https://erp.example.test",
+                "EWCP_ERP_API_KEY": "shared-key-must-not-be-used",
+                "EWCP_ERP_API_SECRET": "shared-secret-must-not-be-used",
+            },
+            http=http,
+        )
+        assert client.lookup("synthetic-key") is None
+
+    assert seen == [
+        (
+            "GET",
+            "/api/method/frappe.auth.get_logged_user",
+            "Bearer jane-bearer-token",
+        ),
+        (
+            "GET",
+            "/api/resource/Purchase Order",
+            "Bearer jane-bearer-token",
+        ),
+    ]
+
+
+def test_personal_write_source_state_verifies_subject_then_uses_bearer() -> None:
+    seen: list[tuple[str, str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(
+            (
+                request.method,
+                request.url.path,
+                request.headers.get("authorization"),
+            )
+        )
+        if request.url.path.endswith("frappe.auth.get_logged_user"):
+            return httpx.Response(200, json={"message": "jane@example.test"})
+        if request.url.path == "/api/resource/Customer/CUST-001":
+            return httpx.Response(
+                200, json={"data": {"modified": "2026-10-17 10:00:00"}}
+            )
+        return httpx.Response(404, json={"errors": [{"type": "NotFound"}]})
+
+    http = httpx.Client(
+        base_url="https://erp.example.test",
+        transport=httpx.MockTransport(handler),
+    )
+    with delegated_erp_call(
+        "jane-bearer-token",
+        expected_frappe_user="jane@example.test",
+        tenant_id="tenant-a",
+        actor="user:product-user-a",
+        workrun_id="wr-test",
+    ):
+        client = ErpWriteClient.from_env(
+            {
+                "EWCP_ERP_BASE_URL": "https://erp.example.test",
+                "EWCP_ERP_API_KEY": "shared-key-must-not-be-used",
+                "EWCP_ERP_API_SECRET": "shared-secret-must-not-be-used",
+            },
+            http=http,
+        )
+        assert client.source_state(
+            {"source_namespace": "Customer", "source_doc_ids": ["CUST-001"]}
+        ) == {"revision": '[["CUST-001","2026-10-17 10:00:00"]]'}
+
+    assert seen == [
+        (
+            "GET",
+            "/api/method/frappe.auth.get_logged_user",
+            "Bearer jane-bearer-token",
+        ),
+        (
+            "GET",
+            "/api/resource/Customer/CUST-001",
+            "Bearer jane-bearer-token",
+        ),
+    ]
+
+
 def test_delegated_identity_mismatch_fails_before_erp_write_and_does_not_log_token(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -95,7 +212,9 @@ def test_delegated_identity_mismatch_fails_before_erp_write_and_does_not_log_tok
         seen.append(request.url.path)
         return httpx.Response(200, json={"message": "mallory@example.test"})
 
-    http = httpx.Client(base_url="https://erp.example.test", transport=httpx.MockTransport(handler))
+    http = httpx.Client(
+        base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
+    )
     with delegated_erp_call(
         "must-not-appear-in-logs",
         expected_frappe_user="jane@example.test",

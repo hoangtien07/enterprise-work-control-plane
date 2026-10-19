@@ -32,10 +32,12 @@ Wire semantics mapped to the kernel contract:
   ``request_id`` (uuid4-hex per attempt — the monitor's
   ``[0-9a-fA-F-]{8,64}`` fullmatch drops anything else).
 """
+
 from __future__ import annotations
 
 import json
 import os
+import uuid
 from typing import Any, Mapping
 from urllib.parse import quote
 
@@ -52,8 +54,7 @@ ENV_API_KEY = "EWCP_ERP_API_KEY"
 ENV_API_SECRET = "EWCP_ERP_API_SECRET"
 
 CREATE_PATH = (
-    "/api/method/"
-    "erp_enterprise_app.integrations.ewcp_bridge.write.create_draft_po"
+    "/api/method/erp_enterprise_app.integrations.ewcp_bridge.write.create_draft_po"
 )
 LOOKUP_DOCTYPE = "Purchase Order"
 LOOKUP_PATH = f"/api/resource/{LOOKUP_DOCTYPE}"
@@ -146,9 +147,7 @@ def _server_message_text(payload: Any) -> str:
     except (TypeError, ValueError, AttributeError):
         pass
     if isinstance(payload, dict):
-        return str(
-            payload.get("exception") or payload.get("_error_message") or ""
-        )
+        return str(payload.get("exception") or payload.get("_error_message") or "")
     return ""
 
 
@@ -188,13 +187,15 @@ class ErpWriteClient:
         self.base_url = base_url.rstrip("/")
         self._delegated_mode = delegated_token is not None
         self._headers = {
-            **({} if delegated_token else {"Authorization": f"token {api_key}:{api_secret}"}),
+            **(
+                {}
+                if delegated_token
+                else {"Authorization": f"token {api_key}:{api_secret}"}
+            ),
             "Accept": "application/json",
         }
         self._timeout = timeout
-        self._http = http or httpx.Client(
-            base_url=self.base_url, timeout=timeout
-        )
+        self._http = http or httpx.Client(base_url=self.base_url, timeout=timeout)
 
     @classmethod
     def from_env(
@@ -287,29 +288,26 @@ class ErpWriteClient:
         ``WriteBridgeError`` (state indeterminate — the kernel labels
         the outcome ``unknown``, never guesses)."""
         try:
-            resp = self._http.get(
+            resp = self._request(
+                "GET",
                 LOOKUP_PATH,
+                request_id=uuid.uuid4().hex,
                 params={
                     "filters": json.dumps([[IDEMPOTENCY_FIELD, "=", key]]),
                     "fields": json.dumps(LOOKUP_FIELDS),
                     "limit_page_length": 2,
                 },
-                headers=self._headers,
             )
         except WriteBridgeError:
             raise
         except Exception as exc:
             raise WriteBridgeError(f"lookup transport error: {exc}") from exc
         if resp.status_code != 200:
-            raise WriteBridgeError(
-                f"lookup HTTP {resp.status_code}: {resp.text[:200]}"
-            )
+            raise WriteBridgeError(f"lookup HTTP {resp.status_code}: {resp.text[:200]}")
         body = self._json(resp)
         rows = body.get("data") if isinstance(body, dict) else None
         if not isinstance(rows, list):
-            raise WriteBridgeError(
-                f"lookup 200 without data rows: {body!r:.300}"
-            )
+            raise WriteBridgeError(f"lookup 200 without data rows: {body!r:.300}")
         return rows[0] if rows else None
 
     def source_state(self, source_refs: Mapping[str, Any]) -> dict | None:
@@ -341,22 +339,20 @@ class ErpWriteClient:
         missing: list[str] = []
         for name in ids:
             try:
-                resp = self._http.get(
+                resp = self._request(
+                    "GET",
                     f"/api/resource/{quote(ns, safe='')}/{quote(name, safe='')}",
+                    request_id=uuid.uuid4().hex,
                     params={"fields": json.dumps(["modified"])},
-                    headers=self._headers,
                 )
             except Exception as exc:
-                raise WriteBridgeError(
-                    f"source_state transport error: {exc}"
-                ) from exc
+                raise WriteBridgeError(f"source_state transport error: {exc}") from exc
             if resp.status_code == 404:
                 missing.append(name)
                 continue
             if resp.status_code != 200:
                 raise WriteBridgeError(
-                    f"source_state HTTP {resp.status_code}: "
-                    f"{resp.text[:200]}"
+                    f"source_state HTTP {resp.status_code}: {resp.text[:200]}"
                 )
             body = self._json(resp)
             data = body.get("data") if isinstance(body, dict) else None
@@ -397,7 +393,9 @@ class ErpWriteClient:
 
             context = current_delegated_erp_context()
             if context is None or not context.access_token:
-                raise WriteBridgeError("delegated Frappe identity is not available in this request")
+                raise WriteBridgeError(
+                    "delegated Frappe identity is not available in this request"
+                )
             headers["Authorization"] = f"Bearer {context.access_token}"
             try:
                 verify_delegated_erp_identity(
@@ -407,7 +405,9 @@ class ErpWriteClient:
                     headers=headers,
                 )
             except RuntimeError as exc:
-                raise WriteBridgeError("delegated Frappe identity verification failed") from exc
+                raise WriteBridgeError(
+                    "delegated Frappe identity verification failed"
+                ) from exc
         try:
             return self._http.request(
                 method,
@@ -424,9 +424,7 @@ class ErpWriteClient:
             # connection died; the kernel reconciles by read-back
             raise BridgeTimeout(str(exc) or type(exc).__name__) from exc
         except httpx.HTTPError as exc:
-            raise WriteBridgeError(
-                f"bridge transport error: {exc}"
-            ) from exc
+            raise WriteBridgeError(f"bridge transport error: {exc}") from exc
 
     @staticmethod
     def _json(resp: httpx.Response) -> Any:
