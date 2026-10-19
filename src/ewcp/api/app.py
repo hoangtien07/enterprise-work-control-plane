@@ -1684,7 +1684,7 @@ def create_app(
             and run.status is TaskStatus.AWAITING_APPROVAL
             and not run.attempts
             and isinstance(pa, dict)
-            and not isinstance(pa.get("write"), dict)
+            and pa.get("write") is None
         )
         if (
             redact_personal_erp_write_result
@@ -3384,7 +3384,10 @@ def create_app(
             if workrun_ids is not None
             else None
         )
-        return store.list_run_statuses(tenant, workrun_ids=ids)
+        actor = request.headers.get("x-ewcp-actor", "")
+        if not _ACTOR_HEADER.fullmatch(actor):
+            actor = None
+        return store.list_run_statuses(tenant, workrun_ids=ids, actor=actor)
 
     @app.get("/workruns/{workrun_id}")
     def get_run(workrun_id: str, request: Request):
@@ -5446,9 +5449,9 @@ def create_app(
         tenant of the workrun the manifest seals (manifests carry no
         `tenant_id`; ownership is resolved through `workruns`). A
         manifest whose run was purged (audit carve-out) has no
-        verifiable owner left — `full` denies rather than trusting a
-        tenant it cannot prove. Dev mode (no keys configured) leaves
-        `full` open — dev has no isolation anyway.
+        verifiable owner left; full denies rather than trusting a
+        tenant it cannot prove, including in dev mode. For a live
+        personal ERP run, actor and current read authority are checked.
 
         Scope: this attests a seal exists for the manifest — it does
         NOT verify the deliverables' bytes. Byte-integrity still
@@ -5471,9 +5474,8 @@ def create_app(
             try:
                 manifest_run = store.load_run(m.workrun_id)
             except Exception:
-                manifest_run = None
-            if manifest_run is not None:
-                _guard_personal_erp_run_read(manifest_run, request)
+                raise HTTPException(403, "manifest owner unavailable")
+            _guard_personal_erp_run_read(manifest_run, request)
         return {
             "manifest": (
                 _manifest_view(m) if full else _redacted_manifest_view(m)

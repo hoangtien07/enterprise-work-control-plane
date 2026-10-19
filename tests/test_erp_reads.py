@@ -922,3 +922,134 @@ def test_personal_doc_result_rechecks_current_frappe_authority_after_restart(
         malformed = client.get(f"/workruns/{wid}/outcome", headers=invoke_headers)
         assert malformed.status_code == 403
         assert all(auth == f"Bearer {bearer}" for _, _, auth in site.requests)
+
+
+def test_full_verify_denies_purged_personal_erp_manifests(tmp_path):
+    """A retained manifest hash must not become a bearer credential for
+    full personal ERP evidence after its owner binding has been purged.
+    """
+    from fastapi.testclient import TestClient
+
+    from ewcp.api.app import create_app
+    from ewcp.kernel.evidence import CheckResult, StateCheck, VerificationManifest
+    from ewcp.kernel.models import TaskMode, TaskRequest, TaskStatus, WorkRun
+
+    store_dir = tmp_path / "store"
+    work_dir = tmp_path / "work"
+    store_dir.mkdir()
+    work_dir.mkdir()
+    store = SqliteStore(store_dir / "runs.db")
+    client = TestClient(
+        create_app(
+            store_dir=store_dir,
+            work_dir=work_dir,
+            tenant_keys={"tenant-a-key": "tenant-a"},
+        )
+    )
+    dev_client = TestClient(create_app(store_dir=store_dir, work_dir=work_dir))
+    other_actor = {
+        "X-Ewcp-Api-Key": "tenant-a-key",
+        "X-Ewcp-Actor": "user:product-user-b",
+    }
+
+    for kind, context in (
+        (
+            "erp_reads",
+            {"delegated_erp_owner": "user:product-user-a"},
+        ),
+        (
+            "erp_write_po",
+            {
+                "proposed_action": {
+                    "requester": "user:product-user-a@tenant:tenant-a"
+                }
+            },
+        ),
+    ):
+        run = WorkRun(
+            TaskRequest(
+                intent=f"purged {kind}",
+                mode=TaskMode.GOVERNED_OUTCOME,
+                outcome_type=kind,
+                tenant_id="tenant-a",
+                context=context,
+            )
+        )
+        store.save_run(run)
+        manifest = VerificationManifest.create(
+            run.workrun_id,
+            [StateCheck("sealed", CheckResult.PASS)],
+            (),
+        )
+        store.save_manifest(manifest)
+        store.delete_run(run.workrun_id)
+
+        assert client.get(
+            f"/verify/{manifest.manifest_hash}?full=true", headers=other_actor
+        ).status_code == 403
+        assert (
+            dev_client.get(f"/verify/{manifest.manifest_hash}?full=true").status_code
+            == 403
+        )
+        # The public verification permalink remains a redacted existence check.
+        public = client.get(f"/verify/{manifest.manifest_hash}")
+        assert public.status_code == 200
+        assert all(
+            "detail" not in check
+            for check in public.json()["manifest"]["checks"]
+        )
+
+    legacy_write = WorkRun(
+        TaskRequest(
+            intent="legacy no-owner write",
+            mode=TaskMode.GOVERNED_OUTCOME,
+            outcome_type="erp_write_po",
+            tenant_id="tenant-a",
+            context={"proposed_action": ["malformed"]},
+        )
+    )
+    store.save_run(legacy_write)
+    legacy_manifest = VerificationManifest.create(
+        legacy_write.workrun_id,
+        [StateCheck("sealed", CheckResult.PASS)],
+        (),
+    )
+    store.save_manifest(legacy_manifest)
+    assert client.get(
+        f"/verify/{legacy_manifest.manifest_hash}?full=true",
+        headers={
+            "X-Ewcp-Api-Key": "tenant-a-key",
+            "X-Ewcp-Actor": "user:product-user-a",
+        },
+    ).status_code == 404
+
+    malformed_pending_write = WorkRun(
+        TaskRequest(
+            intent="malformed pending write result",
+            mode=TaskMode.GOVERNED_OUTCOME,
+            outcome_type="erp_write_po",
+            tenant_id="tenant-a",
+            context={
+                "thread_id": "thread-malformed-write",
+                "proposed_action": {
+                    "requester": "user:product-user-a@tenant:tenant-a",
+                    "write": "PO-MUST-NOT-LEAK",
+                    "source_refs": {
+                        "source_doc_ids": ["SUPPLIER-MUST-NOT-LEAK"]
+                    },
+                },
+            },
+        )
+    )
+    malformed_pending_write._status = TaskStatus.AWAITING_APPROVAL
+    store.save_run(malformed_pending_write)
+    view = client.get(
+        f"/workruns/{malformed_pending_write.workrun_id}",
+        headers={
+            "X-Ewcp-Api-Key": "tenant-a-key",
+            "X-Ewcp-Actor": "user:product-user-a",
+        },
+    )
+    assert view.status_code == 200
+    assert "PO-MUST-NOT-LEAK" not in view.text
+    assert "SUPPLIER-MUST-NOT-LEAK" not in view.text

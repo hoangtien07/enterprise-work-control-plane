@@ -953,6 +953,7 @@ class SqliteStore:
         self,
         tenant_id: str,
         workrun_ids: list[str] | None = None,
+        actor: str | None = None,
     ) -> list[dict[str, Any]]:
         """A6-07 `workrun_status` list projection — ONE batched read.
 
@@ -963,6 +964,8 @@ class SqliteStore:
         row's last write and any decision created_at/decided_at on the
         run). `workrun_ids` scopes the projection to a caller's bound
         set — still one query, never a per-row fetch.
+        Personal ERP rows are limited to the matching owner/requester
+        actor; without a valid actor they are omitted.
         """
         sql = (
             "SELECT w.workrun_id, w.status, w.updated_at,"
@@ -979,6 +982,21 @@ class SqliteStore:
             " FROM workruns w WHERE w.tenant_id = ?"
         )
         params: list[Any] = [tenant_id]
+        if actor is None:
+            sql += (
+                " AND COALESCE(json_extract(w.task_json,'$.outcome_type'),'')"
+                " NOT IN ('erp_reads','erp_write_po')"
+            )
+        else:
+            sql += (
+                " AND (COALESCE(json_extract(w.task_json,'$.outcome_type'),'')"
+                " NOT IN ('erp_reads','erp_write_po')"
+                " OR (json_extract(w.task_json,'$.outcome_type')='erp_reads'"
+                " AND json_extract(w.task_json,'$.context.delegated_erp_owner')=?)"
+                " OR (json_extract(w.task_json,'$.outcome_type')='erp_write_po'"
+                " AND json_extract(w.task_json,'$.context.proposed_action.requester')=?))"
+            )
+            params.extend((actor, f"{actor}@tenant:{tenant_id}"))
         if workrun_ids is not None:
             if not workrun_ids:
                 return []

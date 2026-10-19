@@ -275,3 +275,53 @@ def test_projection_stays_tenant_scoped(tmp_path):
         params={"workrun_ids": "wr-b"},
     ).json()
     assert rows == []
+
+
+def test_projection_hides_other_actors_personal_erp_run_status(tmp_path):
+    store = _store(tmp_path)
+    store.save_run(_run(tenant="tenant-a", workrun_id="wr-general"))
+    for wid, outcome, context in (
+        (
+            "wr-read-a",
+            "erp_reads",
+            {"delegated_erp_owner": "user:a"},
+        ),
+        (
+            "wr-read-b",
+            "erp_reads",
+            {"delegated_erp_owner": "user:b"},
+        ),
+        (
+            "wr-write-a",
+            "erp_write_po",
+            {"proposed_action": {"requester": "user:a@tenant:tenant-a"}},
+        ),
+        (
+            "wr-write-b",
+            "erp_write_po",
+            {"proposed_action": {"requester": "user:b@tenant:tenant-a"}},
+        ),
+    ):
+        store.save_run(
+            WorkRun(
+                TaskRequest(
+                    intent=wid,
+                    mode=TaskMode.GOVERNED_OUTCOME,
+                    outcome_type=outcome,
+                    tenant_id="tenant-a",
+                    context=context,
+                ),
+                workrun_id=wid,
+            )
+        )
+
+    client = TestClient(_app(tmp_path, tenant_keys=KEYS))
+    actor_a = {"X-Api-Key": "k-a", "X-Ewcp-Actor": "user:a"}
+    rows = client.get("/workruns", headers=actor_a).json()
+    ids = {row["workrun_id"] for row in rows}
+    assert ids == {"wr-general", "wr-read-a", "wr-write-a"}
+
+    malformed_actor_rows = client.get(
+        "/workruns", headers={"X-Api-Key": "k-a", "X-Ewcp-Actor": ""}
+    ).json()
+    assert {row["workrun_id"] for row in malformed_actor_rows} == {"wr-general"}
