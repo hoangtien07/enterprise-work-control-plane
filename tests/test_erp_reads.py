@@ -797,6 +797,34 @@ def test_personal_doc_result_rechecks_current_frappe_authority_after_restart(
         }
         assert owner_write_view["deliverables"] == []
         assert owner_write_view["attempts"] == []
+
+        legacy_write = WorkRun(
+            TaskRequest(
+                intent="legacy personal ERP write",
+                mode=TaskMode.GOVERNED_OUTCOME,
+                outcome_type="erp_write_po",
+                tenant_id="tenant-a",
+                context={
+                    "thread_id": "thread-legacy-personal-write",
+                    "proposed_action": {
+                        "requester": f"{actor}@tenant:tenant-a",
+                    },
+                },
+            )
+        )
+        store.save_run(legacy_write)
+        legacy_view = client.get(
+            f"/workruns/{legacy_write.workrun_id}", headers=invoke_headers
+        )
+        assert legacy_view.status_code == 200
+        assert legacy_view.json()["proposed_action"] == {
+            "status": None,
+            "result_redacted": True,
+        }
+        assert client.get(
+            f"/workruns/{legacy_write.workrun_id}/deliverables/legacy",
+            headers=invoke_headers,
+        ).status_code == 403
         site.permission = True
         site.revoked = False
 

@@ -1063,11 +1063,10 @@ def create_app(
                 # execution; requester binding here preserves proposal and
                 # approval polling without treating it as ERP authority.
                 return
-            if isinstance(pa, dict) and isinstance(pa.get("write"), dict):
-                # Result-bearing routes have no complete persisted
-                # Frappe-subject/source resolver for governed writes.
-                raise HTTPException(403, "personal ERP result unavailable")
-            return
+            # No persisted governed-write result route has a complete
+            # Frappe-subject/source resolver. Deny even legacy or malformed
+            # rows that lack the expected `write` marker.
+            raise HTTPException(403, "personal ERP result unavailable")
         if run.task.outcome_type != "erp_reads":
             return
         tenant = _auth_tenant(request)
@@ -1680,17 +1679,23 @@ def create_app(
             if throws:
                 view["error"] = throws[-1].get("error")
         pa = run.task.context.get("proposed_action")
+        pending_write_proposal = (
+            run.task.outcome_type == "erp_write_po"
+            and run.status is TaskStatus.AWAITING_APPROVAL
+            and not run.attempts
+            and isinstance(pa, dict)
+            and not isinstance(pa.get("write"), dict)
+        )
         if (
             redact_personal_erp_write_result
             and run.task.outcome_type == "erp_write_po"
-            and isinstance(pa, dict)
-            and isinstance(pa.get("write"), dict)
+            and not pending_write_proposal
         ):
-            # The requester may poll lifecycle state after execution, but
-            # PO read-back, proposal payload, error, and artifact metadata
-            # are personal ERP content without a use-time resolver.
+            # Only a known pre-execute proposal/approval view carries its
+            # payload. Any post-execution, legacy, or ambiguous run exposes
+            # lifecycle status only, never stored ERP content.
             view["proposed_action"] = {
-                "status": pa.get("status"),
+                "status": pa.get("status") if isinstance(pa, dict) else None,
                 "result_redacted": True,
             }
             view["deliverables"] = []
