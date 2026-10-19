@@ -439,8 +439,10 @@ def test_status_result_class_restricts_malformed_persisted_task_json(tmp_path):
     store = _store(tmp_path)
     malformed = _run(workrun_id="wr-malformed")
     malformed_shape = _run(workrun_id="wr-malformed-shape")
+    malformed_encoding = _run(workrun_id="wr-malformed-encoding")
     store.save_run(malformed)
     store.save_run(malformed_shape)
+    store.save_run(malformed_encoding)
     store._conn.execute(
         "UPDATE workruns SET task_json=? WHERE workrun_id=?",
         ("{malformed", malformed.workrun_id),
@@ -451,6 +453,10 @@ def test_status_result_class_restricts_malformed_persisted_task_json(tmp_path):
             '{"outcome_type": {}, "context": null}',
             malformed_shape.workrun_id,
         ),
+    )
+    store._conn.execute(
+        "UPDATE workruns SET task_json=? WHERE workrun_id=?",
+        (b"\xff", malformed_encoding.workrun_id),
     )
     store._conn.commit()
     client = TestClient(_app(tmp_path, tenant_keys=KEYS))

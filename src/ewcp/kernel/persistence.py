@@ -1000,7 +1000,7 @@ class SqliteStore:
         for wid, status, updated_at, task_json, pending, last_decision in rows:
             try:
                 task = json.loads(task_json)
-            except (TypeError, json.JSONDecodeError):
+            except (TypeError, ValueError):
                 # Without valid persisted context the actor boundary cannot
                 # be established, so this status row is not disclosed.
                 continue
