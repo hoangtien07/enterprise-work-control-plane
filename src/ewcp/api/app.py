@@ -62,13 +62,15 @@ import unicodedata
 import uuid
 import zipfile
 from collections import Counter
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -125,6 +127,11 @@ from ewcp.kernel.email_ingest import (
     sender_hash,
 )
 from ewcp.kernel.persistence import SqliteStore
+from ewcp.kernel.finance_mandate import (
+    MandateError,
+    MandateResolver,
+    authorize_financial_action,
+)
 from ewcp.kernel.proposed_action import (
     ProposalError,
     bind_approval,
@@ -137,6 +144,13 @@ from ewcp.kernel.proposed_action import (
     sweep_expired,
     validate_proposed_action,
     verify_executable,
+)
+from ewcp.kernel.source_events import (
+    DENY_USE_DISPOSITIONS,
+    SourceEventError,
+    event_fingerprint,
+    event_view,
+    validate_source_event,
 )
 from ewcp.kernel.write_dispatch import (
     WriteBridgeError,
@@ -506,6 +520,7 @@ def create_app(
     external_write_allowlist: frozenset[str] | set[str] | None = None,
     write_approvers: frozenset[str] | set[str] | None = None,
     write_allow_self_approval: bool | None = None,
+    mandate_resolver: MandateResolver | None = None,
 ) -> FastAPI:
     store_dir = Path(store_dir)
     work_dir = Path(work_dir)
@@ -1019,6 +1034,316 @@ def create_app(
             raise HTTPException(404, f"unknown workrun {workrun_id}")
         return run
 
+    def _guard_personal_erp_run_read(
+        run: WorkRun,
+        request: Request,
+        *,
+        allow_write_status_view: bool = False,
+    ) -> None:
+        """Re-authorize complete personal ERP source refs at use time.
+
+        Only doc and list reads have enough sealed-by-deliverable
+        provenance to be resolved here. Reports, metadata, legacy or
+        incomplete artifacts stay denied.
+        """
+        if run.task.outcome_type == "erp_write_po":
+            tenant = _auth_tenant(request)
+            actor = request.headers.get("x-ewcp-actor", "")
+            pa = run.task.context.get("proposed_action")
+            requester = pa.get("requester") if isinstance(pa, dict) else None
+            if (
+                tenant is None
+                or not isinstance(requester, str)
+                or not _ACTOR_HEADER.fullmatch(actor)
+                or requester != f"{actor}@tenant:{tenant}"
+            ):
+                raise HTTPException(404, f"unknown workrun {run.workrun_id}")
+            if allow_write_status_view:
+                # The run/thread status view is separately redacted after
+                # execution; requester binding here preserves proposal and
+                # approval polling without treating it as ERP authority.
+                return
+            # No persisted governed-write result route has a complete
+            # Frappe-subject/source resolver. Deny even legacy or malformed
+            # rows that lack the expected `write` marker.
+            raise HTTPException(403, "personal ERP result unavailable")
+        if run.task.outcome_type != "erp_reads":
+            return
+        tenant = _auth_tenant(request)
+        owner = run.task.context.get("delegated_erp_owner")
+        actor = request.headers.get("x-ewcp-actor", "")
+        if (
+            tenant is None
+            or not isinstance(owner, str)
+            or not _ACTOR_HEADER.fullmatch(actor)
+            or actor != owner
+        ):
+            raise HTTPException(404, f"unknown workrun {run.workrun_id}")
+        access_token = request.headers.get("x-ewcp-delegated-erp-token")
+        request_subject = request.headers.get("x-ewcp-delegated-erp-subject")
+        if not access_token or not request_subject:
+            raise HTTPException(403, "personal ERP result unavailable")
+
+        def unavailable() -> HTTPException:
+            return HTTPException(403, "personal ERP result unavailable")
+
+        def load_bound_json(deliverable, expected_kind: str) -> Any:
+            if deliverable.kind != expected_kind or not deliverable.uri:
+                raise unavailable()
+            task_dir = (work_dir / run.task.task_id).resolve()
+            path = Path(deliverable.uri).resolve()
+            try:
+                path.relative_to(task_dir)
+            except ValueError as exc:
+                raise unavailable() from exc
+            try:
+                content = path.read_bytes()
+                if hashlib.sha256(content).hexdigest() != deliverable.sha256:
+                    raise unavailable()
+                return json.loads(content)
+            except (OSError, ValueError) as exc:
+                raise unavailable() from exc
+
+        # A resolver is safe only when every attempt's exported result is
+        # paired with its exact evidence digest. Historical attempts remain
+        # reachable in WorkRun views, so check all of them.
+        attempt_bindings: list[tuple[dict, dict]] = []
+        if not run.attempts:
+            raise unavailable()
+        for attempt in run.attempts:
+            evidence_refs = [
+                d
+                for d in attempt.deliverables
+                if d.deliverable_id == "erp-read-evidence"
+            ]
+            result_refs = [
+                d for d in attempt.deliverables if d.deliverable_id == "erp-read-result"
+            ]
+            if len(evidence_refs) != 1 or len(result_refs) != 1:
+                raise unavailable()
+            evidence = load_bound_json(evidence_refs[0], "evidence_json")
+            result = load_bound_json(result_refs[0], "result_json")
+            if not isinstance(evidence, dict) or not isinstance(result, dict):
+                raise unavailable()
+            attempt_bindings.append((evidence, result))
+
+        context = run.task.context
+        capability = context.get("capability")
+        if capability not in {"erp_read_doc", "erp_read_list"}:
+            raise unavailable()
+        principals = [e.get("principal") for e, _ in attempt_bindings]
+        if (
+            not principals
+            or any(not isinstance(value, str) or not value for value in principals)
+            or len(set(principals)) != 1
+            or not isinstance(request_subject, str)
+            or request_subject != principals[0]
+        ):
+            raise unavailable()
+        principal = request_subject
+
+        from ewcp.erp_delegation import delegated_erp_call
+        from ewcp.outcomes.erp_reads import ErpClient
+        from ewcp.outcomes.erp_reads.pipeline import _as_dict, _as_list
+
+        try:
+            from ewcp.outcomes.erp_reads.source_refs import (
+                NS_DOC,
+                NS_SCOPE,
+                SOURCE_REF_SCHEMA,
+                SourceRefConfigError,
+                parse_doc_ref,
+                resolve_site_id,
+            )
+            from ewcp.kernel.source_events import DENY_USE_DISPOSITIONS
+
+            try:
+                expected_site = resolve_site_id()
+            except SourceRefConfigError as exc:
+                raise unavailable() from exc
+
+            for evidence, stored_result in attempt_bindings:
+                refs = evidence.get("source_doc_ids")
+                doctype = evidence.get("doctype")
+                if (
+                    evidence.get("capability") != capability
+                    or not isinstance(refs, list)
+                    or not all(isinstance(ref, str) and ref for ref in refs)
+                    or not isinstance(doctype, str)
+                    or not doctype
+                    or doctype != context.get("doctype")
+                ):
+                    raise unavailable()
+                # R2-10 canonical refs: schema/site/scope/doc-ref
+                # consistency, then a tombstone check per ref — a
+                # deny_use event on ANY source invalidates the stored
+                # result. Legacy rows without the schema marker deny.
+                if (
+                    evidence.get("source_ref_schema") != SOURCE_REF_SCHEMA
+                    or evidence.get("erp_site_id") != expected_site
+                ):
+                    raise unavailable()
+                scope = evidence.get("source_scope_ref")
+                if (
+                    not isinstance(scope, dict)
+                    or scope.get("namespace") != NS_SCOPE
+                    or not isinstance(scope.get("native_id"), str)
+                    or not scope["native_id"]
+                ):
+                    raise unavailable()
+                doc_refs = evidence.get("source_refs")
+                if not isinstance(doc_refs, list) or len(doc_refs) != len(refs):
+                    raise unavailable()
+                tombstone_refs: list[dict] = []
+                for ref, doc_id in zip(doc_refs, refs):
+                    if (
+                        not isinstance(ref, dict)
+                        or ref.get("namespace") != NS_DOC
+                        or not isinstance(ref.get("native_id"), str)
+                    ):
+                        raise unavailable()
+                    parsed = parse_doc_ref(ref["native_id"])
+                    if (
+                        parsed is None
+                        or parsed[0] != expected_site
+                        or parsed[1] != doctype
+                        or parsed[2] != doc_id
+                    ):
+                        raise unavailable()
+                    tombstone_refs.append(ref)
+                tombstone_refs.append(scope)
+                for ref in tombstone_refs:
+                    hit = store.source_tombstone_hit(
+                        run.task.tenant_id,
+                        ref["namespace"],
+                        ref["native_id"],
+                    )
+                    if hit is not None and hit["disposition"] in DENY_USE_DISPOSITIONS:
+                        raise unavailable()
+
+            with delegated_erp_call(
+                access_token,
+                expected_frappe_user=principal,
+                tenant_id=run.task.tenant_id,
+                actor=actor,
+                workrun_id=run.workrun_id,
+            ):
+                client = ErpClient.from_env()
+                try:
+                    for evidence, stored_result in attempt_bindings:
+                        refs = evidence["source_doc_ids"]
+                        doctype = evidence["doctype"]
+                        if capability == "erp_read_doc":
+                            requested_name = context.get("name")
+                            stored_document = stored_result.get("document")
+                            if (
+                                not isinstance(requested_name, str)
+                                or refs != [requested_name]
+                                or not isinstance(stored_document, dict)
+                                or stored_document.get("name") != requested_name
+                            ):
+                                raise unavailable()
+                            current_document = client.read_doc(
+                                doctype,
+                                requested_name,
+                                _as_list(context.get("fields")) or None,
+                            )
+                            current_result = {"document": current_document}
+                        else:
+                            stored_rows = stored_result.get("rows")
+                            if not isinstance(stored_rows, list):
+                                raise unavailable()
+                            row_names = [
+                                row.get("name")
+                                for row in stored_rows
+                                if isinstance(row, dict)
+                            ]
+                            if (
+                                len(row_names) != len(stored_rows)
+                                or not all(
+                                    isinstance(name, str) and name for name in row_names
+                                )
+                                or len(set(row_names)) != len(row_names)
+                                or refs != row_names
+                            ):
+                                raise unavailable()
+                            page = client.list_docs(
+                                doctype,
+                                fields=_as_list(context.get("fields")) or ["name"],
+                                filters=_as_dict(context.get("filters")) or None,
+                                limit=int(context.get("limit") or 20),
+                            )
+                            current_rows = page.get("data") or []
+                            current_names = [
+                                row.get("name")
+                                for row in current_rows
+                                if isinstance(row, dict)
+                            ]
+                            if (
+                                len(current_names) != len(current_rows)
+                                or current_names != refs
+                            ):
+                                raise unavailable()
+                            current_result = {
+                                "rows": current_rows,
+                                "has_next_page": bool(page.get("has_next_page")),
+                            }
+                        if current_result != stored_result:
+                            raise unavailable()
+                finally:
+                    client._http.close()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            # Never return stored bytes when identity, permission, or the
+            # Frappe resolver is unavailable. Do not echo upstream details.
+            raise unavailable() from exc
+
+    def _denied_source_error(tenant: str, pa) -> ProposalError | None:
+        """R2-07 deny-use gate: a governed write whose declared
+        `source_refs.source_doc_ids` intersect a deny-use tombstone is
+        refused before any dispatch. The check runs at propose AND
+        re-runs at execute so an invalidation landing mid-flight still
+        blocks the effect.
+
+        `source_refs.source_namespace` scopes the lookup; when it is
+        absent the check can only be meaningful if the tenant has no
+        tombstones at all — otherwise the proposal fails closed and the
+        caller must declare the namespace.
+
+        Honest limits: enforcement is against the CALLER-DECLARED
+        identity — `source_refs` sits inside the approval-bound hash so
+        the approver/policy is the check against mis-declaration, not
+        this gate. And the execute-time re-check narrows but does not
+        eliminate the TOCTOU window to bridge dispatch (a tombstone
+        landing in the gap dispatches anyway — the contract promises
+        re-check-at-execute, not atomicity)."""
+        refs = pa.get("source_refs") if isinstance(pa, dict) else None
+        ids = (refs or {}).get("source_doc_ids") or []
+        if not ids:
+            return None
+        namespace = (refs or {}).get("source_namespace")
+        if namespace is None:
+            if store.tenant_has_tombstones(tenant):
+                return ProposalError(
+                    "source_namespace_required",
+                    "source_refs.source_namespace is required while "
+                    "deny-use tombstones exist for this tenant",
+                    status=422,
+                )
+            return None
+        for nid in ids:
+            hit = store.source_tombstone_hit(tenant, namespace, nid)
+            if hit is not None and hit["disposition"] in DENY_USE_DISPOSITIONS:
+                return ProposalError(
+                    "source_invalidated",
+                    f"source {namespace}:{nid} is denied for reuse "
+                    f"(event {hit['event_id']}, disposition "
+                    f"{hit['disposition']})",
+                    status=409,
+                )
+        return None
+
     def _summary_path(task_id: str) -> Path:
         return work_dir / task_id / "run_summary.json"
 
@@ -1160,6 +1485,7 @@ def create_app(
         now = time.time()
         if opt.id == "approve":
             try:
+                authorize_financial_action(pa, mandate_resolver, now=now)
                 check_approval_allowed(
                     pa,
                     actor,
@@ -1171,6 +1497,8 @@ def create_app(
                 raise HTTPException(
                     exc.status, f"{exc.code}: {exc}"
                 )
+            except MandateError as exc:
+                raise HTTPException(exc.status, f"{exc.code}: {exc}")
         try:
             decided = pending.decide(
                 by=actor, answer=opt.id, label=body.decided_by
@@ -1259,7 +1587,7 @@ def create_app(
         out["payload"] = canonical_payload(pa)
         return out
 
-    def _run_view(run) -> dict:
+    def _run_view(run, *, redact_personal_erp_write_result: bool = False) -> dict:
         # WP-A5a correlation echo: the invoke route stamps this subtree
         # at dispatch; on every other intake (/tasks, schedule, email)
         # it is absent and the echo fields read None rather than
@@ -1411,6 +1739,49 @@ def create_app(
             ]
             if throws:
                 view["error"] = throws[-1].get("error")
+        pa = run.task.context.get("proposed_action")
+        pending_write_proposal = (
+            run.task.outcome_type == "erp_write_po"
+            and run.status is TaskStatus.AWAITING_APPROVAL
+            and not run.attempts
+            and isinstance(pa, dict)
+            and pa.get("write") is None
+        )
+        if (
+            redact_personal_erp_write_result
+            and run.task.outcome_type == "erp_write_po"
+            and not pending_write_proposal
+        ):
+            # Only a known pre-execute proposal/approval view carries its
+            # payload. Any post-execution, legacy, or ambiguous run exposes
+            # lifecycle status only, never stored ERP content.
+            view["proposed_action"] = {
+                "status": pa.get("status") if isinstance(pa, dict) else None,
+                "result_redacted": True,
+            }
+            view["deliverables"] = []
+            view["attempts"] = []
+            view = {
+                key: value
+                for key, value in view.items()
+                if key
+                in {
+                    "workrun_id",
+                    "tenant_id",
+                    "outcome_type",
+                    "status",
+                    "step_label",
+                    "capability_id",
+                    "contract_version",
+                    "invocation_id",
+                    "execution_run_id",
+                    "thread_id",
+                    "proposed_action",
+                    "spend",
+                    "deliverables",
+                    "attempts",
+                }
+            }
         return view
 
     def _read_zip_payloads(
@@ -2224,6 +2595,27 @@ def create_app(
             tenant = _auth_tenant(request)
         except HTTPException as exc:
             return _invoke_exc(exc)
+        delegated_erp_token = None
+        if outcome_type == "erp_reads":
+            if tenant is None:
+                return _invoke_error(
+                    503,
+                    "delegated_erp_requires_tenant_auth",
+                    "personal ERP reads require a tenant-authenticated P-to-K request",
+                )
+            delegated_erp_token = request.headers.get("x-ewcp-delegated-erp-token")
+            delegated_erp_subject = request.headers.get("x-ewcp-delegated-erp-subject")
+            actor = request.headers.get("x-ewcp-actor", "")
+            if (
+                not delegated_erp_token
+                or not delegated_erp_subject
+                or not _ACTOR_HEADER.fullmatch(actor)
+            ):
+                return _invoke_error(
+                    401,
+                    "delegated_erp_identity_required",
+                    "ERP read requires a server-bound user and delegated Frappe identity",
+                )
         _sweep_retention()
         _sweep_expired_proposals()
         # cheap pre-check before multipart parsing spools the body
@@ -2385,10 +2777,20 @@ def create_app(
                     requester=_actor(request, None),
                     now=time.time(),
                 )
+                # deny-use tombstone gate precedes mandate auth, same
+                # order as the execute-route re-check
+                denied = _denied_source_error(tenant, pa_ctx)
+                if denied is not None:
+                    raise denied
+                authorize_financial_action(
+                    pa_ctx, mandate_resolver, now=time.time()
+                )
             except ProposalError as exc:
                 return _invoke_error(
                     exc.status, exc.code, str(exc), **exc.extra
                 )
+            except MandateError as exc:
+                return _invoke_error(exc.status, exc.code, str(exc))
             # replay binds the CANONICAL payload — a re-encoded but
             # semantically identical proposed_action still matches
             fp_overrides = {
@@ -2413,6 +2815,10 @@ def create_app(
             "execution_run_id": execution_run_id,
             "fingerprint": fingerprint,
         }
+        if outcome_type == "erp_reads":
+            # This is an ownership label from the authenticated P-to-K
+            # channel, not ERP authority. Never persist the delegated token.
+            ctx["delegated_erp_owner"] = actor
         task = TaskRequest(
             intent=intent,
             mode=TaskMode.GOVERNED_OUTCOME,
@@ -2427,7 +2833,10 @@ def create_app(
         # means the request is a replay: conflict on a mismatched
         # fingerprint, else the stored run's view + Idempotent-Replay.
         run = WorkRun(task=task)
-        if idem_key:
+        # ERP reads are never replayed from a stored result: each use must
+        # reach Frappe again so token validity and current User Permissions
+        # are re-evaluated by the source system.
+        if idem_key and outcome_type != "erp_reads":
             claimed_wid = store.claim_idempotency_key(
                 tenant, idem_key, run, idempotency_ttl_s
             )
@@ -2487,8 +2896,21 @@ def create_app(
                 )
             )
             return _run_view(run)
-        pipeline = _pipeline_for(task)
+        call_scope = None
+        if outcome_type == "erp_reads":
+            from ewcp.erp_delegation import delegated_erp_call
+
+            call_scope = delegated_erp_call(
+                delegated_erp_token,
+                expected_frappe_user=delegated_erp_subject,
+                tenant_id=tenant,
+                actor=actor,
+                workrun_id=run.workrun_id,
+            )
+            call_scope.__enter__()
+        pipeline = None
         try:
+            pipeline = _pipeline_for(task)
             # worker thread — ingest/analysis CPU must not stall the loop
             run, pipeline = await run_in_threadpool(
                 _sync_execute, task, run.workrun_id
@@ -2500,10 +2922,502 @@ def create_app(
                 f"pipeline failed: {type(exc).__name__}",
             )
         finally:
-            _write_summary(task.task_id, outcome_type, pipeline)
+            if pipeline is not None:
+                _write_summary(task.task_id, outcome_type, pipeline)
+            if call_scope is not None:
+                call_scope.__exit__(None, None, None)
         app.state.pipelines[run.workrun_id] = pipeline
         _post_run_decisions(run, pipeline)
         return _run_view(run)
+
+    # --- R2-07 durable source-state events ---------------------------
+    #
+    # Authenticated-tenant surface for the source-invalidation contract:
+    # producers POST events (idempotent on (tenant, event_id)); consumers
+    # replay the feed with a durable `seq` cursor and query the derived
+    # tombstone view before reusing source-derived state. Events are
+    # audit-spine rows — retention sweeps and run deletion never touch
+    # them. The kernel records policy provenance; it does not choose
+    # retention durations or audit exceptions.
+
+    @app.post("/source-events", status_code=201)
+    async def ingest_source_event(request: Request):
+        """Record a tenant-scoped source-state decision.
+
+        Idempotent on (tenant_id, event_id): a byte-identical replay
+        returns the stored row with `Idempotent-Replay: true`; the same
+        id with a different payload is a 409 conflict — an event id is
+        write-once."""
+        try:
+            tenant = _auth_tenant(request)
+        except HTTPException as exc:
+            return _invoke_exc(exc)
+        if tenant is None:
+            return _invoke_error(
+                403,
+                "unauthenticated",
+                "source events require a tenant key — the dev-anon "
+                "surface cannot publish durable invalidations",
+            )
+        try:
+            body = await request.json()
+        except Exception:
+            return _invoke_error(
+                422, "schema_invalid", "request body is not valid JSON"
+            )
+        try:
+            event = validate_source_event(body, tenant)
+        except SourceEventError as exc:
+            return _invoke_error(exc.status, exc.code, str(exc))
+        outcome, row = store.record_source_event(
+            event, event_fingerprint(event), time.time()
+        )
+        view = {"event": event_view(row)}
+        if outcome == "conflict":
+            return _invoke_error(
+                409,
+                "source_event_conflict",
+                "event_id is already recorded with a different payload",
+                event_id=event["event_id"],
+            )
+        if outcome == "replayed":
+            view["replayed"] = True
+            return JSONResponse(
+                view, headers={"Idempotent-Replay": "true"}
+            )
+        view["replayed"] = False
+        return JSONResponse(view, status_code=201)
+
+    @app.get("/source-events")
+    def list_source_events(
+        request: Request,
+        since_seq: str = Query(default="0"),
+        limit: str = Query(default="100"),
+    ):
+        """The replay feed: tenant events with `seq > since_seq` in
+        cursor order. Consumers persist `next_since_seq` and resume
+        after restarts — delivery is at-least-once, consumption must be
+        idempotent (event_id dedup)."""
+        try:
+            tenant = _auth_tenant(request)
+        except HTTPException as exc:
+            return _invoke_exc(exc)
+        if tenant is None:
+            return _invoke_error(
+                403,
+                "unauthenticated",
+                "source events require a tenant key",
+            )
+        # manual int parse so bad params return the contract envelope
+        # instead of FastAPI's default 422 detail-list shape
+        try:
+            seq_cur = int(since_seq)
+            lim = int(limit)
+        except (TypeError, ValueError):
+            return _invoke_error(
+                422,
+                "schema_invalid",
+                "since_seq and limit must be integers",
+            )
+        if seq_cur < 0 or not 1 <= lim <= 500:
+            return _invoke_error(
+                422,
+                "schema_invalid",
+                "since_seq must be >= 0 and limit within 1..500",
+            )
+        since_seq = seq_cur
+        limit = lim
+        rows = store.list_source_events(tenant, since_seq, limit)
+        events = [event_view(r) for r in rows]
+        return {
+            "events": events,
+            "next_since_seq": events[-1]["seq"] if events else since_seq,
+            "has_more": len(events) == limit,
+        }
+
+    @app.get("/source-tombstones")
+    def list_source_tombstones(request: Request):
+        """Current deny-use view: the newest event per source identity
+        whose disposition denies reuse."""
+        try:
+            tenant = _auth_tenant(request)
+        except HTTPException as exc:
+            return _invoke_exc(exc)
+        if tenant is None:
+            return _invoke_error(
+                403,
+                "unauthenticated",
+                "source tombstones require a tenant key",
+            )
+        tombstoned = [
+            event_view(r)
+            for r in store.latest_source_states(tenant)
+            if r["disposition"] in DENY_USE_DISPOSITIONS
+        ]
+        return {"tombstones": tombstoned}
+
+    @app.post("/source-tombstones/check")
+    async def check_source_tombstones(request: Request):
+        """Batch deny-use lookup for consumers (e.g. the product
+        adapter before reusing derived state). Answers per identity:
+        the newest recorded disposition and whether it denies reuse."""
+        try:
+            tenant = _auth_tenant(request)
+        except HTTPException as exc:
+            return _invoke_exc(exc)
+        if tenant is None:
+            return _invoke_error(
+                403,
+                "unauthenticated",
+                "source tombstones require a tenant key",
+            )
+        try:
+            body = await request.json()
+        except Exception:
+            return _invoke_error(
+                422, "schema_invalid", "request body is not valid JSON"
+            )
+        sources = body.get("sources") if isinstance(body, dict) else None
+        if (
+            not isinstance(sources, list)
+            or len(sources) > 500
+            or any(
+                not isinstance(s, Mapping)
+                or set(s) != {"namespace", "native_id"}
+                or not isinstance(s.get("namespace"), str)
+                or not isinstance(s.get("native_id"), str)
+                # tombstones exist only in canonical stripped form —
+                # non-canonical input can only mean "miss", so reject
+                # it rather than silently answering denied=false
+                or s["namespace"] != s["namespace"].strip()
+                or not s["namespace"]
+                or s["native_id"] != s["native_id"].strip()
+                or not s["native_id"]
+                for s in sources
+            )
+        ):
+            return _invoke_error(
+                422,
+                "schema_invalid",
+                "sources must be a list of at most 500 "
+                "{namespace, native_id} objects with canonical "
+                "(stripped) identity strings",
+            )
+        results = []
+        for s in sources:
+            hit = store.source_tombstone_hit(
+                tenant, s["namespace"], s["native_id"]
+            )
+            results.append(
+                {
+                    "namespace": s["namespace"],
+                    "native_id": s["native_id"],
+                    "denied": (
+                        hit is not None
+                        and hit["disposition"] in DENY_USE_DISPOSITIONS
+                    ),
+                    "disposition": (
+                        hit["disposition"] if hit is not None else None
+                    ),
+                    "event_id": (
+                        hit["event_id"] if hit is not None else None
+                    ),
+                    "seq": hit["seq"] if hit is not None else None,
+                }
+            )
+        return {"results": results}
+
+    # --- R5-05 artifact release gate ---------------------------------
+    #
+    # Opt-in per-artifact gate: a tenant declares a release policy
+    # (required named checks + policy_version) for a content-addressed
+    # artifact sha; releases bind sha + policy_version + approver
+    # principal + check evidence. Content edits produce a different
+    # sha -> a fresh `none` state (approval/checks can never be
+    # re-attributed to altered bytes). Artifacts with no declared gate
+    # read `status: none` — general/non-finance outputs carry no
+    # ceremony by construction.
+
+    from ewcp.kernel.release_gate import (
+        ReleaseGateError,
+        release_view,
+        validate_check_record,
+        validate_release_policy,
+        validate_sha,
+    )
+
+    def _release_tenant(request: Request) -> str | None | JSONResponse:
+        try:
+            t = _auth_tenant(request)
+        except HTTPException as exc:
+            return _invoke_exc(exc)
+        return t
+
+    @app.put("/artifacts/{artifact_sha}/release-policy")
+    def declare_release_policy(
+        request: Request, artifact_sha: str, body: dict = Body(...)
+    ):
+        """Declare the gate for one artifact (operator input — the
+        kernel does not choose WHICH checks a policy needs)."""
+        t = _release_tenant(request)
+        if isinstance(t, JSONResponse):
+            return t
+        if t is None:
+            return _invoke_error(
+                403, "unauthenticated", "release policies require a tenant key"
+            )
+        try:
+            sha = validate_sha(artifact_sha)
+            policy = validate_release_policy(body)
+        except ReleaseGateError as exc:
+            return _invoke_error(exc.status, exc.code, str(exc))
+        row = store.declare_release_policy(
+            t, sha, policy["required_checks"], policy["policy_version"],
+            time.time(),
+        )
+        if row == "released":
+            return _invoke_error(
+                409,
+                "release_sealed",
+                "artifact is released — the binding is sealed; a new "
+                "policy binds a new artifact revision (new sha)",
+            )
+        return release_view(row)
+
+    @app.post("/artifacts/{artifact_sha}/checks", status_code=201)
+    def record_release_check(
+        request: Request, artifact_sha: str, body: dict = Body(...)
+    ):
+        """Append one check result — {name, passed, verifier} — to the
+        gate evidence. `verifier` labels the producer; the release
+        principal is the authenticated actor at /release, not this."""
+        t = _release_tenant(request)
+        if isinstance(t, JSONResponse):
+            return t
+        if t is None:
+            return _invoke_error(
+                403, "unauthenticated", "release checks require a tenant key"
+            )
+        try:
+            sha = validate_sha(artifact_sha)
+            rec = validate_check_record(body)
+        except ReleaseGateError as exc:
+            return _invoke_error(exc.status, exc.code, str(exc))
+        row = store.record_release_check(t, sha, rec, time.time())
+        if row is None:
+            return _invoke_error(
+                422,
+                "release_policy_absent",
+                "artifact has no declared release policy — a check "
+                "without a gate is meaningless",
+            )
+        if row == "released":
+            return _invoke_error(
+                409,
+                "release_sealed",
+                "artifact is released — the binding's check evidence is "
+                "immutable; declare a new artifact revision",
+            )
+        if row == "checks_full":
+            return _invoke_error(
+                422,
+                "release_checks_full",
+                "check evidence limit reached",
+            )
+        return release_view(row)
+
+    @app.post("/artifacts/{artifact_sha}/release")
+    def release_artifact(request: Request, artifact_sha: str):
+        """Release only when every required check passed — the binding
+        records sha + policy_version + approver + evidence; a missing
+        policy or unsatisfied check is a deterministic 409."""
+        t = _release_tenant(request)
+        if isinstance(t, JSONResponse):
+            return t
+        if t is None:
+            return _invoke_error(
+                403, "unauthenticated", "releases require a tenant key"
+            )
+        try:
+            sha = validate_sha(artifact_sha)
+        except ReleaseGateError as exc:
+            return _invoke_error(exc.status, exc.code, str(exc))
+        actor = _actor(request, None)
+        outcome, payload = store.try_release(
+            t, sha, actor, time.time()
+        )
+        if outcome == "absent":
+            return _invoke_error(
+                422,
+                "release_policy_absent",
+                "artifact has no declared release policy — an approved "
+                "label cannot be minted without an operator gate",
+            )
+        if outcome == "missing":
+            return _invoke_error(
+                409,
+                "release_checks_unsatisfied",
+                f"required checks missing or failed: {payload}",
+                missing=payload,
+            )
+        # "released" stamps; "already" replays the sealed binding —
+        # either way the wire shows the SAME original release record
+        return release_view(payload)
+
+    @app.get("/artifacts/{artifact_sha}/release")
+    def artifact_release_status(request: Request, artifact_sha: str):
+        """`none` when the artifact never got a gate — non-finance
+        outputs read this without ceremony by construction."""
+        t = _release_tenant(request)
+        if isinstance(t, JSONResponse):
+            return t
+        if t is None:
+            return _invoke_error(
+                403, "unauthenticated", "release status requires a tenant key"
+            )
+        try:
+            sha = validate_sha(artifact_sha)
+        except ReleaseGateError as exc:
+            return _invoke_error(exc.status, exc.code, str(exc))
+        return release_view(store.get_artifact_release(t, sha))
+
+    # --- R5-06 audit lineage -----------------------------------------
+    #
+    # Tenant-scoped audit surface: the hash-chained transition feed,
+    # the lineage trace for one workrun, and the integrity check that
+    # re-verifies chain links + evidence-store digests. All payloads
+    # are refs/digests/principals — prompts, intent text, source
+    # payloads and secrets never leave the store through this surface.
+
+    def _audit_tenant(request: Request) -> str | None | JSONResponse:
+        try:
+            t = _auth_tenant(request)
+        except HTTPException as exc:
+            return _invoke_exc(exc)
+        return t
+
+    @app.get("/audit/events")
+    def audit_events_feed(
+        request: Request,
+        since_seq: str = Query(default="0"),
+        limit: str = Query(default="200"),
+    ):
+        """The tenant's chained audit events with seq > since_seq —
+        cursor paged like /source-events."""
+        t = _audit_tenant(request)
+        if isinstance(t, JSONResponse):
+            return t
+        if t is None:
+            return _invoke_error(
+                403, "unauthenticated", "audit events require a tenant key"
+            )
+        try:
+            seq_cur = int(since_seq)
+            lim = int(limit)
+        except (TypeError, ValueError):
+            return _invoke_error(
+                422,
+                "schema_invalid",
+                "since_seq and limit must be integers",
+            )
+        if seq_cur < 0 or not 1 <= lim <= 500:
+            return _invoke_error(
+                422,
+                "schema_invalid",
+                "since_seq must be >= 0 and limit within 1..500",
+            )
+        events = store.audit_feed(t, seq_cur, lim)
+        return {
+            "events": events,
+            "next_since_seq": (
+                events[-1]["seq"] if events else seq_cur
+            ),
+            "has_more": len(events) == lim,
+        }
+
+    @app.get("/audit/trace/{workrun_id}")
+    def audit_trace(request: Request, workrun_id: str):
+        """Lineage trace parent→op→decision→effect→revision→readback
+        for one workrun; purged segments read `purged` with their
+        attesting events."""
+        t = _audit_tenant(request)
+        if isinstance(t, JSONResponse):
+            return t
+        if t is None:
+            return _invoke_error(
+                403, "unauthenticated", "audit trace requires a tenant key"
+            )
+        trace = store.audit_trace(t, workrun_id)
+        if trace is None:
+            return _invoke_error(
+                404,
+                "workrun_not_found",
+                "no run or audit history under that workrun_id",
+            )
+        segments = trace.get("segments")
+        parent = segments.get("parent") if isinstance(segments, dict) else None
+        outcome_type = (
+            parent.get("outcome_type") if isinstance(parent, dict) else None
+        )
+        if outcome_type in {"erp_reads", "erp_write_po"}:
+            try:
+                trace_run = store.load_run(workrun_id)
+            except Exception:
+                # The audit spine retains `run_saved.outcome_type` after
+                # retention but no longer retains enough owner binding to
+                # authorize a user. Hide purged personal ERP traces.
+                return _invoke_error(
+                    404,
+                    "workrun_not_found",
+                    "no run or audit history under that workrun_id",
+                )
+            try:
+                _guard_personal_erp_run_read(trace_run, request)
+            except HTTPException as exc:
+                return _invoke_error(
+                    exc.status_code,
+                    "workrun_not_found"
+                    if exc.status_code == 404
+                    else "personal_erp_result_unavailable",
+                    str(exc.detail),
+                )
+        return trace
+
+    @app.get("/audit/integrity")
+    def audit_integrity(
+        request: Request,
+        since_seq: str = Query(default="0"),
+        limit: str = Query(default="1000"),
+    ):
+        """Re-verify the tenant chain: seq contiguity, prev_hash links,
+        event-hash recompute, and evidence-row digest cross-checks.
+        `head` is returned so an operator can anchor it out-of-band —
+        tail truncation without a gap is the documented blind spot."""
+        t = _audit_tenant(request)
+        if isinstance(t, JSONResponse):
+            return t
+        if t is None:
+            return _invoke_error(
+                403,
+                "unauthenticated",
+                "audit integrity requires a tenant key",
+            )
+        try:
+            seq_cur = int(since_seq)
+            lim = int(limit)
+        except (TypeError, ValueError):
+            return _invoke_error(
+                422,
+                "schema_invalid",
+                "since_seq and limit must be integers",
+            )
+        if seq_cur < 0 or not 1 <= lim <= 10000:
+            return _invoke_error(
+                422,
+                "schema_invalid",
+                "since_seq must be >= 0 and limit within 1..10000",
+            )
+        return store.audit_verify(t, seq_cur, lim)
 
     @app.get("/workruns")
     def list_runs(
@@ -2512,8 +3426,10 @@ def create_app(
         workrun_ids: str | None = None,
     ):
         """A6-07 `workrun_status` list projection (founder-approved):
-        `{workrun_id, status, pending_decision, last_event_at}` per row
-        in ONE batched query — never the per-row `_run_view` fan-out.
+        `{workrun_id, status, pending_decision, last_event_at,
+        result_class}` per row in ONE batched query — never the per-row
+        `_run_view` fan-out. `result_class` is a K classification from
+        persisted `outcome_type`, with unknown/legacy types restricted.
         `status` is the raw TaskStatus value; lifecycle vocabulary is
         the consumer's projection (ewcp-product `lifecycleStatus`).
         `?workrun_ids=a,b` scopes the projection to a bound id set.
@@ -2531,11 +3447,24 @@ def create_app(
             if workrun_ids is not None
             else None
         )
-        return store.list_run_statuses(tenant, workrun_ids=ids)
+        actor = request.headers.get("x-ewcp-actor", "")
+        if not _ACTOR_HEADER.fullmatch(actor):
+            actor = None
+        known_outcome_types = {
+            spec.outcome_type for spec in outcomes.specs()
+        } | {GENERAL_OUTCOME_TYPE}
+        return store.list_run_statuses(
+            tenant,
+            workrun_ids=ids,
+            actor=actor,
+            known_outcome_types=known_outcome_types,
+        )
 
     @app.get("/workruns/{workrun_id}")
     def get_run(workrun_id: str, request: Request):
-        return _run_view(_load_scoped(workrun_id, request))
+        run = _load_scoped(workrun_id, request)
+        _guard_personal_erp_run_read(run, request, allow_write_status_view=True)
+        return _run_view(run, redact_personal_erp_write_result=True)
 
     @app.get("/metrics/summary")
     def metrics_summary(
@@ -2836,6 +3765,7 @@ def create_app(
         workrun_id: str, deliverable_id: str, request: Request
     ):
         run = _load_scoped(workrun_id, request)
+        _guard_personal_erp_run_read(run, request)
         d = next(
             (x for x in run.deliverables
              if x.deliverable_id == deliverable_id),
@@ -3236,6 +4166,30 @@ def create_app(
                 "execute applies to external_write runs only — "
                 "governed outcomes run their pipeline on invoke",
             )
+        delegated_erp_token = None
+        delegated_erp_subject = None
+        delegated_actor = request.headers.get("x-ewcp-actor", "")
+        if run.task.outcome_type == "erp_write_po":
+            try:
+                authenticated_tenant = _auth_tenant(request)
+            except HTTPException as exc:
+                raise exc
+            if authenticated_tenant is None:
+                raise HTTPException(
+                    503,
+                    "delegated_erp_requires_tenant_auth: personal ERP writes require a tenant-authenticated P-to-K request",
+                )
+            delegated_erp_token = request.headers.get("x-ewcp-delegated-erp-token")
+            delegated_erp_subject = request.headers.get("x-ewcp-delegated-erp-subject")
+            if (
+                not delegated_erp_token
+                or not delegated_erp_subject
+                or not _ACTOR_HEADER.fullmatch(delegated_actor)
+            ):
+                raise HTTPException(
+                    401,
+                    "delegated_erp_identity_required: a server-bound user and delegated Frappe identity are required",
+                )
         dec = next(
             (
                 d
@@ -3246,6 +4200,11 @@ def create_app(
         )
         try:
             verify_executable(pa, dec, now=time.time())
+            denied = _denied_source_error(
+                run.task.tenant_id or "", pa
+            )
+            if denied is not None:
+                raise denied
         except ProposalError as exc:
             if exc.code in {"proposal_hash_mismatch", "approval_invalid"}:
                 # a drifted or forged binding is terminal — the proposal
@@ -3265,6 +4224,10 @@ def create_app(
                     pass
                 store.save_run(run)
             raise HTTPException(exc.status, f"{exc.code}: {exc}")
+        try:
+            authorize_financial_action(pa, mandate_resolver, now=time.time())
+        except MandateError as exc:
+            raise HTTPException(exc.status, f"{exc.code}: {exc}")
         factory = getattr(spec, "write_client_factory", None)
         if not callable(factory):
             raise HTTPException(
@@ -3273,7 +4236,19 @@ def create_app(
                 "the bridge client the pack calls is not wired",
             )
         try:
-            client = factory(spec)
+            if run.task.outcome_type == "erp_write_po":
+                from ewcp.erp_delegation import delegated_erp_call
+
+                with delegated_erp_call(
+                    delegated_erp_token,
+                    expected_frappe_user=delegated_erp_subject,
+                    tenant_id=run.task.tenant_id,
+                    actor=delegated_actor,
+                    workrun_id=run.workrun_id,
+                ):
+                    client = factory(spec)
+            else:
+                client = factory(spec)
         except Exception as exc:
             # e.g. ErpConfigError — the deployment allowlisted the write
             # but never pointed it at a bridge; a configure fault, never
@@ -3285,9 +4260,23 @@ def create_app(
         run.start_attempt()
         store.save_run(run)
         try:
-            out = await run_in_threadpool(
-                execute_governed_write, client, pa
-            )
+            if run.task.outcome_type == "erp_write_po":
+                from ewcp.erp_delegation import delegated_erp_call
+
+                with delegated_erp_call(
+                    delegated_erp_token,
+                    expected_frappe_user=delegated_erp_subject,
+                    tenant_id=run.task.tenant_id,
+                    actor=delegated_actor,
+                    workrun_id=run.workrun_id,
+                ):
+                    out = await run_in_threadpool(
+                        execute_governed_write, client, pa
+                    )
+            else:
+                out = await run_in_threadpool(
+                    execute_governed_write, client, pa
+                )
         except WriteBridgeError as exc:
             raise HTTPException(
                 502, f"bridge_unavailable: {exc}"
@@ -3338,6 +4327,7 @@ def create_app(
     def manifest(workrun_id: str, request: Request):
 
         run = _load_scoped(workrun_id, request)
+        _guard_personal_erp_run_read(run, request)
         try:
             return _manifest_view(store.load_manifest(run.workrun_id))
         except Exception:
@@ -3352,8 +4342,15 @@ def create_app(
         a retention act, never an audit escape hatch."""
         run = _load_scoped(workrun_id, request)
         # files first, rows second — if removal fails the run still
-        # exists so the delete can be retried (no silent orphans)
-        shutil.rmtree(work_dir / run.task.task_id)
+        # exists so the delete can be retried (no silent orphans).
+        # An absent artifact dir is not a failure: nothing was
+        # persisted (or it was already removed). Real filesystem
+        # errors still propagate — the delete stays retryable rather
+        # than silently orphaning files.
+        try:
+            shutil.rmtree(work_dir / run.task.task_id)
+        except FileNotFoundError:
+            pass
         tdir = _thread_dir(run.task.tenant_id, workrun_id)
         if tdir is not None:
             shutil.rmtree(tdir, ignore_errors=True)
@@ -4095,9 +5092,11 @@ def create_app(
         runs = store.list_runs_by_thread(tenant, thread_id)
         if not runs:
             raise HTTPException(404, f"unknown thread {thread_id}")
+        for run in runs:
+            _guard_personal_erp_run_read(run, request, allow_write_status_view=True)
         return {
             "thread_id": thread_id,
-            "runs": [_run_view(r) for r in runs],
+            "runs": [_run_view(r, redact_personal_erp_write_result=True) for r in runs],
         }
 
     @app.post("/intake/email")
@@ -4374,6 +5373,7 @@ def create_app(
         run's DECLARED deliverables (never a directory scan), inside the
         work boundary."""
         run = _load_scoped(workrun_id, request)
+        _guard_personal_erp_run_read(run, request)
         # general lane resolves via _spec_view (synthesized, not in
         # the registry) — its spec has no result_basename → clean 404
         want = _spec_view(run).result_basename or None
@@ -4435,6 +5435,7 @@ def create_app(
     @app.get("/workruns/{workrun_id}/evidence")
     def evidence(workrun_id: str, request: Request):
         run = _load_scoped(workrun_id, request)
+        _guard_personal_erp_run_read(run, request)
         try:
             return _evidence_view(run)
         except Exception:
@@ -4451,6 +5452,7 @@ def create_app(
         declared uri resolving outside this task's work dir -> 403
         (same containment rule as the outcome/deliverable endpoints)."""
         run = _load_scoped(workrun_id, request)
+        _guard_personal_erp_run_read(run, request)
         try:
             ev = _evidence_view(run)
         except Exception:
@@ -4518,9 +5520,9 @@ def create_app(
         tenant of the workrun the manifest seals (manifests carry no
         `tenant_id`; ownership is resolved through `workruns`). A
         manifest whose run was purged (audit carve-out) has no
-        verifiable owner left — `full` denies rather than trusting a
-        tenant it cannot prove. Dev mode (no keys configured) leaves
-        `full` open — dev has no isolation anyway.
+        verifiable owner left; full denies rather than trusting a
+        tenant it cannot prove, including in dev mode. For a live
+        personal ERP run, actor and current read authority are checked.
 
         Scope: this attests a seal exists for the manifest — it does
         NOT verify the deliverables' bytes. Byte-integrity still
@@ -4539,6 +5541,12 @@ def create_app(
                 raise HTTPException(
                     403, "manifest belongs to another tenant"
                 )
+        if full:
+            try:
+                manifest_run = store.load_run(m.workrun_id)
+            except Exception:
+                raise HTTPException(403, "manifest owner unavailable")
+            _guard_personal_erp_run_read(manifest_run, request)
         return {
             "manifest": (
                 _manifest_view(m) if full else _redacted_manifest_view(m)
@@ -4575,7 +5583,10 @@ def create_app(
         try:
             ev_bytes = await evidence_json.read(max_unpacked_bytes + 1)
             ev = json.loads(ev_bytes)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        # ValueError covers JSONDecodeError + UnicodeDecodeError + the
+        # int-digit-limit raw ValueError on oversized integer tokens;
+        # RecursionError covers adversarially deep nesting
+        except (ValueError, RecursionError) as exc:
             raise HTTPException(400, f"evidence_json: not json ({exc})")
         # per-file caps alone can't bound a many-file request — track
         # aggregate so chunked-without-Content-Length uploads stop at
@@ -4599,19 +5610,61 @@ def create_app(
         # steer diagnostics (missing vs tampered), never the verdict —
         # the loose array may supply them for manifests sealed before
         # name was recorded.
+        # uploads are attacker-controlled — deliverable entries may be
+        # dicts OR positional tuples [id, sha256, kind, uri] (the recon
+        # write shape). Normalize before .get() so a malformed upload
+        # yields a FAIL verdict / validation error, never a 500.
+        def _deliv_ref(d):
+            if isinstance(d, dict):
+                return d
+            if isinstance(d, (list, tuple)) and len(d) >= 2:
+                return {
+                    "deliverable_id": d[0],
+                    "sha256": d[1],
+                    "kind": d[2] if len(d) > 2 else None,
+                    "name": None,
+                }
+            return {"deliverable_id": None, "sha256": None, "kind": None, "name": None}
+
+        def _check_ref(c):
+            return c if isinstance(c, dict) else {}
+
+        def _as_list(v):
+            return v if isinstance(v, list) else []
+
+        def _hashable_id(v):
+            # an attacker can upload dict/list deliverable_ids — truthy
+            # but unhashable, so they crash the dict comprehensions below
+            return v if isinstance(v, (str, int, float, bool)) else None
+
+        def _echo_scalar(v):
+            # fields echoed into the JSON response must be flat scalars —
+            # a nested attacker value can RecursionError during
+            # jsonable_encoder/json.dumps outside our try/except
+            if v is None or isinstance(v, (str, int, float, bool)):
+                return v
+            return str(type(v).__name__)
+
+        if not isinstance(ev, dict):
+            raise HTTPException(400, "evidence_json must be a JSON object")
         man_pre = ev.get("manifest", {})
+        if not isinstance(man_pre, dict):
+            man_pre = {}
         loose_names = {
-            d.get("deliverable_id"): d.get("name")
-            for d in ev.get("deliverables", [])
+            dd["deliverable_id"]: dd.get("name")
+            for d in _as_list(ev.get("deliverables"))
+            if _hashable_id((dd := _deliv_ref(d)).get("deliverable_id")) is not None
         }
         declared = {
-            d["deliverable_id"]: (
-                d.get("sha256", ""),
-                d.get("name")
-                or loose_names.get(d["deliverable_id"])
-                or d["deliverable_id"],
+            dd["deliverable_id"]: (
+                dd.get("sha256", ""),
+                dd.get("name")
+                or loose_names.get(dd["deliverable_id"])
+                or dd["deliverable_id"],
             )
-            for d in man_pre.get("deliverables", ev.get("deliverables", []))
+            for d in _as_list(man_pre.get("deliverables")) or _as_list(ev.get("deliverables"))
+            if (dd := _deliv_ref(d)).get("deliverable_id")
+            and _hashable_id(dd["deliverable_id"]) is not None
         }
         artifacts = []
         for did, (want_sha, want_name) in declared.items():
@@ -4626,8 +5679,8 @@ def create_app(
             artifacts.append(
                 {
                     "deliverable_id": did,
-                    "name": want_name,
-                    "expected_sha256": want_sha,
+                    "name": _echo_scalar(want_name),
+                    "expected_sha256": _echo_scalar(want_sha),
                     "got_sha256": got[1] if got else None,
                     "ok": bool(got and got[1] == want_sha),
                     # distinct from a digest mismatch: nothing to compare
@@ -4637,28 +5690,37 @@ def create_app(
             )
         # manifest_hash recomputed over the sealed view's canonical form
         man = ev.get("manifest", {})
-        checks = man.get("checks", [])
-        canonical = json.dumps(
-            {
-                "workrun_id": man.get("workrun_id") or ev.get("workrun_id"),
-                "checks": [
-                    [
-                        c.get("name"),
-                        c.get("result"),
-                        c.get("detail"),
-                        c.get("validator_ref"),
-                        c.get("evidence_hash"),
-                    ]
-                    for c in checks
-                ],
-                "deliverables": [
-                    [d.get("deliverable_id"), d.get("kind"), d.get("sha256")]
-                    for d in man.get("deliverables", [])
-                ],
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
+        if not isinstance(man, dict):
+            man = {}
+        checks = man.get("checks")
+        try:
+            canonical = json.dumps(
+                {
+                    "workrun_id": man.get("workrun_id") or ev.get("workrun_id"),
+                    "checks": [
+                        [
+                            (cc := _check_ref(c)).get("name"),
+                            cc.get("result"),
+                            cc.get("detail"),
+                            cc.get("validator_ref"),
+                            cc.get("evidence_hash"),
+                        ]
+                        for c in _as_list(checks)
+                    ],
+                    "deliverables": [
+                        [
+                            (dd := _deliv_ref(d)).get("deliverable_id"),
+                            dd.get("kind"),
+                            dd.get("sha256"),
+                        ]
+                        for d in _as_list(man.get("deliverables"))
+                    ],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        except RecursionError:
+            raise HTTPException(400, "evidence_json: manifest too deeply nested")
         manifest_ok = (
             hashlib.sha256(canonical).hexdigest()
             == man.get("manifest_hash")
@@ -4668,7 +5730,16 @@ def create_app(
         # retired keys usable until removed). When a key is configured a
         # manifest without a valid seal fails closed; without a key
         # (dev) authenticity is unprovable and reported as such
-        seal_ok = _seal_ok(man.get("manifest_hash"), man.get("seal"))
+        # coerce to str — manifest_hash/seal come from the upload and may
+        # be non-str (42, {}, []) which AttributeError/TypeError inside
+        # compute_seal / hmac.compare_digest
+        try:
+            seal_ok = _seal_ok(
+                str(man.get("manifest_hash")) if man.get("manifest_hash") is not None else None,
+                str(man.get("seal")) if man.get("seal") is not None else None,
+            )
+        except (ValueError, TypeError, RecursionError):
+            seal_ok = False
         ok = (
             manifest_ok
             and seal_ok is not False
@@ -4679,7 +5750,7 @@ def create_app(
             "verdict": "PASS" if ok else "FAIL",
             "manifest_ok": manifest_ok,
             "seal_ok": seal_ok,
-            "manifest_hash": man.get("manifest_hash"),
+            "manifest_hash": _echo_scalar(man.get("manifest_hash")),
             "recomputed_hash": hashlib.sha256(canonical).hexdigest(),
             "artifacts": artifacts,
         }

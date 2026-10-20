@@ -540,6 +540,41 @@ def test_delete_run_drops_content_keeps_audit_spine(keyed_client):
     assert v.json()["manifest"]["manifest_hash"] == mh
 
 
+def test_delete_run_tolerates_missing_artifact_dir(keyed_client, tmp_path):
+    """R5-06 composite finding: a run whose artifact dir was never
+    persisted (or was already removed) must still delete — the absent
+    dir is not an error, unlike an unremovable one which must fail
+    closed (test_delete_keeps_run_when_files_unremovable)."""
+    h = {"X-Api-Key": "k-a"}
+    body = _post_run_keyed(keyed_client, "k-a").json()
+    wid = body["workrun_id"]
+    # simulate the no-artifact-dir run: remove what intake persisted
+    for p in (tmp_path / "work").iterdir():
+        if p.is_dir():
+            import shutil
+            shutil.rmtree(p)
+    assert keyed_client.delete(f"/workruns/{wid}", headers=h).status_code == 204
+    assert keyed_client.get(f"/workruns/{wid}", headers=h).status_code == 404
+    # run_purged attestation survives in the audit feed
+    feed = keyed_client.get("/audit/events?since_seq=0&limit=500", headers=h).json()
+    kinds = {e["kind"] for e in feed["events"]}
+    assert "run_purged" in kinds
+
+
+def test_audit_trace_tolerates_tuple_deliverable_refs(keyed_client):
+    """The recon pipeline stores deliverables_json as positional tuples
+    [deliverable_id, sha256, kind, uri]; audit_trace must resolve them —
+    previously it did d.get('sha256') and 500'd on every recon run."""
+    h = {"X-Ewcp-Api-Key": "k-a"}
+    body = _post_run_keyed(keyed_client, "k-a").json()
+    wid = body["workrun_id"]
+    tr = keyed_client.get(f"/audit/trace/{wid}", headers=h)
+    assert tr.status_code == 200, tr.text
+    delivs = tr.json()["segments"]["output_revision"]
+    assert delivs, "tuple refs should normalize into the deliverables segment"
+    assert all(d["deliverable_id"] and d["sha256"] for d in delivs)
+
+
 def test_verify_permalink_public_redacted_full_needs_key(keyed_client):
     """Founder Q6: public /verify/{hash} returns a redacted projection —
     existence + per-check verdict + seal, never approver principals or

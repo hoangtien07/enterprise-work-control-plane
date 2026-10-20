@@ -23,6 +23,7 @@ from typing import Callable
 from ewcp.kernel.models import Deliverable, TaskRequest
 
 from .client import ErpClient, ErpConfigError, ErpApiError
+from .source_refs import build_result_refs, resolve_site_id, SourceRefConfigError
 
 CAP_READ_DOC = "erp_read_doc"
 CAP_READ_LIST = "erp_read_list"
@@ -233,6 +234,33 @@ class ErpReadsPipeline:
             "workrun_id": getattr(self.task, "context", {}).get("workrun_id")
             or getattr(self.task, "task_id", ""),
         }
+        # R2-10 canonical source refs (schema erp-source-refs/1): one
+        # erp.doc ref per document whose content entered the result —
+        # emitted only for the capabilities whose doctype is
+        # authoritative — plus an erp.scope ref binding the result to
+        # (site, capability, query params) so empty results still carry
+        # an ownable identity. Absent site config fails closed here,
+        # before any bytes are sealed.
+        try:
+            site = resolve_site_id()
+        except SourceRefConfigError as exc:
+            raise ErpConfigError(str(exc)) from exc
+        self.evidence.update(
+            build_result_refs(
+                site,
+                cap,
+                self.doctype or self.report or cap,
+                self.source_doc_ids if cap in (CAP_READ_DOC, CAP_READ_LIST) else [],
+                {
+                    "name": self.name,
+                    "fields": self.fields,
+                    "filters": self.filters,
+                    "limit": self.limit,
+                    "report": self.report,
+                    "company": self.company,
+                },
+            )
+        )
 
     def export(self) -> None:
         self.out_dir.mkdir(parents=True, exist_ok=True)

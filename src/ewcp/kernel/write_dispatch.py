@@ -77,6 +77,20 @@ class WriteClient(Protocol):
         when the lookup itself can't determine state."""
         ...
 
+    def source_state(self, source_refs: Mapping[str, Any]) -> dict | None:
+        """OPTIONAL (R5-04): the bridge's read of the bound source's
+        current revision — `{"revision": <opaque str>, "missing"?: [...]}`
+        or None when the source is gone. The `missing` member lists
+        bound docs that are GONE; the kernel treats any truthy `missing`
+        as an unconditional conflict (never fold absence into the
+        revision string — an in-band marker would be forgeable). Only
+        called when the proposal declared `source_refs.source_revision`;
+        a client that cannot answer must omit the method — the dispatch
+        then denies the declared precondition instead of silently
+        skipping it. Raises WriteBridgeError when the read is
+        indeterminate."""
+        ...
+
 
 # Reconcile outcome states — the `write.state` vocabulary stamped into
 # the run's proposed_action subtree and echoed on the run view.
@@ -92,6 +106,10 @@ WRITE_DEFECT = (
     # ERP-side reject.
 )
 WRITE_UNKNOWN = "unknown"  # commit status indeterminate — operator surface
+WRITE_PRECONDITION_CONFLICT = (
+    "precondition_conflict"  # declared source revision drifted or the
+    # bridge cannot verify it — deterministic deny, zero effect
+)
 
 
 @dataclass(frozen=True)
@@ -322,6 +340,99 @@ def _observe_stamp(
     )
 
 
+def _check_source_precondition(
+    client: WriteClient,
+    pa: Mapping[str, Any],
+    events: list[dict],
+    now,
+) -> WriteOutcome | None:
+    """R5-04 source precondition: `source_refs.source_revision` is the
+    source-native revision the approval was scoped against (opaque —
+    e.g. an ERP doc `modified` stamp or content hash; hashed into the
+    proposal payload like every other source_ref field). When declared,
+    the bridge MUST report the current revision before any create
+    attempt — a drift is a deterministic conflict, an indeterminate
+    read is `unknown`, and a bridge without `source_state` fails closed
+    rather than silently skipping the check. Returns None when the
+    precondition passes or was never declared.
+
+    Honest limit: the revision read and the subsequent create are NOT
+    atomic — a source drifting between the two slips through (TOCTOU).
+    The precondition bounds the stale-approval window to the dispatch
+    gap; it is a narrow-at-execute control, not a lock on the source.
+
+    A returned `{"missing": [...]}` member means one or more bound docs
+    are GONE — that is an unconditional conflict, never comparable
+    against any declared revision (a "missing" string marker inside the
+    revision string itself would be forgeable in-band)."""
+    refs = pa.get("source_refs")
+    expected = (
+        (refs or {}).get("source_revision")
+        if isinstance(refs, Mapping)
+        else None
+    )
+    if expected is None:
+        return None
+    events.append(
+        {
+            "at": now(),
+            "kind": "precondition",
+            "detail": f"{(refs or {}).get('source_namespace', '')}:"
+            f"{expected}",
+        }
+    )
+    check = getattr(client, "source_state", None)
+    if not callable(check):
+        events[-1]["outcome"] = "unsupported"
+        return WriteOutcome(
+            WRITE_PRECONDITION_CONFLICT,
+            error="precondition_unsupported",
+            events=tuple(events),
+        )
+    try:
+        state = check(refs)
+    except WriteBridgeError as exc:
+        events[-1]["outcome"] = "error"
+        events[-1]["error"] = type(exc).__name__
+        return WriteOutcome(
+            WRITE_UNKNOWN,
+            error="precondition_unreachable",
+            events=tuple(events),
+        )
+    except Exception as exc:
+        # a checker that violates its own contract is indeterminate —
+        # fail safe as `unknown` with evidence, never propagate
+        events[-1]["outcome"] = "error"
+        events[-1]["error"] = type(exc).__name__
+        return WriteOutcome(
+            WRITE_UNKNOWN,
+            error="precondition_unreachable",
+            events=tuple(events),
+        )
+    missing = (
+        state.get("missing") if isinstance(state, Mapping) else None
+    )
+    if missing:
+        events[-1]["outcome"] = "conflict"
+        return WriteOutcome(
+            WRITE_PRECONDITION_CONFLICT,
+            error="source_missing",
+            observed=state if isinstance(state, Mapping) else None,
+            events=tuple(events),
+        )
+    current = state.get("revision") if isinstance(state, Mapping) else None
+    if current != expected:
+        events[-1]["outcome"] = "conflict"
+        return WriteOutcome(
+            WRITE_PRECONDITION_CONFLICT,
+            error="source_revision_conflict",
+            observed=state if isinstance(state, Mapping) else None,
+            events=tuple(events),
+        )
+    events[-1]["outcome"] = "match"
+    return None
+
+
 def execute_governed_write(
     client: WriteClient, pa: Mapping[str, Any], *, now=time.time
 ) -> WriteOutcome:
@@ -337,7 +448,11 @@ def execute_governed_write(
     payload = bridge_payload(pa)
     key = pa["idempotency_key"]
     payload_hash = pa["payload_hash"]
-    events: list[dict] = [_create_event(now, "attempt 1")]
+    events: list[dict] = []
+    denied = _check_source_precondition(client, pa, events, now)
+    if denied is not None:
+        return denied
+    events.append(_create_event(now, "attempt 1"))
     try:
         return _observe_stamp(
             client,
@@ -378,7 +493,12 @@ def execute_governed_write(
         return found
     events[-1]["outcome"] = "empty"
 
-    # provably absent — safe retry under the same key
+    # provably absent — safe retry under the same key; re-check the
+    # source precondition first — the source may have drifted during
+    # the reconcile window
+    denied = _check_source_precondition(client, pa, events, now)
+    if denied is not None:
+        return denied
     events.append(_create_event(now, "attempt 2"))
     try:
         return _observe_stamp(
@@ -460,7 +580,12 @@ def record_write_outcome(run, outcome: WriteOutcome):
     if outcome.state in (WRITE_CREATED, WRITE_REPLAYED):
         pa["status"] = "executed"
         run._transition(TaskStatus.CANDIDATE_COMPLETE)
-    elif outcome.state in (WRITE_REJECTED, WRITE_MISMATCH, WRITE_DEFECT):
+    elif outcome.state in (
+        WRITE_REJECTED,
+        WRITE_MISMATCH,
+        WRITE_DEFECT,
+        WRITE_PRECONDITION_CONFLICT,
+    ):
         pa["status"] = "failed"
         run._transition(TaskStatus.FAILED)
     elif outcome.state == WRITE_UNKNOWN:

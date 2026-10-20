@@ -299,6 +299,169 @@ def test_verify_response_contract(client):
     assert any(a["ok"] is False for a in body["artifacts"])
 
 
+def test_verify_tolerates_tuple_deliverable_refs(client):
+    """Uploads are attacker-controlled — a list-shaped deliverable entry
+    ([id, sha, kind, uri] positional tuple, the recon storage shape)
+    used to crash POST /verify with 500. It must yield a verdict."""
+    wid = _sealed_recon_run(client)
+    r = client.get(f"/workruns/{wid}/evidence")
+    assert r.status_code == 200, r.text
+    ev = r.json()
+    # rewrite every deliverable entry to the positional-tuple shape
+    if ev.get("deliverables"):
+        ev["deliverables"] = [
+            ["x-id", "deadbeef" * 8, "kind"] for _ in ev["deliverables"]
+        ]
+    man = ev.get("manifest") or {}
+    man["deliverables"] = [
+        ["x-id", "deadbeef" * 8, "kind", "u"]
+        for _ in (man.get("deliverables") or [1])
+    ]
+    ev["manifest"] = man
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", json.dumps(ev))),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
+    # a verdict (or validation error) — never a 500 crash
+    assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code} {resp.text[:200]}"
+
+
+def test_verify_tolerates_malformed_checks(client):
+    """Non-dict check entries in an uploaded manifest must not crash
+    the canonical recompute — same class as the deliverable tuples."""
+    wid = _sealed_recon_run(client)
+    ev = client.get(f"/workruns/{wid}/evidence").json()
+    (ev.get("manifest") or {})["checks"] = ["not-a-dict", None, 42]
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", json.dumps(ev))),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
+    assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code} {resp.text[:200]}"
+
+
+def test_verify_tolerates_malformed_container_shapes(client):
+    """A malformed upload — missing deliverable_id keys, non-dict
+    manifest, null arrays — must yield a verdict or 400, never a 500."""
+    wid = _sealed_recon_run(client)
+    ev = client.get(f"/workruns/{wid}/evidence").json()
+    # dict entry missing deliverable_id — must be filtered, not KeyError
+    (ev.get("manifest") or {})["deliverables"] = [{"sha256": "x"}]
+    ev["deliverables"] = None
+    (ev.get("manifest") or {})["checks"] = None
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", json.dumps(ev))),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
+    assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code} {resp.text[:200]}"
+    # manifest as non-dict — man/man_pre coerce to {}
+    ev["manifest"] = 42
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", json.dumps(ev))),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
+    assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code} {resp.text[:200]}"
+    # truthy non-iterable array fields — `or []` alone doesn't guard 42
+    ev["manifest"] = {"deliverables": 42, "checks": 42}
+    ev["deliverables"] = 42
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", json.dumps(ev))),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
+    assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code} {resp.text[:200]}"
+    # unhashable deliverable_id (list/dict) — truthy but unhashable, used
+    # as dict key in loose_names/declared comprehensions
+    ev["deliverables"] = [{"deliverable_id": [1], "sha256": "x"}]
+    ev["manifest"] = {"deliverables": [{"deliverable_id": {"a": 1}}]}
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", json.dumps(ev))),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
+    assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code} {resp.text[:200]}"
+    # non-str manifest_hash/seal — _seal_ok must not crash
+    ev["manifest"] = {"manifest_hash": 42, "seal": {}}
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", json.dumps(ev))),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
+    assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code} {resp.text[:200]}"
+
+
+def test_verify_rejects_oversized_int_and_deep_nesting(client):
+    """json.loads raises raw ValueError on int tokens past the digit
+    limit (Python >=3.11) and RecursionError on deep nesting — both
+    must yield 400, not 500."""
+    big_int = b'{"x": 1' + b"0" * 5000 + b"}"
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", big_int)),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
+    assert resp.status_code in (400, 422), f"crashed: {resp.status_code}"
+    deep = b'{"manifest": {"checks": ' + b"[" * 980 + b"]" * 980 + b"}}"
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", deep)),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
+    # parses fine under the scanner's depth limit -> verdict path; only
+    # a 500 indicates an uncaught RecursionError
+    assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code}"
+
+
+def test_verify_deep_echoed_fields_do_not_500(client):
+    """Nested values in fields that survive to the response (manifest_hash
+    echo, deliverable name/sha) must not RecursionError during response
+    serialization — they are scalar-coerced."""
+    wid = _sealed_recon_run(client)
+    ev = client.get(f"/workruns/{wid}/evidence").json()
+    deep_val = json.loads("[" * 200 + "]" * 200)  # parses; deep if echoed
+    ev["manifest"]["manifest_hash"] = deep_val
+    ev["manifest"]["deliverables"] = [
+        {"deliverable_id": "d1", "sha256": deep_val, "name": deep_val}
+    ]
+    resp = client.post(
+        "/verify",
+        files=[
+            ("evidence_json", ("evidence.json", json.dumps(ev))),
+            ("files", ("seed.bin", b"x")),
+        ],
+    )
+    assert resp.status_code in (200, 400, 422), f"crashed: {resp.status_code}"
+    if resp.status_code == 200:
+        # pins the fix: container echoes must be scalar-coerced —
+        # reverting _echo_scalar surfaces the raw lists here
+        body = resp.json()
+        assert body["manifest_hash"] == "list"
+        arts = body["artifacts"]
+        assert arts and arts[0]["expected_sha256"] == "list"
+        assert arts[0]["name"] == "list"
+
+
 # -- GET /workruns/{id} counts + /outcome payload ----------------------------
 
 def _assert_counts(counts: dict) -> None:

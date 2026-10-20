@@ -25,8 +25,9 @@ import time
 import uuid
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
+from . import audit
 from .errors import (
     BudgetAdmissionStateError,
     BudgetCapMismatch,
@@ -222,6 +223,76 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_budget_admissions_key
     WHERE admission_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_budget_admissions_run
     ON budget_admissions(tenant_id, execution_run_id, status);
+-- R2-07 durable source-state events: append-only per-tenant log; `seq`
+-- is the replay cursor consumers resume from; the (tenant, event_id)
+-- uniqueness makes ingest idempotent (replay returns the stored row,
+-- a payload drift conflicts).
+CREATE TABLE IF NOT EXISTS source_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    native_id TEXT NOT NULL,
+    disposition TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    recorded_at REAL NOT NULL,
+    UNIQUE(tenant_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_source_events_tenant_seq
+    ON source_events(tenant_id, seq);
+CREATE INDEX IF NOT EXISTS idx_source_events_source
+    ON source_events(tenant_id, namespace, native_id, seq);
+-- R5-05 artifact release gate: one row per (tenant, artifact sha).
+-- Edit-invalidation is free — altered bytes are a different sha and
+-- therefore a different row; nothing needs tombstoning on content
+-- change. `checks_json` is append-evidence for the gate; the release
+-- itself binds policy_version + approver principal + check results.
+-- `released_*` columns are the IMMUTABLE release binding — policy
+-- columns are the CURRENT gate (mutable); the wire view never mixes
+-- the two. Retention of release rows is out of scope (owner gate).
+CREATE TABLE IF NOT EXISTS artifact_releases (
+    tenant_id TEXT NOT NULL,
+    artifact_sha TEXT NOT NULL,
+    status TEXT NOT NULL,
+    policy_version TEXT,
+    required_checks_json TEXT,
+    checks_json TEXT,
+    released_by TEXT,
+    released_at REAL,
+    released_policy_version TEXT,
+    released_checks_json TEXT,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (tenant_id, artifact_sha)
+);
+-- R5-06 audit lineage: append-only hash-chained transition log per
+-- tenant. `seq` is the chain position (gaps = missing segments);
+-- `prev_hash`/`event_hash` make row edits and re-linking detectable;
+-- `subject_digest` pins the evidence row the event attests so later
+-- tampering of the evidence stores cross-fails. Events carry refs,
+-- digests, versions and principals only — never prompts, intent text,
+-- source payloads or secrets. Retention never touches this table;
+-- `run_purged` events are how a retention act attests itself.
+CREATE TABLE IF NOT EXISTS audit_events (
+    tenant_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    event_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    subject_type TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    parent_id TEXT,
+    payload_json TEXT NOT NULL,
+    subject_digest TEXT,
+    prev_hash TEXT NOT NULL,
+    event_hash TEXT NOT NULL,
+    recorded_at REAL NOT NULL,
+    PRIMARY KEY (tenant_id, seq),
+    UNIQUE (tenant_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_audit_events_parent
+    ON audit_events(tenant_id, parent_id);
+CREATE INDEX IF NOT EXISTS idx_audit_events_subject
+    ON audit_events(tenant_id, subject_type, subject_id);
 """
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -276,6 +347,16 @@ def _checks_from_json(raw: str) -> tuple[StateCheck, ...]:
         )
         for row in json.loads(raw)
     )
+
+
+def _safe_json(raw: str) -> Any:
+    """Parse a stored JSON column; an unparseable value degrades to a
+    sentinel dict that can never recompute to a recorded hash —
+    corruption surfaces as a verification failure, not an exception."""
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        return {"_corrupt": True}
 
 
 def _receipt_to_json(receipt: ExecutionReceipt | None) -> str | None:
@@ -591,6 +672,24 @@ class SqliteStore:
             ).fetchone()
             if exists is not None:
                 return
+            self._append_audit(
+                run.task.tenant_id,
+                "run_verified",
+                "workrun",
+                run.workrun_id,
+                run.workrun_id,
+                {
+                    "status": run.status.value,
+                    "mode": run.task.mode.value,
+                    "outcome_type": run.task.outcome_type,
+                    "task_digest": audit.workrun_digest(
+                        _task_to_json(run.task)
+                    ),
+                },
+                subject_digest=audit.workrun_digest(
+                    _task_to_json(run.task)
+                ),
+            )
             ledger_rows = self._conn.execute(
                 "SELECT usd, tokens FROM ledger WHERE workrun_id=?",
                 (run.workrun_id,),
@@ -674,6 +773,14 @@ class SqliteStore:
                     (run.task.tenant_id, run.workrun_id),
                 ).fetchone()
                 return {"accepted_at": row[0], "replay": True}
+            self._append_audit(
+                run.task.tenant_id,
+                "outcome_accepted",
+                "workrun",
+                run.workrun_id,
+                run.workrun_id,
+                {"actor": actor, "via": via},
+            )
             return {"accepted_at": ts, "replay": False}
 
     def _save_run_rows(self, run: WorkRun) -> None:
@@ -682,6 +789,7 @@ class SqliteStore:
         # UPSERT (not REPLACE) so a re-save keeps the row's first-persist
         # time in created_at — REPLACE would delete+insert and lose it.
         now = time.time()
+        task_json = _task_to_json(run.task)
         self._conn.execute(
             "INSERT INTO workruns"
             " (workrun_id, tenant_id, task_json, status, receipt_json,"
@@ -697,7 +805,7 @@ class SqliteStore:
             (
                 run.workrun_id,
                 run.task.tenant_id,
-                _task_to_json(run.task),
+                task_json,
                 run.status.value,
                 _receipt_to_json(run.receipt),
                 _deliverables_to_json(run.deliverables),
@@ -724,6 +832,21 @@ class SqliteStore:
                 )
                 for a in run.attempts
             ],
+        )
+        # R5-06: every persisted run state is a chained audit fact
+        self._append_audit(
+            run.task.tenant_id,
+            "run_saved",
+            "workrun",
+            run.workrun_id,
+            run.workrun_id,
+            {
+                "status": run.status.value,
+                "mode": run.task.mode.value,
+                "outcome_type": run.task.outcome_type,
+                "task_digest": audit.workrun_digest(task_json),
+            },
+            subject_digest=audit.workrun_digest(task_json),
         )
 
     def load_run(self, workrun_id: str) -> WorkRun:
@@ -830,6 +953,8 @@ class SqliteStore:
         self,
         tenant_id: str,
         workrun_ids: list[str] | None = None,
+        actor: str | None = None,
+        known_outcome_types: set[str] | frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
         """A6-07 `workrun_status` list projection — ONE batched read.
 
@@ -838,11 +963,16 @@ class SqliteStore:
         `pending_decision` (a status='pending' decisions row exists —
         any kind), `last_event_at` (freshness bound: max of the workrun
         row's last write and any decision created_at/decided_at on the
-        run). `workrun_ids` scopes the projection to a caller's bound
-        set — still one query, never a per-row fetch.
+        run), and `result_class` (`personal_erp`, `non_erp`, or
+        `restricted`). The class is based only on persisted outcome_type
+        plus the active registry vocabulary. Malformed task JSON is
+        omitted because its actor binding cannot be established. Personal
+        ERP rows are limited to the matching owner/requester actor.
+        `workrun_ids` scopes the projection to a caller's bound id set —
+        still one query, never a per-row fetch.
         """
         sql = (
-            "SELECT w.workrun_id, w.status, w.updated_at,"
+            "SELECT w.workrun_id, w.status, w.updated_at, w.task_json,"
             " EXISTS(SELECT 1 FROM decisions p"
             "        WHERE p.workrun_id = w.workrun_id"
             "          AND p.status = 'pending'),"
@@ -865,18 +995,58 @@ class SqliteStore:
         sql += " ORDER BY w.updated_at"
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
-        return [
-            {
-                "workrun_id": wid,
-                "status": status,
-                "pending_decision": bool(pending),
-                # decision activity counts toward freshness: a decision
-                # posted/decided after the last workrun-row write is
-                # still kernel-side change the consumer should see
-                "last_event_at": max(updated_at, last_decision or 0.0),
-            }
-            for wid, status, updated_at, pending, last_decision in rows
-        ]
+        result = []
+        personal_types = {"erp_reads", "erp_write_po"}
+        for wid, status, updated_at, task_json, pending, last_decision in rows:
+            try:
+                task = json.loads(task_json)
+            except (TypeError, ValueError):
+                # Without valid persisted context the actor boundary cannot
+                # be established, so this status row is not disclosed.
+                continue
+            if not isinstance(task, dict):
+                continue
+            outcome_type = task.get("outcome_type")
+            context = task.get("context")
+            if not isinstance(context, dict):
+                context = {}
+
+            if isinstance(outcome_type, str) and outcome_type in personal_types:
+                if actor is None:
+                    continue
+                if outcome_type == "erp_reads":
+                    owner_matches = context.get("delegated_erp_owner") == actor
+                else:
+                    proposed_action = context.get("proposed_action")
+                    requester = (
+                        proposed_action.get("requester")
+                        if isinstance(proposed_action, dict)
+                        else None
+                    )
+                    owner_matches = requester == f"{actor}@tenant:{tenant_id}"
+                if not owner_matches:
+                    continue
+                result_class = "personal_erp"
+            elif (
+                isinstance(outcome_type, str)
+                and outcome_type in known_outcome_types
+            ):
+                result_class = "non_erp"
+            else:
+                # Missing and legacy/unknown types remain status-only.
+                # Consumers must restrict all result-bearing routes.
+                result_class = "restricted"
+
+            result.append(
+                {
+                    "workrun_id": wid,
+                    "status": status,
+                    "pending_decision": bool(pending),
+                    "last_event_at": max(updated_at, last_decision or 0.0),
+                    "result_class": result_class,
+                }
+            )
+        return result
 
     # --- Idempotency keys (POST /tasks dedupe) ---
 
@@ -1006,6 +1176,30 @@ class SqliteStore:
                 manifest.key_id,
             ),
         )
+        # R5-06: the seal is the readback receipt — attest it. Tenant
+        # resolves through the run row; a manifest without a run row
+        # (store-level orphan) is unreachable via the API and skipped.
+        trow = self._conn.execute(
+            "SELECT tenant_id FROM workruns WHERE workrun_id=?",
+            (manifest.workrun_id,),
+        ).fetchone()
+        if trow is not None:
+            self._append_audit(
+                trow[0],
+                "manifest_sealed",
+                "manifest",
+                manifest.workrun_id,
+                manifest.workrun_id,
+                {
+                    "workrun_id": manifest.workrun_id,
+                    "manifest_hash": manifest.manifest_hash,
+                    "key_id": manifest.key_id,
+                    "seal_present": manifest.seal is not None,
+                },
+                subject_digest=self._audit_subject_digest_for(
+                    "manifest", manifest.workrun_id, trow[0]
+                ),
+            )
 
     def load_manifest(self, workrun_id: str) -> VerificationManifest:
         with self._lock:
@@ -1150,11 +1344,31 @@ class SqliteStore:
         is settleable like `pending` — money actually spent must still
         be recorded — but never revive-eligible on its own; the revive
         path is admission_key replay in `admit_spend`."""
+        expiring = self._conn.execute(
+            "SELECT admission_id, tenant_id, execution_run_id"
+            " FROM budget_admissions"
+            " WHERE status='pending' AND expires_at<=?",
+            (now,),
+        ).fetchall()
+        if not expiring:
+            return
         self._conn.execute(
             "UPDATE budget_admissions SET status='expired'"
             " WHERE status='pending' AND expires_at<=?",
             (now,),
         )
+        for admission_id, tenant_id, execution_run_id in expiring:
+            self._append_audit(
+                tenant_id,
+                "admission_expired",
+                "budget_admission",
+                admission_id,
+                execution_run_id,
+                {"status": "expired"},
+                subject_digest=self._audit_subject_digest_for(
+                    "budget_admission", admission_id, tenant_id
+                ),
+            )
 
     def _budget_reserved_usd(
         self, tenant_id: str, execution_run_id: str, now: float
@@ -1434,6 +1648,22 @@ class SqliteStore:
                         admission_key,
                     ),
                 )
+            self._append_audit(
+                tenant_id,
+                "budget_admitted",
+                "budget_admission",
+                admission_id,
+                execution_run_id,
+                {
+                    "execution_run_id": execution_run_id,
+                    "status": "pending",
+                    "cap_usd": str(cap_usd),
+                    "reserve_usd": str(reserve_usd),
+                },
+                subject_digest=self._audit_subject_digest_for(
+                    "budget_admission", admission_id, tenant_id
+                ),
+            )
             return {
                 "replayed": False,
                 "admission_id": admission_id,
@@ -1524,6 +1754,17 @@ class SqliteStore:
                 " settled_usd=?, settled_tokens=? WHERE admission_id=?",
                 (str(usd), int(tokens), admission_id),
             )
+            self._append_audit(
+                tenant_id,
+                "admission_settled",
+                "budget_admission",
+                admission_id,
+                execution_run_id,
+                {"execution_run_id": execution_run_id, "status": "settled"},
+                subject_digest=self._audit_subject_digest_for(
+                    "budget_admission", admission_id, tenant_id
+                ),
+            )
             spent = self._budget_spent_usd(execution_run_id)
             return {
                 "replayed": False,
@@ -1583,6 +1824,22 @@ class SqliteStore:
                 " WHERE admission_id=?",
                 (admission_id,),
             )
+            row = self._conn.execute(
+                "SELECT tenant_id, execution_run_id"
+                " FROM budget_admissions WHERE admission_id=?",
+                (admission_id,),
+            ).fetchone()
+            self._append_audit(
+                row[0],
+                "admission_released",
+                "budget_admission",
+                admission_id,
+                row[1],
+                {"status": "released"},
+                subject_digest=self._audit_subject_digest_for(
+                    "budget_admission", admission_id, row[0]
+                ),
+            )
             return {"admission_id": admission_id, "released": True}
 
     # --- HumanDecision ---
@@ -1622,6 +1879,31 @@ class SqliteStore:
                     d.payload_hash,
                 ),
             )
+            # tenant derives from the run row (decisions carry no tenant
+            # column); an orphaned store-level write is unauditable and
+            # unreachable via the API — skip rather than fabricate
+            trow = self._conn.execute(
+                "SELECT tenant_id FROM workruns WHERE workrun_id=?",
+                (d.workrun_id,),
+            ).fetchone()
+            if trow is not None:
+                self._append_audit(
+                    trow[0],
+                    "decision_recorded",
+                    "decision",
+                    d.decision_id,
+                    d.workrun_id,
+                    {
+                        "workrun_id": d.workrun_id,
+                        "kind": d.kind,
+                        "status": d.status.value,
+                        "decided_by": d.decided_by,
+                        "payload_hash": d.payload_hash,
+                    },
+                    subject_digest=self._audit_subject_digest_for(
+                        "decision", d.decision_id, trow[0]
+                    ),
+                )
 
     def _row_to_decision(self, row: tuple[Any, ...]) -> HumanDecision:
         return HumanDecision(
@@ -2085,13 +2367,32 @@ class SqliteStore:
         privacy-compliant indefinite retention); see
         docs/ops/RETENTION_POLICY.md for the limitations."""
         with self._lock, self._conn:
+            tenant_row = self._conn.execute(
+                "SELECT tenant_id FROM workruns WHERE workrun_id=?",
+                (workrun_id,),
+            ).fetchone()
+            purged = []
             for table in (
                 "workruns", "attempts", "bundles",
                 "idempotency_keys", "acceptance_contracts",
             ):
-                self._conn.execute(
+                cur = self._conn.execute(
                     f"DELETE FROM {table} WHERE workrun_id=?",
                     (workrun_id,),
+                )
+                if cur.rowcount:
+                    purged.append(table)
+            # R5-06: the retention act attests itself — the purge event
+            # survives the rows it removed, so a missing run row is
+            # provably a policy act, not silent data loss
+            if tenant_row is not None:
+                self._append_audit(
+                    tenant_row[0],
+                    "run_purged",
+                    "workrun",
+                    workrun_id,
+                    workrun_id,
+                    {"purged_tables": purged},
                 )
 
     def stale_runs(self, cutoff_epoch: float) -> list[tuple[str, str]]:
@@ -2126,7 +2427,1049 @@ class SqliteStore:
                 (cutoff_epoch, *self._SWEEPABLE_STATUSES),
             ).fetchall()
 
-    # --- Schedules (P2a: nhịp kế toán định kỳ) ---
+    # --- Source events (R2-07 durable invalidation contract) ---
+    #
+    # Append-only per-tenant log. `seq` is the authoritative replay
+    # cursor: ingest order is the kernel's ordering guarantee (producers
+    # needing causal order publish serially). Rows are audit-spine —
+    # delete_run/sweeps never touch this table.
+
+    _SOURCE_EVENT_COLS = (
+        "seq, tenant_id, event_id, namespace, native_id, disposition,"
+        " payload_json, fingerprint, recorded_at"
+    )
+
+    @staticmethod
+    def _source_event_from_row(row: tuple[Any, ...]) -> dict[str, Any]:
+        return {
+            "seq": row[0],
+            "tenant_id": row[1],
+            "event_id": row[2],
+            "namespace": row[3],
+            "native_id": row[4],
+            "disposition": row[5],
+            "payload": json.loads(row[6]),
+            "recorded_at": row[8],
+        }
+
+    def record_source_event(
+        self,
+        event: Mapping[str, Any],
+        fingerprint: str,
+        recorded_at: float,
+    ) -> tuple[str, dict[str, Any]]:
+        """Idempotent ingest keyed on (tenant_id, event_id).
+
+        Returns ("recorded"|"replayed"|"conflict", row). A replayed
+        ingest returns the stored row unchanged; a fingerprint drift on
+        a claimed event_id returns "conflict" with the stored row and
+        writes nothing.
+        """
+        with self._lock, self._conn:
+            try:
+                cur = self._conn.execute(
+                    "INSERT INTO source_events"
+                    " (tenant_id, event_id, namespace, native_id,"
+                    " disposition, payload_json, fingerprint, recorded_at)"
+                    " VALUES (?,?,?,?,?,?,?,?)",
+                    (
+                        event["tenant_id"],
+                        event["event_id"],
+                        event["source"]["namespace"],
+                        event["source"]["native_id"],
+                        event["disposition"],
+                        json.dumps(event, ensure_ascii=False),
+                        fingerprint,
+                        recorded_at,
+                    ),
+                )
+                seq = cur.lastrowid
+            except sqlite3.IntegrityError:
+                row = self._conn.execute(
+                    f"SELECT {self._SOURCE_EVENT_COLS} FROM source_events"
+                    " WHERE tenant_id=? AND event_id=?",
+                    (event["tenant_id"], event["event_id"]),
+                ).fetchone()
+                stored = self._source_event_from_row(row)
+                outcome = "replayed" if row[7] == fingerprint else "conflict"
+                return outcome, stored
+            stored = self._source_event_from_row(
+                self._conn.execute(
+                    f"SELECT {self._SOURCE_EVENT_COLS} FROM source_events"
+                    " WHERE seq=?",
+                    (seq,),
+                ).fetchone()
+            )
+            self._append_audit(
+                event["tenant_id"],
+                "source_event_ingested",
+                "source_event",
+                event["event_id"],
+                None,
+                {
+                    "namespace": event["source"]["namespace"],
+                    "native_id": event["source"]["native_id"],
+                    "disposition": event["disposition"],
+                    "fingerprint": fingerprint,
+                },
+                subject_digest=audit.source_event_digest(fingerprint),
+            )
+            return "recorded", stored
+
+    def list_source_events(
+        self, tenant_id: str, since_seq: int, limit: int
+    ) -> list[dict[str, Any]]:
+        """Replay feed: tenant events with seq > since_seq, seq-ordered."""
+        with self._lock:
+            return [
+                self._source_event_from_row(r)
+                for r in self._conn.execute(
+                    f"SELECT {self._SOURCE_EVENT_COLS} FROM source_events"
+                    " WHERE tenant_id=? AND seq>?"
+                    " ORDER BY seq LIMIT ?",
+                    (tenant_id, since_seq, limit),
+                )
+            ]
+
+    # Tombstone semantics: a source's standing disposition is its newest
+    # DECISIVE event — deny_reuse / purge_content_retain_audit deny use,
+    # allow_reuse lifts. `hold` records a policy note but is inert: it
+    # never lifts a standing denial (denial ends only on an explicit
+    # allow_reuse, per the P retention contract).
+    _DECISIVE_DISPOSITIONS = (
+        "deny_reuse",
+        "purge_content_retain_audit",
+        "allow_reuse",
+    )
+
+    def latest_source_states(
+        self, tenant_id: str
+    ) -> list[dict[str, Any]]:
+        """Newest DECISIVE event per (namespace, native_id) — the
+        tombstone view a deny-use check consumes. `hold` events are
+        logged in the feed but do not alter the standing state."""
+        decisive = self._DECISIVE_DISPOSITIONS
+        with self._lock:
+            return [
+                self._source_event_from_row(r)
+                for r in self._conn.execute(
+                    f"SELECT {self._SOURCE_EVENT_COLS}"
+                    " FROM source_events e"
+                    " WHERE e.tenant_id=?"
+                    f" AND e.disposition IN"
+                    f" ({','.join('?' for _ in decisive)})"
+                    " AND NOT EXISTS ("
+                    "  SELECT 1 FROM source_events n"
+                    "  WHERE n.tenant_id=e.tenant_id"
+                    "  AND n.namespace=e.namespace"
+                    "  AND n.native_id=e.native_id"
+                    "  AND n.seq>e.seq"
+                    f"  AND n.disposition IN"
+                    f" ({','.join('?' for _ in decisive)}))",
+                    (tenant_id, *decisive, *decisive),
+                )
+            ]
+
+    def tenant_has_tombstones(self, tenant_id: str) -> bool:
+        """True when any source's latest decisive disposition denies."""
+        from .source_events import DENY_USE_DISPOSITIONS
+
+        marks = tuple(sorted(DENY_USE_DISPOSITIONS))
+        decisive = self._DECISIVE_DISPOSITIONS
+        with self._lock:
+            return (
+                self._conn.execute(
+                    "SELECT 1 FROM source_events e"
+                    " WHERE e.tenant_id=?"
+                    f" AND e.disposition IN"
+                    f" ({','.join('?' for _ in marks)})"
+                    " AND NOT EXISTS ("
+                    "  SELECT 1 FROM source_events n"
+                    "  WHERE n.tenant_id=e.tenant_id"
+                    "  AND n.namespace=e.namespace"
+                    "  AND n.native_id=e.native_id"
+                    "  AND n.seq>e.seq"
+                    f"  AND n.disposition IN"
+                    f" ({','.join('?' for _ in decisive)}))"
+                    " LIMIT 1",
+                    (tenant_id, *marks, *decisive),
+                ).fetchone()
+                is not None
+            )
+
+    def source_tombstone_hit(
+        self, tenant_id: str, namespace: str, native_id: str
+    ) -> dict[str, Any] | None:
+        """The newest DECISIVE event for (tenant, namespace, native_id),
+        or None — the deny-use lookup; a later `hold` does not hide a
+        standing denial."""
+        decisive = self._DECISIVE_DISPOSITIONS
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT {self._SOURCE_EVENT_COLS} FROM source_events"
+                " WHERE tenant_id=? AND namespace=? AND native_id=?"
+                f" AND disposition IN"
+                f" ({','.join('?' for _ in decisive)})"
+                " ORDER BY seq DESC LIMIT 1",
+                (tenant_id, namespace, native_id, *decisive),
+            ).fetchone()
+            return (
+                self._source_event_from_row(row) if row is not None else None
+            )
+
+    # --- Artifact release gate (R5-05) ---
+
+    _MAX_RELEASE_CHECKS = 200
+
+    _RELEASE_COLS = (
+        "tenant_id, artifact_sha, status, policy_version,"
+        " required_checks_json, checks_json, released_by,"
+        " released_at, released_policy_version,"
+        " released_checks_json, updated_at"
+    )
+
+    @staticmethod
+    def _release_from_row(row: tuple[Any, ...]) -> dict[str, Any]:
+        return {
+            "tenant_id": row[0],
+            "artifact_sha": row[1],
+            "status": row[2],
+            "policy_version": row[3],
+            "required_checks": json.loads(row[4] or "[]"),
+            "checks": json.loads(row[5] or "[]"),
+            "released_by": row[6],
+            "released_at": row[7],
+            "released_policy_version": row[8],
+            "released_checks": json.loads(row[9] or "[]"),
+            "updated_at": row[10],
+        }
+
+    def get_artifact_release(
+        self, tenant_id: str, artifact_sha: str
+    ) -> dict[str, Any] | None:
+        """The release row for (tenant, sha), or None — None means the
+        artifact has no gate at all (`status: none` at the wire)."""
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT {self._RELEASE_COLS} FROM artifact_releases"
+                " WHERE tenant_id=? AND artifact_sha=?",
+                (tenant_id, artifact_sha),
+            ).fetchone()
+            return self._release_from_row(row) if row else None
+
+    def declare_release_policy(
+        self,
+        tenant_id: str,
+        artifact_sha: str,
+        required_checks: list[str],
+        policy_version: str,
+        updated_at: float,
+    ) -> dict[str, Any] | str:
+        """(Re)declare the gate on a PENDING row: replaces policy,
+        clears prior check evidence. On a released row returns the
+        literal ``"released"`` — a released binding is sealed; a new
+        policy binds a new artifact revision (new sha), never this
+        row."""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT status FROM artifact_releases"
+                " WHERE tenant_id=? AND artifact_sha=?",
+                (tenant_id, artifact_sha),
+            ).fetchone()
+            # A released row is SEALED — a new policy on the same sha
+            # would create dead config the gate could never honor
+            # (checks can't be recorded, release is already stamped).
+            # Content-addressing doctrine: a new policy binds a new
+            # artifact revision, not this sha.
+            if row is not None and row[0] == "released":
+                return "released"
+            status = row[0] if row else "pending"
+            self._conn.execute(
+                "INSERT INTO artifact_releases"
+                " (tenant_id, artifact_sha, status, policy_version,"
+                "  required_checks_json, checks_json, released_by,"
+                "  released_at, released_policy_version,"
+                "  released_checks_json, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)"
+                " ON CONFLICT (tenant_id, artifact_sha) DO UPDATE SET"
+                "  policy_version=excluded.policy_version,"
+                "  required_checks_json=excluded.required_checks_json,"
+                "  checks_json='[]',"
+                "  updated_at=excluded.updated_at",
+                (
+                    tenant_id,
+                    artifact_sha,
+                    status if row else "pending",
+                    policy_version,
+                    json.dumps(required_checks),
+                    "[]",
+                    None,
+                    None,
+                    None,
+                    None,
+                    updated_at,
+                ),
+            )
+            # non-reentrant lock — fetch inline, do NOT call
+            # get_artifact_release here
+            out = self._conn.execute(
+                f"SELECT {self._RELEASE_COLS} FROM artifact_releases"
+                " WHERE tenant_id=? AND artifact_sha=?",
+                (tenant_id, artifact_sha),
+            ).fetchone()
+            self._append_audit(
+                tenant_id,
+                "release_policy_declared",
+                "artifact_release",
+                artifact_sha,
+                None,
+                {
+                    "policy_version": policy_version,
+                    "required_checks": list(required_checks),
+                },
+                subject_digest=self._audit_subject_digest_for(
+                    "artifact_release", artifact_sha, tenant_id
+                ),
+            )
+            return self._release_from_row(out)
+
+    def record_release_check(
+        self,
+        tenant_id: str,
+        artifact_sha: str,
+        record: dict[str, Any],
+        updated_at: float,
+    ) -> dict[str, Any] | str | None:
+        """Append one check result to the gate evidence. Returns the
+        row, `None` when the artifact has no declared policy (a check
+        without a gate is meaningless), ``"released"`` when the row is
+        already released (sealed binding — post-release writes are
+        rejected), or ``"checks_full"`` at the evidence cap."""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT status, checks_json FROM artifact_releases"
+                " WHERE tenant_id=? AND artifact_sha=?",
+                (tenant_id, artifact_sha),
+            ).fetchone()
+            if row is None:
+                return None
+            if row[0] == "released":
+                return "released"
+            checks = json.loads(row[1] or "[]")
+            if len(checks) >= self._MAX_RELEASE_CHECKS:
+                return "checks_full"
+            checks.append(dict(record))
+            self._conn.execute(
+                "UPDATE artifact_releases SET checks_json=?, updated_at=?"
+                " WHERE tenant_id=? AND artifact_sha=?",
+                (json.dumps(checks), updated_at, tenant_id, artifact_sha),
+            )
+            # non-reentrant lock — fetch inline
+            out = self._conn.execute(
+                f"SELECT {self._RELEASE_COLS} FROM artifact_releases"
+                " WHERE tenant_id=? AND artifact_sha=?",
+                (tenant_id, artifact_sha),
+            ).fetchone()
+            self._append_audit(
+                tenant_id,
+                "release_check_recorded",
+                "artifact_release",
+                artifact_sha,
+                None,
+                {
+                    "name": record["name"],
+                    "passed": bool(record["passed"]),
+                    "verifier": record["verifier"],
+                    "checks_count": len(checks),
+                },
+                subject_digest=self._audit_subject_digest_for(
+                    "artifact_release", artifact_sha, tenant_id
+                ),
+            )
+            return self._release_from_row(out)
+
+    def try_release(
+        self,
+        tenant_id: str,
+        artifact_sha: str,
+        released_by: str,
+        released_at: float,
+    ) -> tuple[str, dict[str, Any] | list[str] | None]:
+        """Atomic gate evaluate + stamp inside ONE lock scope — a late
+        failing check or concurrent re-declare cannot slip between the
+        read and the write (the get/unsatisfied/apply trio had a real
+        TOCTOU). Returns (outcome, payload):
+
+        - ``("absent", None)``   — no declared policy (fail-closed)
+        - ``("already", row)``   — sealed binding replayed; the
+          approver principal recorded is NEVER rewritten (idempotent
+          replay, no authority laundering)
+        - ``("missing", names)`` — required checks missing|failed
+        - ``("released", row)``  — stamped: immutable snapshot of
+          policy_version + checks captured into released_* columns so
+          a later re-declare cannot repoint the binding
+        """
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                f"SELECT {self._RELEASE_COLS} FROM artifact_releases"
+                " WHERE tenant_id=? AND artifact_sha=?",
+                (tenant_id, artifact_sha),
+            ).fetchone()
+            if row is None:
+                return "absent", None
+            cur = self._release_from_row(row)
+            if cur["status"] == "released":
+                return "already", cur
+            latest: dict[str, bool] = {}
+            for ck in cur["checks"]:
+                latest[ck["name"]] = bool(ck["passed"])
+            missing = [
+                n
+                for n in cur["required_checks"]
+                if not latest.get(n, False)
+            ]
+            if missing:
+                return "missing", missing
+            self._conn.execute(
+                "UPDATE artifact_releases SET status='released',"
+                " released_by=?, released_at=?,"
+                " released_policy_version=?, released_checks_json=?,"
+                " updated_at=?"
+                " WHERE tenant_id=? AND artifact_sha=?",
+                (
+                    released_by,
+                    released_at,
+                    cur["policy_version"],
+                    row[5],  # snapshot the check evidence at release
+                    released_at,
+                    tenant_id,
+                    artifact_sha,
+                ),
+            )
+            out = self._conn.execute(
+                f"SELECT {self._RELEASE_COLS} FROM artifact_releases"
+                " WHERE tenant_id=? AND artifact_sha=?",
+                (tenant_id, artifact_sha),
+            ).fetchone()
+            self._append_audit(
+                tenant_id,
+                "release_granted",
+                "artifact_release",
+                artifact_sha,
+                None,
+                {
+                    "released_by": released_by,
+                    "policy_version": cur["policy_version"],
+                    "checks_count": len(cur["checks"]),
+                },
+                subject_digest=self._audit_subject_digest_for(
+                    "artifact_release", artifact_sha, tenant_id
+                ),
+            )
+            return "released", self._release_from_row(out)
+
+    # --- Audit spine (R5-06) ---
+    #
+    # `_append_audit` is called INSIDE `with self._lock, self._conn`
+    # blocks: the event lands in the same transaction as the fact it
+    # attests — a crash commits both or neither, and the chain's seq
+    # allocation stays serialized under the store lock. The digest of
+    # the just-written evidence row is re-read inline (never a public
+    # helper — the lock is not reentrant).
+
+    _AUDIT_COLS = (
+        "tenant_id, seq, event_id, kind, subject_type, subject_id,"
+        " parent_id, payload_json, subject_digest, prev_hash,"
+        " event_hash, recorded_at"
+    )
+
+    @staticmethod
+    def _audit_event_view(row: tuple[Any, ...]) -> dict[str, Any]:
+        return {
+            "tenant_id": row[0],
+            "seq": row[1],
+            "event_id": row[2],
+            "kind": row[3],
+            "subject_type": row[4],
+            "subject_id": row[5],
+            "parent_id": row[6],
+            # an unparseable stored payload yields a sentinel that can
+            # never recompute to the recorded event_hash — corruption
+            # surfaces as altered_event, not a 500
+            "payload": _safe_json(row[7]),
+            "subject_digest": row[8],
+            "prev_hash": row[9],
+            "event_hash": row[10],
+            "recorded_at": row[11],
+        }
+
+    def _append_audit(
+        self,
+        tenant_id: str,
+        kind: str,
+        subject_type: str,
+        subject_id: str,
+        parent_id: str | None,
+        payload: Mapping[str, Any],
+        subject_digest: str | None = None,
+    ) -> None:
+        """Append one chained audit event. Caller MUST hold
+        `self._lock` + `self._conn`. Payload is allowlist-validated —
+        refs/digests/principals only."""
+        audit.check_payload(kind, payload)
+        row = self._conn.execute(
+            "SELECT seq, event_hash FROM audit_events"
+            " WHERE tenant_id=? ORDER BY seq DESC LIMIT 1",
+            (tenant_id,),
+        ).fetchone()
+        seq = (row[0] + 1) if row else 1
+        prev_hash = row[1] if row else audit.GENESIS
+        event_hash = audit.compute_event_hash(
+            tenant_id=tenant_id,
+            seq=seq,
+            kind=kind,
+            subject_type=subject_type,
+            subject_id=subject_id,
+            parent_id=parent_id,
+            payload=dict(payload),
+            prev_hash=prev_hash,
+        )
+        self._conn.execute(
+            "INSERT INTO audit_events"
+            " (tenant_id, seq, event_id, kind, subject_type,"
+            "  subject_id, parent_id, payload_json, subject_digest,"
+            "  prev_hash, event_hash, recorded_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                tenant_id,
+                seq,
+                uuid.uuid4().hex,
+                kind,
+                subject_type,
+                subject_id,
+                parent_id,
+                audit.canonical_json(dict(payload)),
+                subject_digest,
+                prev_hash,
+                event_hash,
+                time.time(),
+            ),
+        )
+
+    def _audit_subject_row(
+        self, subject_type: str, subject_id: str, tenant_id: str
+    ) -> dict[str, Any] | None:
+        """The live evidence row an audit event attests — raw column
+        names, for digest recomputation. Caller holds the lock."""
+        if subject_type == "workrun":
+            row = self._conn.execute(
+                "SELECT task_json FROM workruns WHERE workrun_id=?",
+                (subject_id,),
+            ).fetchone()
+            return (
+                {"task_json": row[0], "tenant_id": tenant_id}
+                if row
+                else None
+            )
+        if subject_type == "decision":
+            row = self._conn.execute(
+                "SELECT decision_id, workrun_id, prompt, options_json,"
+                " status, decided_by, answer, created_at, decided_at,"
+                " kind, decider_label, payload_hash"
+                " FROM decisions WHERE decision_id=?",
+                (subject_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                k: row[i]
+                for i, k in enumerate(
+                    (
+                        "decision_id", "workrun_id", "prompt",
+                        "options_json", "status", "decided_by", "answer",
+                        "created_at", "decided_at", "kind",
+                        "decider_label", "payload_hash",
+                    )
+                )
+            }
+        if subject_type == "manifest":
+            row = self._conn.execute(
+                "SELECT workrun_id, checks_json, manifest_hash, seal,"
+                " deliverables_json, key_id"
+                " FROM manifests WHERE workrun_id=?",
+                (subject_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                k: row[i]
+                for i, k in enumerate(
+                    (
+                        "workrun_id", "checks_json", "manifest_hash",
+                        "seal", "deliverables_json", "key_id",
+                    )
+                )
+            }
+        if subject_type == "artifact_release":
+            row = self._conn.execute(
+                f"SELECT {self._RELEASE_COLS} FROM artifact_releases"
+                " WHERE tenant_id=? AND artifact_sha=?",
+                (tenant_id, subject_id),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                k: row[i]
+                for i, k in enumerate(
+                    (
+                        "tenant_id", "artifact_sha", "status",
+                        "policy_version", "required_checks_json",
+                        "checks_json", "released_by", "released_at",
+                        "released_policy_version",
+                        "released_checks_json", "updated_at",
+                    )
+                )
+            }
+        if subject_type == "source_event":
+            row = self._conn.execute(
+                "SELECT fingerprint FROM source_events"
+                " WHERE tenant_id=? AND event_id=?",
+                (tenant_id, subject_id),
+            ).fetchone()
+            return {"fingerprint": row[0]} if row else None
+        if subject_type == "budget_admission":
+            row = self._conn.execute(
+                "SELECT admission_id, tenant_id, execution_run_id,"
+                " reserve_usd, status, created_at, expires_at,"
+                " settled_usd, settled_tokens, admission_key"
+                " FROM budget_admissions WHERE admission_id=?",
+                (subject_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                k: row[i]
+                for i, k in enumerate(
+                    (
+                        "admission_id", "tenant_id", "execution_run_id",
+                        "reserve_usd", "status", "created_at",
+                        "expires_at", "settled_usd", "settled_tokens",
+                        "admission_key",
+                    )
+                )
+            }
+        return None
+
+    def _audit_subject_digest(
+        self, subject_type: str, row: Mapping[str, Any]
+    ) -> str | None:
+        """Recompute the pinned digest for a live evidence row."""
+        if subject_type == "workrun":
+            return audit.workrun_digest(row["task_json"])
+        if subject_type == "decision":
+            return audit.decision_digest(row)
+        if subject_type == "manifest":
+            return audit.manifest_digest(row)
+        if subject_type == "artifact_release":
+            return audit.artifact_release_digest(row)
+        if subject_type == "source_event":
+            return audit.source_event_digest(row["fingerprint"])
+        if subject_type == "budget_admission":
+            return audit.admission_digest(row)
+        return None
+
+    def _audit_subject_digest_for(
+        self, subject_type: str, subject_id: str, tenant_id: str
+    ) -> str | None:
+        """Digest of the just-written evidence row — re-read inline so
+        the recorded digest always commits the stored bytes."""
+        row = self._audit_subject_row(subject_type, subject_id, tenant_id)
+        if row is None:
+            return None
+        return self._audit_subject_digest(subject_type, row)
+
+    def audit_feed(
+        self, tenant_id: str, since_seq: int = 0, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        """Chain rows with seq > since_seq in order — the replayable
+        audit feed (refs/digests only)."""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT {self._AUDIT_COLS} FROM audit_events"
+                " WHERE tenant_id=? AND seq>? ORDER BY seq LIMIT ?",
+                (tenant_id, since_seq, limit),
+            ).fetchall()
+        return [self._audit_event_view(r) for r in rows]
+
+    def audit_events_for_run(
+        self, tenant_id: str, workrun_id: str
+    ) -> list[dict[str, Any]]:
+        """Every event on or under a workrun — the trace's audit
+        segment."""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT {self._AUDIT_COLS} FROM audit_events"
+                " WHERE tenant_id=? AND (parent_id=? OR"
+                " (subject_type='workrun' AND subject_id=?))"
+                " ORDER BY seq",
+                (tenant_id, workrun_id, workrun_id),
+            ).fetchall()
+        return [self._audit_event_view(r) for r in rows]
+
+    def audit_head(self, tenant_id: str) -> dict[str, Any] | None:
+        """The current chain tip — the value an operator anchors
+        out-of-band for truncation detection."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT seq, event_hash FROM audit_events"
+                " WHERE tenant_id=? ORDER BY seq DESC LIMIT 1",
+                (tenant_id,),
+            ).fetchone()
+        return (
+            {"seq": row[0], "event_hash": row[1]}
+            if row is not None
+            else None
+        )
+
+    def audit_verify(
+        self, tenant_id: str, since_seq: int = 0, limit: int = 1000
+    ) -> dict[str, Any]:
+        """Integrity check over the chain window and its evidence
+        subjects — see ewcp.kernel.audit for the threat model."""
+        # one lock scope for the whole check: the chain window AND the
+        # evidence rows it cross-verifies must be one snapshot — a
+        # commit landing between two acquisitions would read a live row
+        # newer than the window's newest attestation and report a
+        # spurious altered_subject/unattested_removal
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT {self._AUDIT_COLS} FROM audit_events"
+                " WHERE tenant_id=? AND seq>? ORDER BY seq LIMIT ?",
+                (tenant_id, since_seq, limit + 1),
+            ).fetchall()
+            truncated = len(rows) > limit
+            events = [
+                self._audit_event_view(r) for r in rows[:limit]
+            ]
+            anchored = since_seq <= 0
+            failures: list[dict[str, Any]] = []
+            if not anchored and events:
+                # a mid-chain window still anchors: the first row's
+                # prev_hash must match the stored predecessor's hash
+                pred = self._conn.execute(
+                    "SELECT event_hash FROM audit_events"
+                    " WHERE tenant_id=? AND seq=?",
+                    (tenant_id, events[0]["seq"] - 1),
+                ).fetchone()
+                if pred is None:
+                    failures.append(
+                        {
+                            "kind": "missing_segment",
+                            "seq": events[0]["seq"] - 1,
+                            "detail": "the window's predecessor row is "
+                            "absent — the chain segment was cut",
+                        }
+                    )
+                elif pred[0] != events[0]["prev_hash"]:
+                    failures.append(
+                        {
+                            "kind": "broken_chain",
+                            "seq": events[0]["seq"],
+                            "detail": "window's first row does not link "
+                            "to its stored predecessor",
+                        }
+                    )
+            report = audit.verify_chain(
+                events,
+                subject_lookup=lambda stype, sid: self._audit_subject_row(
+                    stype, sid, tenant_id
+                ),
+                subject_digest_of=self._audit_subject_digest,
+                anchored=anchored,
+            )
+        report["failures"] = failures + report["failures"]
+        report["ok"] = not report["failures"]
+        report["truncated"] = truncated
+        report["head"] = self.audit_head(tenant_id)
+        return report
+
+    def audit_trace(
+        self, tenant_id: str, workrun_id: str
+    ) -> dict[str, Any] | None:
+        """Lineage trace parent→op→decision→effect→revision→readback.
+
+        Assembled from the live evidence stores plus the run's audit
+        events; segments whose content rows were purged read `purged`
+        with the attesting event refs instead of fabricated content.
+        Returns None when neither a run row nor any audit event names
+        the workrun (not-found, never cross-tenant)."""
+        with self._lock:
+            # tenant-scoped — a cross-tenant workrun_id resolves to
+            # not-found, never to another tenant's lineage
+            run_row = self._conn.execute(
+                "SELECT task_json, status, receipt_json,"
+                " deliverables_json, created_at FROM workruns"
+                " WHERE workrun_id=? AND tenant_id=?",
+                (workrun_id, tenant_id),
+            ).fetchone()
+            attempt_rows = list(
+                self._conn.execute(
+                    "SELECT attempt_id, seq, status, deliverables_json,"
+                    " receipt_json FROM attempts WHERE workrun_id=?"
+                    " ORDER BY seq",
+                    (workrun_id,),
+                )
+            )
+            decision_rows = list(
+                self._conn.execute(
+                    "SELECT decision_id, kind, status, decided_by,"
+                    " payload_hash, created_at, decided_at"
+                    " FROM decisions WHERE workrun_id=?"
+                    " ORDER BY created_at",
+                    (workrun_id,),
+                )
+            )
+            manifest_row = self._conn.execute(
+                "SELECT manifest_hash, key_id, seal,"
+                " deliverables_json FROM manifests WHERE workrun_id=?",
+                (workrun_id,),
+            ).fetchone()
+            admission_rows = list(
+                self._conn.execute(
+                    "SELECT admission_id, status, reserve_usd,"
+                    " settled_usd, created_at, expires_at"
+                    " FROM budget_admissions"
+                    " WHERE tenant_id=? AND execution_run_id=?",
+                    (tenant_id, workrun_id),
+                )
+            )
+            # workrun-scoped events only — an artifact/release subject
+            # sharing the id must not fabricate a run trace
+            ev_rows = self._conn.execute(
+                f"SELECT {self._AUDIT_COLS} FROM audit_events"
+                " WHERE tenant_id=? AND (parent_id=? OR"
+                " (subject_type='workrun' AND subject_id=?))"
+                " ORDER BY seq",
+                (tenant_id, workrun_id, workrun_id),
+            ).fetchall()
+        if run_row is None and not ev_rows:
+            return None
+        events = [self._audit_event_view(r) for r in ev_rows]
+        purged = run_row is None
+
+        task_digest = None
+        outcome_type = None
+        pa_refs = None
+        pa_dispatched = False
+        if run_row is not None:
+            task = json.loads(run_row[0])
+            task_digest = audit.workrun_digest(run_row[0])
+            outcome_type = task.get("outcome_type")
+            pa = (task.get("context") or {}).get("proposed_action")
+            if isinstance(pa, dict):
+                # the governed write's dispatch result is bound into
+                # the proposal context (`write`), not the run receipt
+                pa_dispatched = pa.get("write") is not None
+                refs = pa.get("source_refs") or {}
+                if refs.get("source_doc_ids"):
+                    pa_refs = {
+                        "namespace": refs.get("source_namespace"),
+                        "doc_ids": list(refs["source_doc_ids"]),
+                    }
+        else:
+            # Retention removes the task row but keeps the audit spine.
+            # Preserve only the outcome classification needed by API
+            # access guards; do not reconstruct or expose task content.
+            for event in reversed(events):
+                payload = event.get("payload")
+                if (
+                    event.get("kind") == "run_saved"
+                    and isinstance(payload, dict)
+                ):
+                    outcome_type = payload.get("outcome_type")
+                    if outcome_type is not None:
+                        break
+
+        deliverables: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+
+        def _deliv(d):
+            """Deliverable refs are stored in two shapes: dicts
+            ({deliverable_id, name, sha256}) — and positional tuples
+            [deliverable_id, sha256, kind, uri] written by the recon
+            pipeline. Normalize both to the dict view."""
+            if isinstance(d, dict):
+                return d
+            if isinstance(d, (list, tuple)) and len(d) >= 2:
+                return {
+                    "deliverable_id": d[0],
+                    "sha256": d[1],
+                    "name": d[2] if len(d) > 2 else None,
+                }
+            return {"deliverable_id": None, "sha256": None, "name": None}
+
+        for did, seq, astatus, djson, _rcpt in attempt_rows:
+            for raw in json.loads(djson or "[]") or []:
+                d = _deliv(raw)
+                sha = d.get("sha256")
+                key = (d.get("deliverable_id") or "", sha or "")
+                if key in seen:
+                    continue
+                seen.add(key)
+                deliverables.append(
+                    {
+                        "deliverable_id": d.get("deliverable_id"),
+                        "name": d.get("name"),
+                        "sha256": sha,
+                        "attempt_seq": seq,
+                        "attempt_status": astatus,
+                    }
+                )
+        for raw in json.loads(run_row[3] or "[]") if run_row else []:
+            d = _deliv(raw)
+            sha = d.get("sha256")
+            key = (d.get("deliverable_id") or "", sha or "")
+            if key in seen:
+                continue
+            seen.add(key)
+            deliverables.append(
+                {
+                    "deliverable_id": d.get("deliverable_id"),
+                    "name": d.get("name"),
+                    "sha256": sha,
+                }
+            )
+
+        releases = []
+        for d in deliverables:
+            sha = d.get("sha256")
+            if not sha:
+                continue
+            rel = self.get_artifact_release(tenant_id, sha)
+            if rel is not None:
+                releases.append(
+                    {
+                        "artifact_sha": sha,
+                        "status": rel["status"],
+                        "policy_version": rel["policy_version"],
+                        "released_by": rel.get("released_by"),
+                        "released_at": rel.get("released_at"),
+                    }
+                )
+
+        revocations = []
+        if pa_refs is not None and pa_refs["namespace"]:
+            from .source_events import DENY_USE_DISPOSITIONS
+
+            for nid in pa_refs["doc_ids"]:
+                hit = self.source_tombstone_hit(
+                    tenant_id, pa_refs["namespace"], nid
+                )
+                if hit is not None and hit["disposition"] in (
+                    DENY_USE_DISPOSITIONS
+                ):
+                    revocations.append(
+                        {
+                            "namespace": pa_refs["namespace"],
+                            "native_id": nid,
+                            "disposition": hit["disposition"],
+                            "event_id": hit["event_id"],
+                        }
+                    )
+
+        receipt_present = (
+            bool(run_row and run_row[2])
+            or pa_dispatched
+            or any(r[4] for r in attempt_rows)
+        )
+        segments = {
+            "parent": {
+                "workrun_id": workrun_id,
+                "outcome_type": outcome_type,
+                "status": None if purged else run_row[1],
+                "task_digest": task_digest,
+                "purged": purged,
+            },
+            "logical_op": [
+                {
+                    "attempt_id": aid,
+                    "seq": seq,
+                    "status": astatus,
+                }
+                for aid, seq, astatus, _d, _r in attempt_rows
+            ]
+            if attempt_rows
+            else (
+                [] if purged else [{"status": run_row[1]}]
+            ),
+            "decision": [
+                {
+                    "decision_id": did,
+                    "kind": kind,
+                    "status": dstatus,
+                    "decided_by": by,
+                    "payload_hash": ph,
+                    "created_at": cat,
+                    "decided_at": dat,
+                }
+                for did, kind, dstatus, by, ph, cat, dat in decision_rows
+            ]
+            + [
+                {
+                    "admission_id": aid,
+                    "kind": "budget_admission",
+                    "status": astatus,
+                    "reserve_usd": res,
+                    "settled_usd": susd,
+                    "created_at": cat,
+                    "expires_at": eat,
+                }
+                for aid, astatus, res, susd, cat, eat in admission_rows
+            ],
+            "effect": {
+                "proposed_action": pa_refs is not None,
+                "dispatch_receipt": receipt_present,
+                "releases": releases,
+            },
+            "output_revision": deliverables,
+            "readback": (
+                {
+                    "manifest_hash": manifest_row[0],
+                    "key_id": manifest_row[1],
+                    "seal_present": manifest_row[2] is not None,
+                }
+                if manifest_row
+                else None
+            ),
+            "audit": {
+                "events": [
+                    {
+                        "seq": e["seq"],
+                        "kind": e["kind"],
+                        "subject_type": e["subject_type"],
+                        "subject_id": e["subject_id"],
+                        "event_hash": e["event_hash"],
+                    }
+                    for e in events
+                ],
+            },
+        }
+        gaps = []
+        if purged:
+            gaps.append("content_rows_purged")
+        if manifest_row is None:
+            gaps.append("readback")
+        if not decision_rows and not admission_rows:
+            gaps.append("decision")
+        return {
+            "workrun_id": workrun_id,
+            "tenant_id": tenant_id,
+            "purged": purged,
+            "segments": segments,
+            "revocations": revocations,
+            "gaps": gaps,
+            "complete": not gaps,
+        }
     #
     # A Schedule fires one governed TaskRequest when its cron is due —
     # the row records the bound context + last fire so a restart never

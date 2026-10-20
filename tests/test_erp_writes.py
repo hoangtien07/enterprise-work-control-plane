@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from ewcp.api.app import create_app
 from ewcp.kernel.errors import KernelError
 from ewcp.kernel.outcome import CheckContext, OutcomeRegistry
+from ewcp.kernel.persistence import SqliteStore
 from ewcp.kernel.write_dispatch import (
     BridgeTimeout,
     WriteBridgeError,
@@ -31,7 +32,12 @@ from ewcp.outcomes.erp_writes.client import (
 from ewcp.outcomes.erp_writes.spec import SPEC, build_checks
 
 KEYS = {"key-a": "tenant-a"}
-H_A = {"X-Ewcp-Api-Key": "key-a", "X-Ewcp-Actor": "user:req"}
+H_A = {
+    "X-Ewcp-Api-Key": "key-a",
+    "X-Ewcp-Actor": "user:req",
+    "X-Ewcp-Delegated-Erp-Token": "synthetic-jane-token",
+    "X-Ewcp-Delegated-Erp-Subject": "jane@example.test",
+}
 APP_H = {"X-Ewcp-Actor": "user:app"}
 
 IDEM = "po-req-0001"
@@ -171,6 +177,15 @@ def test_create_posts_bound_payload_and_returns_read_back():
          "proposal_expired"),
         (_err("DefectAlarm", "draft_violation: docstatus 1", 500),
          "draft_violation"),
+        # R5-04 bridge precondition rejections (erp-r5-04 write-point
+        # check) map to their own codes, never collapse to
+        # upstream_error
+        (_err("SourcePreconditionConflict",
+              "source_revision_conflict: drifted", 409),
+         "source_revision_conflict"),
+        (_err("SourcePreconditionConflict",
+              "source_missing: bound source gone", 409),
+         "source_missing"),
         # untyped EWCPBridgeError — code recovered from message prefix
         (_err("EWCPBridgeError", "proposal_hash_mismatch: bound h",
               400), "proposal_hash_mismatch"),
@@ -301,6 +316,7 @@ def test_pack_registered_when_allowlisted(tmp_path, monkeypatch):
         work_dir=tmp_path / "w",
         tenant_keys=dict(KEYS),
         external_write_allowlist={"erp_write_po"},
+        mandate_resolver=_mandate_resolver,
     )
     r = TestClient(app).post(
         "/outcomes/erp_write_po/run",
@@ -347,6 +363,8 @@ class _Stub:
 
 def _wire_pa(**over):
     pa = _wire()
+    pa["version"] = "2"
+    pa["mandate"] = {"id": "mandate-test-01", "version": "7"}
     pa.pop("decision")
     pa.pop("payload_hash")
     pa["expires_at"] = 1893456000
@@ -357,6 +375,25 @@ def _wire_pa(**over):
     }
     pa.update(over)
     return pa
+
+
+def _mandate_resolver(tenant, mandate_id, version):
+    if (tenant, mandate_id, version) != (
+        "tenant-a", "mandate-test-01", "7"
+    ):
+        return None
+    return {
+        "tenant_id": "tenant-a",
+        "subject": "user:req@tenant:tenant-a",
+        "action_types": ["erp.draft_po"],
+        "capability_ids": ["pack:erp_write_po"],
+        "companies": ["EWCP Dev Company A"],
+        "suppliers": ["EWCP Dev Supplier A1"],
+        "not_before": 0,
+        "expires_at": 2_000_000_000,
+        "revoked_at": None,
+        "brief_revision": None,
+    }
 
 
 def test_governed_write_e2e_stubbed_transport(tmp_path, monkeypatch):
@@ -373,6 +410,7 @@ def test_governed_write_e2e_stubbed_transport(tmp_path, monkeypatch):
         work_dir=tmp_path / "w",
         tenant_keys=dict(KEYS),
         external_write_allowlist={"erp_write_po"},
+        mandate_resolver=_mandate_resolver,
     )
     c = TestClient(app)
     r = c.post(
@@ -406,30 +444,37 @@ def test_governed_write_e2e_stubbed_transport(tmp_path, monkeypatch):
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["status"] == "verified"
-    man = c.get(
-        f"/workruns/{wid}/manifest", headers=H_A
-    ).json()
-    assert man["manifest_hash"] == body["manifest_hash"]
-    names = {ch["name"] for ch in man["checks"]}
+    # A completed personal write cannot be read back through a tenant key
+    # without a current Frappe resolver. The sealed data remains available
+    # to the test harness for validating the write's internal evidence.
+    assert c.get(f"/workruns/{wid}/manifest", headers=H_A).status_code == 403
+    run_view = c.get(f"/workruns/{wid}", headers=H_A)
+    assert run_view.status_code == 200
+    assert run_view.json()["proposed_action"] == {
+        "status": "executed",
+        "result_redacted": True,
+    }
+    assert "PUR-ORD-2026-00001" not in run_view.text
+    manifest = SqliteStore(tmp_path / "s" / "runs.db").load_manifest(wid)
+    assert manifest.manifest_hash == body["manifest_hash"]
+    names = {check.name for check in manifest.checks}
     assert {
         "write_reconciled",
         "approval_binding",
         "evidence_join",
         "human_approval",
     } <= names
-    assert all(
-        ch["result"] == "pass" for ch in man["checks"]
-    )
+    assert all(check.result.value == "pass" for check in manifest.checks)
     # the sealed join reports the ERP-OBSERVED anchors (read-back row),
     # never the expected/proposal values as a stand-in
     ej = next(
-        json.loads(ch["detail"])
-        for ch in man["checks"]
-        if ch["name"] == "evidence_join"
+        json.loads(check.detail)
+        for check in manifest.checks
+        if check.name == "evidence_join"
     )
-    run_pa = c.get(f"/workruns/{wid}", headers=H_A).json()[
-        "proposed_action"
-    ]
+    run_pa = SqliteStore(tmp_path / "s" / "runs.db").load_run(
+        wid
+    ).task.context["proposed_action"]
     assert ej["docstatus"] == 0
     assert ej["ewcp_payload_hash"] == run_pa["payload_hash"]
     assert ej["ewcp_idempotency_key"] == run_pa["idempotency_key"]
@@ -437,7 +482,7 @@ def test_governed_write_e2e_stubbed_transport(tmp_path, monkeypatch):
     # W3 — the observed row's stamp equals the kernel-stamped
     # source_refs.workrun_id, i.e. this run's own id
     assert ej["ewcp_workrun_id"] == ej["workrun_id"] == wid
-    assert run_pa["payload"]["source_refs"]["workrun_id"] == wid
+    assert run_pa["source_refs"]["workrun_id"] == wid
 
 
 def test_seal_refuses_unreconciled_write(tmp_path, monkeypatch):
@@ -459,6 +504,7 @@ def test_seal_refuses_unreconciled_write(tmp_path, monkeypatch):
         work_dir=tmp_path / "w",
         tenant_keys=dict(KEYS),
         external_write_allowlist={"erp_write_po"},
+        mandate_resolver=_mandate_resolver,
     )
     c = TestClient(app)
     wid = c.post(
@@ -520,6 +566,7 @@ def test_readback_missing_hash_fails_run_no_seal(tmp_path, monkeypatch):
         work_dir=tmp_path / "w",
         tenant_keys=dict(KEYS),
         external_write_allowlist={"erp_write_po"},
+        mandate_resolver=_mandate_resolver,
     )
     c = TestClient(app)
     wid = c.post(

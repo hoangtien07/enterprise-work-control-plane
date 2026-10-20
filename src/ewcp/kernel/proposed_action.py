@@ -44,7 +44,8 @@ from .models import (
     WorkRun,
 )
 
-PROPOSED_ACTION_VERSION = "1"
+PROPOSED_ACTION_VERSION = "2"
+SUPPORTED_PROPOSED_ACTION_VERSIONS = frozenset({"1", "2"})
 # plan §12 Q2 demo default — the founder may override per deployment;
 # `expires_at` in the payload always wins when supplied
 PROPOSED_ACTION_TTL_S = 24 * 3600
@@ -76,13 +77,24 @@ PAYLOAD_FIELDS = (
     "permission_policy",
     "idempotency_key",
     "expires_at",
+    # Version 2 binds the trusted mandate reference and the brief revision
+    # (when relevant) into the same approval digest as the action payload.
+    "mandate",
+    "brief_revision",
 )
 
 _ITEM_FIELDS = frozenset(
     {"item_code", "qty", "uom", "rate", "schedule_date", "warehouse"}
 )
 _SOURCE_REF_FIELDS = frozenset(
-    {"workrun_id", "invocation_id", "execution_run_id", "source_doc_ids"}
+    {
+        "workrun_id",
+        "invocation_id",
+        "execution_run_id",
+        "source_doc_ids",
+        "source_namespace",
+        "source_revision",
+    }
 )
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")  # ISO 4217 alpha-3
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -155,7 +167,10 @@ def _nonempty_str(value: Any, field: str) -> str:
         raise ProposalError(
             "schema_invalid", f"{field} must be a non-empty string"
         )
-    return value
+    # Store the canonical stripped form — source identity fields are
+    # matched exactly at the bridge/precondition boundary, so padding
+    # must not create a silently-missed lookup.
+    return value.strip()
 
 
 def _validate_items(raw: Any) -> list[dict]:
@@ -218,19 +233,42 @@ def _validate_source_refs(raw: Any) -> dict:
             f"source_refs carries undeclared fields: {sorted(extra)}",
         )
     out: dict[str, Any] = {}
-    for k in ("workrun_id", "invocation_id", "execution_run_id"):
-        if raw.get(k) is not None:
+    # explicit null on a declared key is rejected, never silently skipped
+    for k in (
+        "workrun_id",
+        "invocation_id",
+        "execution_run_id",
+        "source_namespace",
+        "source_revision",
+    ):
+        if k in raw:
             out[k] = _nonempty_str(raw[k], f"source_refs.{k}")
-    ids = raw.get("source_doc_ids")
-    if ids is not None:
-        if not isinstance(ids, list) or not all(
-            isinstance(s, str) for s in ids
+    if "source_doc_ids" in raw:
+        ids = raw["source_doc_ids"]
+        if (
+            not isinstance(ids, list)
+            or not ids
+            or len(ids) > 100
+            or not all(
+                isinstance(s, str) and s.strip() for s in ids
+            )
         ):
             raise ProposalError(
                 "schema_invalid",
-                "source_refs.source_doc_ids must be a string array",
+                "source_refs.source_doc_ids must be a non-empty string "
+                "array of at most 100 entries",
             )
-        out["source_doc_ids"] = list(ids)
+        out["source_doc_ids"] = [s.strip() for s in ids]
+    # a declared revision is meaningless without the identity it
+    # binds — require the full (namespace + doc ids) tuple
+    if "source_revision" in out and (
+        "source_namespace" not in out or not out.get("source_doc_ids")
+    ):
+        raise ProposalError(
+            "schema_invalid",
+            "source_refs.source_revision requires source_namespace "
+            "and source_doc_ids",
+        )
     return out
 
 
@@ -297,13 +335,13 @@ def validate_proposed_action(
             "schema_invalid", "proposed_action must be a JSON object"
         )
     version = raw.get("version")
-    if version != PROPOSED_ACTION_VERSION:
+    if version not in SUPPORTED_PROPOSED_ACTION_VERSIONS:
         raise ProposalError(
             "unsupported_version",
             f"proposed_action.version {version!r} unsupported "
-            f"(this kernel speaks {PROPOSED_ACTION_VERSION!r})",
+            f"(supported: {sorted(SUPPORTED_PROPOSED_ACTION_VERSIONS)!r})",
             status=409,
-            supported=[PROPOSED_ACTION_VERSION],
+            supported=sorted(SUPPORTED_PROPOSED_ACTION_VERSIONS),
         )
     action_type = raw.get("action_type")
     if action_type not in WRITE_ACTION_TYPES:
@@ -409,6 +447,23 @@ def validate_proposed_action(
         "idempotency_key": idem,
         "expires_at": expires_at,
     }
+    if version == "2":
+        mandate = raw.get("mandate")
+        if not isinstance(mandate, Mapping) or set(mandate) != {"id", "version"}:
+            raise ProposalError(
+                "schema_invalid", "version 2 requires mandate {id, version}"
+            )
+        for field in ("id", "version"):
+            if not isinstance(mandate.get(field), str) or not mandate[field].strip():
+                raise ProposalError(
+                    "schema_invalid", f"mandate.{field} must be a non-empty string"
+                )
+        pa["mandate"] = {"id": mandate["id"], "version": mandate["version"]}
+        brief_revision = raw.get("brief_revision")
+        if brief_revision is not None:
+            pa["brief_revision"] = _nonempty_str(
+                brief_revision, "brief_revision"
+            )
     pa["payload_hash"] = payload_hash_of(canonical_payload(pa))
     pa["status"] = "proposed"
     pa["proposed_at"] = now
