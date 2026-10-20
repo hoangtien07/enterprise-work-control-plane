@@ -31,6 +31,13 @@ H_A = {"X-Ewcp-Api-Key": "key-a"}
 H_B = {"X-Ewcp-Api-Key": "key-b"}
 REQ = {"X-Ewcp-Actor": "user:req"}
 APP = {"X-Ewcp-Actor": "user:app"}
+# R2-10: erp_write_po execute requires the requester's server-bound
+# delegated Frappe identity — synthetic here because the stub bridge
+# never reaches Frappe
+DELEGATED = {
+    "X-Ewcp-Delegated-Erp-Token": "synthetic-jane-token",
+    "X-Ewcp-Delegated-Erp-Subject": "jane@example.test",
+}
 
 SHA = "a" * 64
 
@@ -144,7 +151,9 @@ def _propose(c, pa=None):
 
 
 def _approve_and_execute(c, wid):
-    run = c.get(f"/workruns/{wid}", headers=H_A).json()
+    # R2-10 owner binding: the run status view and the write dispatch
+    # are bound to the requester recorded in proposed_action
+    run = c.get(f"/workruns/{wid}", headers={**H_A, **REQ}).json()
     did = next(
         d["decision_id"]
         for d in run["pending_questions"]
@@ -156,7 +165,10 @@ def _approve_and_execute(c, wid):
         headers={**H_A, **APP},
     )
     assert r.status_code == 200, r.text
-    r = c.post(f"/workruns/{wid}/execute", headers=H_A)
+    r = c.post(
+        f"/workruns/{wid}/execute",
+        headers={**H_A, **REQ, **DELEGATED},
+    )
     assert r.status_code == 200, r.text
     return r
 
@@ -179,9 +191,20 @@ def test_trace_full_lineage_governed_write(env):
     wid = _propose(c).json()["workrun_id"]
     _approve_and_execute(c, wid)
 
-    tr = c.get(f"/audit/trace/{wid}", headers=H_A)
-    assert tr.status_code == 200, tr.text
-    body = tr.json()
+    # R2-10: the audit trace is a result route for personal ERP runs —
+    # the API hides it (404 without the bound actor, 403 even for the
+    # owner); the retained store-level trace carries the same lineage.
+    hidden = c.get(f"/audit/trace/{wid}", headers=H_A)
+    assert hidden.status_code == 404, hidden.text
+    denied = c.get(f"/audit/trace/{wid}", headers={**H_A, **REQ})
+    assert denied.status_code == 403, denied.text
+    assert denied.json()["error"] == "personal_erp_result_unavailable"
+    from ewcp.kernel.persistence import SqliteStore
+
+    store = SqliteStore(env["dir"] / "store" / "runs.db")
+    body = store.audit_trace("tenant-a", wid)
+    store.close()
+    assert body is not None
     seg = body["segments"]
 
     # parent — run identity via digest, never task text
@@ -255,7 +278,7 @@ def test_integrity_empty_chain_ok(env):
 def test_integrity_detects_deleted_receipt(env):
     c = env["client"]
     wid = _propose(c).json()["workrun_id"]
-    did = c.get(f"/workruns/{wid}", headers=H_A).json()[
+    did = c.get(f"/workruns/{wid}", headers={**H_A, **REQ}).json()[
         "pending_questions"
     ][0]["decision_id"]
     db = _raw_db(env)
@@ -270,7 +293,7 @@ def test_integrity_detects_deleted_receipt(env):
 def test_integrity_detects_altered_receipt(env):
     c = env["client"]
     wid = _propose(c).json()["workrun_id"]
-    did = c.get(f"/workruns/{wid}", headers=H_A).json()[
+    did = c.get(f"/workruns/{wid}", headers={**H_A, **REQ}).json()[
         "pending_questions"
     ][0]["decision_id"]
     db = _raw_db(env)
@@ -357,7 +380,6 @@ def test_retention_purge_attested_and_spine_survives(env):
 
     store = SqliteStore(env["dir"] / "store" / "runs.db")
     store.delete_run(wid)
-    store.close()
 
     kinds = [e["kind"] for e in _events(c).json()["events"]]
     assert "run_purged" in kinds
@@ -366,10 +388,16 @@ def test_retention_purge_attested_and_spine_survives(env):
     body = _integrity(c).json()
     assert body["ok"] is True, body["failures"]
 
-    tr = c.get(f"/audit/trace/{wid}", headers=H_A)
-    assert tr.status_code == 200, tr.text
-    assert tr.json()["purged"] is True
-    assert tr.json()["segments"]["parent"]["purged"] is True
+    # R2-10: a purged personal-ERP trace loses its owner binding, so
+    # the API hides it outright — the retained spine still attests the
+    # purge for audit review (same deny boundary as test_erp_reads).
+    tr = c.get(f"/audit/trace/{wid}", headers={**H_A, **REQ})
+    assert tr.status_code == 404, tr.text
+    assert tr.json()["error"] == "workrun_not_found"
+    trace = store.audit_trace("tenant-a", wid)
+    store.close()
+    assert trace["purged"] is True
+    assert trace["segments"]["parent"]["purged"] is True
 
 
 def test_source_revocation_in_audit_no_derived_leak(env):
@@ -403,7 +431,9 @@ def test_source_revocation_in_audit_no_derived_leak(env):
 
 def test_purge_disposition_appears_in_trace_revocations(env):
     """purge_content_retain_audit is the retain-audit disposition —
-    the trace must surface it, never silently drop it (review r1 F1)."""
+    the trace must surface it, never silently drop it (review r1 F1).
+    For personal ERP runs the API trace route is R2-10-denied, so the
+    disposition is asserted on the retained store-level trace."""
     c = env["client"]
     wid = _propose(c).json()["workrun_id"]
     c.post(
@@ -423,9 +453,20 @@ def test_purge_disposition_appears_in_trace_revocations(env):
         },
         headers=H_A,
     )
-    tr = c.get(f"/audit/trace/{wid}", headers=H_A)
-    assert tr.status_code == 200, tr.text
-    revs = tr.json()["revocations"]
+    # R2-10: the API trace is a result route for personal ERP runs —
+    # 404 without the bound actor, 403 even for the owner. The retained
+    # store-level trace still surfaces the disposition.
+    hidden = c.get(f"/audit/trace/{wid}", headers=H_A)
+    assert hidden.status_code == 404, hidden.text
+    denied = c.get(f"/audit/trace/{wid}", headers={**H_A, **REQ})
+    assert denied.status_code == 403, denied.text
+    assert denied.json()["error"] == "personal_erp_result_unavailable"
+    from ewcp.kernel.persistence import SqliteStore
+
+    store = SqliteStore(env["dir"] / "store" / "runs.db")
+    tr = store.audit_trace("tenant-a", wid)
+    store.close()
+    revs = tr["revocations"]
     assert revs and revs[0]["disposition"] == (
         "purge_content_retain_audit"
     )
