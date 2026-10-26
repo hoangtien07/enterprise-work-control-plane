@@ -1,9 +1,9 @@
 """A6-07 — `workrun_status` list projection on GET /workruns.
 
 Founder-approved small list view (DECISION_QUEUE 2026-10-09): each row is
-`{workrun_id, status, pending_decision, last_event_at}` served by ONE
-batched SQL read — the old per-row `_run_view` (a decisions query per
-run) is gone from the list surface; full truth stays on
+`{workrun_id, status, pending_decision, last_event_at, result_class}`
+served by ONE batched SQL read — the old per-row `_run_view` (a decisions
+query per run) is gone from the list surface; full truth stays on
 GET /workruns/{id}.
 
 Wire semantics pinned here:
@@ -13,6 +13,9 @@ Wire semantics pinned here:
   exists for the run (any kind — ask-back, approval, contract).
 - `last_event_at` is the freshness bound: the kernel's last persisted
   mutation touching the run (workrun row write or decision activity).
+- `result_class` is the kernel's persisted-outcome classification
+  (`personal_erp`, `non_erp`, `restricted`); personal rows are only
+  visible to their bound owner/requester actor.
 """
 
 import time
@@ -275,3 +278,222 @@ def test_projection_stays_tenant_scoped(tmp_path):
         params={"workrun_ids": "wr-b"},
     ).json()
     assert rows == []
+
+
+# -- RB1: result_class + actor-filtered personal rows -------------------------
+#
+# Ported from the reviewed R2-10 status-classification line
+# (cbfa2ed / c80676f / 0989bbf). These tests fail on V4 base 315a2ca0
+# because its list projection has neither result_class nor the personal-row
+# actor filter.
+
+
+def test_projection_hides_other_actors_personal_erp_run_status(tmp_path):
+    store = _store(tmp_path)
+    store.save_run(_run(tenant="tenant-a", workrun_id="wr-general"))
+    for wid, outcome, context in (
+        (
+            "wr-read-a",
+            "erp_reads",
+            {"delegated_erp_owner": "user:a"},
+        ),
+        (
+            "wr-read-b",
+            "erp_reads",
+            {"delegated_erp_owner": "user:b"},
+        ),
+        (
+            "wr-write-a",
+            "erp_write_po",
+            {"proposed_action": {"requester": "user:a@tenant:tenant-a"}},
+        ),
+        (
+            "wr-write-b",
+            "erp_write_po",
+            {"proposed_action": {"requester": "user:b@tenant:tenant-a"}},
+        ),
+    ):
+        store.save_run(
+            WorkRun(
+                TaskRequest(
+                    intent=wid,
+                    mode=TaskMode.GOVERNED_OUTCOME,
+                    outcome_type=outcome,
+                    tenant_id="tenant-a",
+                    context=context,
+                ),
+                workrun_id=wid,
+            )
+        )
+
+    client = TestClient(_app(tmp_path, tenant_keys=KEYS))
+    actor_a = {"X-Api-Key": "k-a", "X-Ewcp-Actor": "user:a"}
+    rows = client.get("/workruns", headers=actor_a).json()
+    ids = {row["workrun_id"] for row in rows}
+    assert ids == {"wr-general", "wr-read-a", "wr-write-a"}
+
+    malformed_actor_rows = client.get(
+        "/workruns", headers={"X-Api-Key": "k-a", "X-Ewcp-Actor": ""}
+    ).json()
+    assert {row["workrun_id"] for row in malformed_actor_rows} == {"wr-general"}
+
+
+def test_status_result_class_uses_persisted_outcome_type_not_intent(tmp_path):
+    store = _store(tmp_path)
+    # A caller-controlled intent can mention an ERP outcome, but the
+    # status classification is based only on the kernel-persisted type.
+    store.save_run(
+        WorkRun(
+            TaskRequest(
+                intent="erp_reads",
+                mode=TaskMode.GOVERNED_OUTCOME,
+                outcome_type="invoice_recon",
+                tenant_id="tenant-a",
+            ),
+            workrun_id="wr-forged-alias",
+        )
+    )
+    store.save_run(
+        WorkRun(
+            TaskRequest(
+                intent="read invoices",
+                mode=TaskMode.GOVERNED_OUTCOME,
+                outcome_type="erp_reads",
+                tenant_id="tenant-a",
+                context={"delegated_erp_owner": "user:a"},
+            ),
+            workrun_id="wr-personal-erp",
+        )
+    )
+    client = TestClient(_app(tmp_path, tenant_keys=KEYS))
+
+    rows = client.get(
+        "/workruns",
+        headers={"X-Api-Key": "k-a", "X-Ewcp-Actor": "user:a"},
+    ).json()
+    by_id = {row["workrun_id"]: row for row in rows}
+    assert by_id["wr-forged-alias"]["result_class"] == "non_erp"
+    assert by_id["wr-personal-erp"]["result_class"] == "personal_erp"
+    assert set(by_id["wr-forged-alias"]) == {
+        "workrun_id",
+        "status",
+        "pending_decision",
+        "last_event_at",
+        "result_class",
+    }
+    assert set(by_id["wr-personal-erp"]) == set(
+        by_id["wr-forged-alias"]
+    )
+
+
+def test_status_result_class_hides_personal_without_actor(tmp_path):
+    store = _store(tmp_path)
+    store.save_run(
+        WorkRun(
+            TaskRequest(
+                intent="reconcile invoices",
+                mode=TaskMode.GOVERNED_OUTCOME,
+                outcome_type="invoice_recon",
+                tenant_id="tenant-a",
+            ),
+            workrun_id="wr-non-erp",
+        )
+    )
+    store.save_run(
+        WorkRun(
+            TaskRequest(
+                intent="read invoices",
+                mode=TaskMode.GOVERNED_OUTCOME,
+                outcome_type="erp_reads",
+                tenant_id="tenant-a",
+                context={"delegated_erp_owner": "user:a"},
+            ),
+            workrun_id="wr-personal-erp",
+        )
+    )
+    client = TestClient(_app(tmp_path, tenant_keys=KEYS))
+
+    rows = client.get("/workruns", headers={"X-Api-Key": "k-a"}).json()
+    assert {row["workrun_id"] for row in rows} == {"wr-non-erp"}
+    assert rows[0]["result_class"] == "non_erp"
+
+
+def test_status_result_class_restricts_unknown_and_legacy_types(tmp_path):
+    store = _store(tmp_path)
+    for wid, outcome in (("wr-unknown", "legacy_pack"), ("wr-no-type", None)):
+        store.save_run(
+            WorkRun(
+                TaskRequest(
+                    intent="ordinary task",
+                    mode=TaskMode.EXPLORATORY,
+                    outcome_type=outcome,
+                    tenant_id="tenant-a",
+                ),
+                workrun_id=wid,
+            )
+        )
+    client = TestClient(_app(tmp_path, tenant_keys=KEYS))
+
+    rows = client.get("/workruns", headers={"X-Api-Key": "k-a"}).json()
+    assert {row["workrun_id"]: row["result_class"] for row in rows} == {
+        "wr-unknown": "restricted",
+        "wr-no-type": "restricted",
+    }
+
+
+def test_status_result_class_restricts_malformed_persisted_task_json(tmp_path):
+    store = _store(tmp_path)
+    malformed = _run(workrun_id="wr-malformed")
+    malformed_shape = _run(workrun_id="wr-malformed-shape")
+    malformed_encoding = _run(workrun_id="wr-malformed-encoding")
+    store.save_run(malformed)
+    store.save_run(malformed_shape)
+    store.save_run(malformed_encoding)
+    store._conn.execute(
+        "UPDATE workruns SET task_json=? WHERE workrun_id=?",
+        ("{malformed", malformed.workrun_id),
+    )
+    store._conn.execute(
+        "UPDATE workruns SET task_json=? WHERE workrun_id=?",
+        (
+            '{"outcome_type": {}, "context": null}',
+            malformed_shape.workrun_id,
+        ),
+    )
+    store._conn.execute(
+        "UPDATE workruns SET task_json=? WHERE workrun_id=?",
+        (b"\xff", malformed_encoding.workrun_id),
+    )
+    store._conn.commit()
+    client = TestClient(_app(tmp_path, tenant_keys=KEYS))
+
+    response = client.get("/workruns", headers={"X-Api-Key": "k-a"})
+    assert response.status_code == 200
+    rows = response.json()
+    assert len(rows) == 1
+    assert rows[0]["workrun_id"] == malformed_shape.workrun_id
+    assert rows[0]["result_class"] == "restricted"
+
+
+def test_status_result_class_does_not_resurrect_purged_run(tmp_path):
+    store = _store(tmp_path)
+    run = WorkRun(
+        TaskRequest(
+            intent="read invoices",
+            mode=TaskMode.GOVERNED_OUTCOME,
+            outcome_type="erp_reads",
+            tenant_id="tenant-a",
+            context={"delegated_erp_owner": "user:a"},
+        ),
+        workrun_id="wr-purged",
+    )
+    store.save_run(run)
+    store.delete_run(run.workrun_id)
+    client = TestClient(_app(tmp_path, tenant_keys=KEYS))
+
+    response = client.get(
+        "/workruns",
+        headers={"X-Api-Key": "k-a", "X-Ewcp-Actor": "user:a"},
+    )
+    assert response.status_code == 200
+    assert response.json() == []

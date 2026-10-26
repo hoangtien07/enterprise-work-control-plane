@@ -3173,8 +3173,10 @@ def create_app(
         workrun_ids: str | None = None,
     ):
         """A6-07 `workrun_status` list projection (founder-approved):
-        `{workrun_id, status, pending_decision, last_event_at}` per row
-        in ONE batched query — never the per-row `_run_view` fan-out.
+        `{workrun_id, status, pending_decision, last_event_at,
+        result_class}` per row in ONE batched query — never the per-row
+        `_run_view` fan-out. `result_class` is a K classification from
+        persisted `outcome_type`, with unknown/legacy types restricted.
         `status` is the raw TaskStatus value; lifecycle vocabulary is
         the consumer's projection (ewcp-product `lifecycleStatus`).
         `?workrun_ids=a,b` scopes the projection to a bound id set.
@@ -3192,7 +3194,18 @@ def create_app(
             if workrun_ids is not None
             else None
         )
-        return store.list_run_statuses(tenant, workrun_ids=ids)
+        actor = request.headers.get("x-ewcp-actor", "")
+        if not _ACTOR_HEADER.fullmatch(actor):
+            actor = None
+        known_outcome_types = {
+            spec.outcome_type for spec in outcomes.specs()
+        } | {GENERAL_OUTCOME_TYPE}
+        return store.list_run_statuses(
+            tenant,
+            workrun_ids=ids,
+            actor=actor,
+            known_outcome_types=known_outcome_types,
+        )
 
     @app.get("/workruns/{workrun_id}")
     def get_run(workrun_id: str, request: Request):
