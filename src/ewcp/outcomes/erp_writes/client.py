@@ -186,7 +186,7 @@ class ErpWriteClient:
             )
         from ewcp.delegated_site import validate_site_base
 
-        validate_site_base(base_url.rstrip("/"))
+        validate_site_base(base_url)
         self.base_url = base_url.rstrip("/")
         self._delegated_mode = delegated_token is not None
         self._headers = {
@@ -216,10 +216,11 @@ class ErpWriteClient:
                 raise ErpConfigError(
                     "personal ERP request requires a bound delegated Frappe identity"
                 )
-            if not env.get(ENV_BASE_URL):
+            base = delegated.request_base or env.get(ENV_BASE_URL)
+            if not base:
                 raise ErpConfigError("ERP site config missing â€” set " + ENV_BASE_URL)
             return cls(
-                env[ENV_BASE_URL],  # type: ignore[index]
+                base,  # type: ignore[arg-type]
                 delegated_token=delegated.access_token,
                 http=http,
             )
@@ -390,6 +391,7 @@ class ErpWriteClient:
         }
         if self._delegated_mode:
             from ewcp.erp_delegation import (
+                DelegatedErpRedirectDenied,
                 current_delegated_erp_context,
                 verify_delegated_erp_identity,
             )
@@ -399,7 +401,8 @@ class ErpWriteClient:
                 raise WriteBridgeError(
                     "delegated Frappe identity is not available in this request"
                 )
-            headers["Authorization"] = f"Bearer {context.access_token}"
+            scheme = "token" if context.auth_kind == "frappe_api_key" else "Bearer"
+            headers["Authorization"] = f"{scheme} {context.access_token}"
             try:
                 verify_delegated_erp_identity(
                     self._http,
@@ -407,17 +410,28 @@ class ErpWriteClient:
                     context=context,
                     headers=headers,
                 )
+            except DelegatedErpRedirectDenied:
+                raise
             except RuntimeError as exc:
                 raise WriteBridgeError(
                     "delegated Frappe identity verification failed"
                 ) from exc
         try:
-            return self._http.request(
+            kwargs.pop("follow_redirects", None)
+            resp = self._http.request(
                 method,
                 path,
                 headers=headers,
+                follow_redirects=False,
                 **kwargs,
             )
+            if 300 <= resp.status_code < 400:
+                from ewcp.erp_delegation import DelegatedErpRedirectDenied
+
+                raise DelegatedErpRedirectDenied(
+                    "delegated ERP write was redirected"
+                )
+            return resp
         except (
             httpx.TimeoutException,
             httpx.NetworkError,

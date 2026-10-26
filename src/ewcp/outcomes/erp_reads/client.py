@@ -114,7 +114,7 @@ class ErpClient:
             )
         from ewcp.delegated_site import validate_site_base
 
-        validate_site_base(base_url.rstrip("/"))
+        validate_site_base(base_url)
         self.base_url = base_url.rstrip("/")
         self._delegated_mode = delegated_token is not None
         self._headers = {
@@ -142,10 +142,11 @@ class ErpClient:
                 raise ErpConfigError(
                     "personal ERP request requires a bound delegated Frappe identity"
                 )
-            if not env.get(ENV_BASE_URL):
+            base = delegated.request_base or env.get(ENV_BASE_URL)
+            if not base:
                 raise ErpConfigError("ERP site config missing â€” set " + ENV_BASE_URL)
             return cls(
-                env[ENV_BASE_URL],  # type: ignore[index]
+                base,  # type: ignore[arg-type]
                 delegated_token=delegated.access_token,
                 http=http,
             )

@@ -414,6 +414,7 @@ def test_build_checks_missing_evidence_dir(tmp_path):
 
 
 def test_invoke_run_survives_summarize(tmp_path, monkeypatch):
+    monkeypatch.setenv("EWCP_ERP_BASE_URL", "https://erp.example.test")
     """POST /outcomes/erp_reads/run -> 200 + run view — the pack's
     summarize() must satisfy the kernel contract
     `summarize(pipeline) -> dict` (run_summary.json counters), or the

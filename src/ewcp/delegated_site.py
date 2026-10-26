@@ -296,7 +296,7 @@ def evaluate_delegated_guard(
 
     if tenant_mode == "dev":
         return GuardDenial(503, "delegated_erp_requires_tenant_auth")
-    if "x-ewcp-api-key" not in headers:
+    if "x-ewcp-api-key" not in headers and "x-api-key" not in headers:
         return GuardDenial(
             401,
             "unauthenticated" if route == "erp_reads" else "missing_or_invalid_api_key",

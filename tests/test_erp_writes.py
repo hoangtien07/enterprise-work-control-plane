@@ -396,6 +396,7 @@ def _mandate_resolver(tenant, mandate_id, version):
 
 
 def test_governed_write_e2e_stubbed_transport(tmp_path, monkeypatch):
+    monkeypatch.setenv("EWCP_ERP_BASE_URL", "https://erp.example.test")
     """App-level: the REAL SPEC's factory path with ErpWriteClient
     stubbed at the boundary — propose parks, bound approval executes,
     write evidence lands on the run, seal emits the manifest checks."""
@@ -478,6 +479,7 @@ def test_governed_write_e2e_stubbed_transport(tmp_path, monkeypatch):
 
 
 def test_seal_refuses_unreconciled_write(tmp_path, monkeypatch):
+    monkeypatch.setenv("EWCP_ERP_BASE_URL", "https://erp.example.test")
     """UNKNOWN (lookup unreachable) can never seal — write_reconciled
     fails closed instead of the manifest claiming a landed write."""
     stub = _Stub()
@@ -534,6 +536,7 @@ def test_seal_refuses_unreconciled_write(tmp_path, monkeypatch):
 
 
 def test_readback_missing_hash_fails_run_no_seal(tmp_path, monkeypatch):
+    monkeypatch.setenv("EWCP_ERP_BASE_URL", "https://erp.example.test")
     """App-level defect: the bridge 'commits' but its read-back drops
     `ewcp_payload_hash` — the run FAILS (never CANDIDATE_COMPLETE), and
     a failed run can't be sealed."""

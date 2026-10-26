@@ -234,7 +234,9 @@ def test_delegated_identity_mismatch_fails_before_erp_write_and_does_not_log_tok
 
 def test_erp_read_endpoint_requires_actor_token_and_frappe_subject_before_admission(
     tmp_path,
+    monkeypatch,
 ) -> None:
+    monkeypatch.setenv("EWCP_ERP_BASE_URL", "https://erp.example.test")
     app = create_app(
         store_dir=tmp_path / "store",
         work_dir=tmp_path / "work",

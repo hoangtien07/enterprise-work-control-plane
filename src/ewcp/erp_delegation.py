@@ -21,6 +21,8 @@ class DelegatedErpContext:
     actor: str | None = None
     workrun_id: str | None = None
     site: str | None = field(repr=False, default=None)  # None only legacy
+    request_base: str | None = field(repr=False, default=None)  # immutable
+    # factory site-config base — never re-read from env per call
 
     @property
     def access_token(self) -> str | None:
@@ -54,6 +56,7 @@ def delegated_erp_call(
     auth_kind: str | None = None,
     material: str | None = None,
     site: str | None = None,
+    request_base: str | None = None,
     expected_frappe_user: str | None = None,
     tenant_id: str | None = None,
     actor: str | None = None,
@@ -70,6 +73,7 @@ def delegated_erp_call(
         actor=actor,
         workrun_id=workrun_id,
         site=site,
+        request_base=request_base,
     )
     token: Token[DelegatedErpContext | None] = _current.set(context)
     try:
