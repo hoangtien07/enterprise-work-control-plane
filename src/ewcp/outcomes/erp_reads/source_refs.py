@@ -332,7 +332,7 @@ def require_source_refs(
                 raise SourceRefDenied("tombstone row is malformed")
             if isinstance(hit, Mapping):
                 disposition = hit.get("disposition")
-                if disposition not in {
+                if not isinstance(disposition, str) or disposition not in {
                     "deny_reuse",
                     "purge_content_retain_audit",
                     "allow_reuse",

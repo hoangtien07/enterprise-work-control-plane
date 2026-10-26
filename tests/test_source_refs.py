@@ -378,7 +378,17 @@ def test_legacy_slug_or_schemaless_evidence_denies():
         _check(DOC_CTX, slug)
 
 
-@pytest.mark.parametrize("row", [{"disposition": "weird"}, {"x": 1}, "junk"])
+@pytest.mark.parametrize("row", [
+    {"disposition": "weird"},
+    {"x": 1},
+    "junk",
+    {"disposition": ["deny_reuse"]},
+    {"disposition": {"deny_reuse": True}},
+    {"disposition": None},
+    {"disposition": 1},
+    {"disposition": True},
+    {},
+])
 def test_malformed_tombstone_rows_deny(row):
     class _BadStore:
         def source_tombstone_hit(self, tenant, namespace, native_id):
@@ -386,3 +396,19 @@ def test_malformed_tombstone_rows_deny(row):
 
     with pytest.raises(SourceRefDenied):
         _check(DOC_CTX, _evidence(DOC_CTX), _BadStore())
+
+
+def test_valid_tombstone_dispositions_preserved():
+    class _StoreRow:
+        def __init__(self, disposition):
+            self.disposition = disposition
+
+        def source_tombstone_hit(self, tenant, namespace, native_id):
+            if self.disposition is None:
+                return None
+            return {"disposition": self.disposition}
+
+    _check(DOC_CTX, _evidence(DOC_CTX), _StoreRow("allow_reuse"))
+    for disposition in ("deny_reuse", "purge_content_retain_audit"):
+        with pytest.raises(SourceRefDenied):
+            _check(DOC_CTX, _evidence(DOC_CTX), _StoreRow(disposition))
