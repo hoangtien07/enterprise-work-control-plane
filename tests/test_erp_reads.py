@@ -13,6 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from ewcp.erp_delegation import delegated_erp_call
 from ewcp.kernel.evidence import CheckResult
 from ewcp.kernel.models import TaskRequest
 from ewcp.kernel.persistence import SqliteStore
@@ -123,6 +124,16 @@ def _pipe(tmp_path: Path, client: ErpClient, **ctx) -> ErpReadsPipeline:
     )
 
 
+SITE = "https://erp.example"
+
+
+def _run_delegated(p: ErpReadsPipeline) -> None:
+    """RB3a: the producer takes its source site only from the accepted
+    delegated request_base (immutable V4 snapshot)."""
+    with delegated_erp_call(request_base=SITE):
+        p.run()
+
+
 # -- config / fail-closed ---------------------------------------------------
 
 
@@ -199,7 +210,7 @@ def test_read_doc_pipeline(tmp_path):
         doctype="Sales Invoice", name="ACC-SINV-2026-00001",
         fields="name,grand_total",
     )
-    p.run()
+    _run_delegated(p)
     assert p.principal == "ewcp-agent@ewcp.dev"
     assert p.result["document"]["name"] == "ACC-SINV-2026-00001"
     ev = json.loads(
@@ -218,7 +229,7 @@ def test_read_list_pipeline(tmp_path):
         tmp_path, _client(site),
         capability=CAP_READ_LIST, doctype="Sales Invoice", limit=5000,
     )
-    p.run()
+    _run_delegated(p)
     assert [r["name"] for r in p.result["rows"]] == [
         "ACC-SINV-2026-00001", "ACC-SINV-2026-00002"
     ]
@@ -236,7 +247,7 @@ def test_receivables_lookup_pipeline(tmp_path):
         tmp_path, _client(site),
         capability=CAP_RECEIVABLES, company="EWCP Dev Company A",
     )
-    p.run()
+    _run_delegated(p)
     assert p.result["report_result"][0]["voucher_no"] == (
         "ACC-SINV-2026-00001"
     )
@@ -253,8 +264,64 @@ def test_meta_pipeline(tmp_path):
         tmp_path, _client(site),
         capability=CAP_META, doctype="Sales Invoice",
     )
-    p.run()
+    _run_delegated(p)
     assert p.result["meta"]["name"] == "Sales Invoice"
+
+
+def test_producer_emits_canonical_refs(tmp_path):
+    site = _FakeSite()
+    p = _pipe(
+        tmp_path, _client(site),
+        capability=CAP_READ_DOC, doctype="Sales Invoice",
+        name="ACC-SINV-2026-00001", fields="name,grand_total",
+    )
+    _run_delegated(p)
+    ev = json.loads(
+        (tmp_path / "out" / "r1" / "evidence.json").read_text()
+    )
+    assert ev["source_ref_schema"] == "erp-source-refs/1"
+    assert ev["erp_site_id"] == SITE
+    # The origin is percent-quoted into every segment; no raw :// in a ref.
+    expected_site = "https%3A%2F%2Ferp.example"
+    assert ev["source_refs"] == [{
+        "namespace": "erp.doc",
+        "native_id": f"v1:{expected_site}:Sales%20Invoice:ACC-SINV-2026-00001",
+    }]
+    scope = ev["source_scope_ref"]
+    assert scope["namespace"] == "erp.scope"
+    prefix = f"v1:{expected_site}:Sales%20Invoice:"
+    assert scope["native_id"].startswith(prefix)
+    digest = scope["native_id"][len(prefix):]
+    assert re.fullmatch(r"[0-9a-f]{32}", digest)
+    assert "https://" not in scope["native_id"]
+
+
+def test_producer_list_refs_and_default_scope(tmp_path):
+    site = _FakeSite()
+    p = _pipe(
+        tmp_path, _client(site),
+        capability=CAP_READ_LIST, doctype="Sales Invoice",
+    )
+    _run_delegated(p)
+    ev = json.loads(
+        (tmp_path / "out" / "r1" / "evidence.json").read_text()
+    )
+    names = [r["native_id"].rsplit(":", 1)[-1] for r in ev["source_refs"]]
+    assert names == ["ACC-SINV-2026-00001", "ACC-SINV-2026-00002"]
+    # default limit 20 is part of the scope digest binding
+    assert ev["source_scope_ref"]["namespace"] == "erp.scope"
+
+
+def test_producer_requires_delegated_context_no_network(tmp_path):
+    site = _FakeSite()
+    p = _pipe(
+        tmp_path, _client(site),
+        capability=CAP_READ_DOC, doctype="Sales Invoice",
+        name="ACC-SINV-2026-00001",
+    )
+    with pytest.raises(ErpConfigError):
+        p.run()
+    assert site.requests == []
 
 
 # -- validation is pre-HTTP (zero requests on bad params) --------------------
@@ -307,8 +374,9 @@ def test_denied_call_propagates(tmp_path):
         tmp_path, _client(site),
         capability=CAP_READ_LIST, doctype="Customer",
     )
-    with pytest.raises(ErpApiError) as ei:
-        p.fetch()
+    with delegated_erp_call(request_base=SITE):
+        with pytest.raises(ErpApiError) as ei:
+            p.fetch()
     assert ei.value.error_class == "permission_denied"
 
 
@@ -363,7 +431,7 @@ def test_build_checks_pass_on_real_evidence(tmp_path):
         capability=CAP_READ_DOC, doctype="Sales Invoice",
         name="ACC-SINV-2026-00001",
     )
-    p.run()
+    _run_delegated(p)
     ctx = CheckContext(
         task_context={"capability": CAP_READ_DOC},
         out_dir=p.out_dir,
@@ -385,7 +453,7 @@ def test_build_checks_catch_bound_mismatch(tmp_path):
         tmp_path, _client(site),
         capability=CAP_READ_LIST, doctype="Customer",
     )
-    p.run()
+    _run_delegated(p)
     ctx = CheckContext(
         task_context={"capability": CAP_READ_DOC},  # declared other
         out_dir=p.out_dir,

@@ -23,6 +23,12 @@ from typing import Callable
 from ewcp.kernel.models import Deliverable, TaskRequest
 
 from .client import ErpClient, ErpConfigError, ErpApiError
+from .source_refs import (
+    SourceRefConfigError,
+    build_result_refs,
+    canonical_site_origin,
+    scope_binding,
+)
 
 CAP_READ_DOC = "erp_read_doc"
 CAP_READ_LIST = "erp_read_list"
@@ -172,6 +178,18 @@ class ErpReadsPipeline:
         """Run the capability. Raises ErpConfigError / ErpApiError /
         ErpRequestError — fail-closed, never a fabricated payload."""
         self._validate()
+        # RB3a: source identity comes only from the accepted delegated
+        # request_base snapshot. Missing context fails before any client call.
+        try:
+            site = canonical_site_origin()
+        except SourceRefConfigError as exc:
+            raise ErpConfigError(str(exc)) from exc
+        try:
+            capability, scope_target, scope_params = scope_binding(
+                getattr(self.task, "context", {}) or {}
+            )
+        except (TypeError, ValueError) as exc:
+            raise ErpConfigError("ERP read scope context is malformed") from exc
         client = self._client()
         self.principal = client.whoami()
         cap = self.capability
@@ -233,6 +251,17 @@ class ErpReadsPipeline:
             "workrun_id": getattr(self.task, "context", {}).get("workrun_id")
             or getattr(self.task, "task_id", ""),
         }
+        self.evidence.update(
+            build_result_refs(
+                site,
+                capability,
+                scope_target,
+                self.source_doc_ids
+                if capability in (CAP_READ_DOC, CAP_READ_LIST)
+                else [],
+                scope_params,
+            )
+        )
 
     def export(self) -> None:
         self.out_dir.mkdir(parents=True, exist_ok=True)
