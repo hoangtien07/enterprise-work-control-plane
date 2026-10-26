@@ -2312,26 +2312,34 @@ def create_app(
         except HTTPException as exc:
             return _invoke_exc(exc)
         delegated_erp_token = None
+        delegated_erp_subject = None
+        actor = ""
+        _delegated_accept = None
         if outcome_type == "erp_reads":
-            if tenant is None:
-                return _invoke_error(
-                    503,
-                    "delegated_erp_requires_tenant_auth",
-                    "personal ERP reads require a tenant-authenticated P-to-K request",
-                )
-            delegated_erp_token = request.headers.get("x-ewcp-delegated-erp-token")
-            delegated_erp_subject = request.headers.get("x-ewcp-delegated-erp-subject")
-            actor = request.headers.get("x-ewcp-actor", "")
-            if (
-                not delegated_erp_token
-                or not delegated_erp_subject
-                or not _ACTOR_HEADER.fullmatch(actor)
-            ):
-                return _invoke_error(
-                    401,
-                    "delegated_erp_identity_required",
-                    "ERP read requires a server-bound user and delegated Frappe identity",
-                )
+            from ewcp.delegated_site import (
+                GuardAccept,
+                evaluate_delegated_guard,
+            )
+
+            _guard = evaluate_delegated_guard(
+                list(request.headers.raw),
+                getattr(app.state, "delegated_erp_site_config", None),
+                route="erp_reads",
+                tenant_mode="dev" if tenant is None else "configured",
+            )
+            if not isinstance(_guard, GuardAccept):
+                _fixed = {
+                    "delegated_erp_requires_tenant_auth": "personal ERP reads require a tenant-authenticated P-to-K request",
+                    "delegated_erp_identity_required": "ERP read requires a server-bound user and delegated Frappe identity",
+                    "delegated_erp_auth_kind_unsupported": "delegated_erp_auth_kind_unsupported: the delegated ERP auth kind is not supported",
+                    "delegated_erp_site_mismatch": "delegated_erp_site_mismatch: the asserted ERP site does not match this deployment",
+                    "delegated_erp_unavailable": "delegated_erp_unavailable: the delegated ERP destination is unavailable",
+                }[(_guard).code]
+                return _invoke_error((_guard).status, (_guard).code, _fixed)
+            _delegated_accept = _guard
+            delegated_erp_token = _guard.material
+            delegated_erp_subject = _guard.subject
+            actor = _guard.actor
         _sweep_retention()
         _sweep_expired_proposals()
         # cheap pre-check before multipart parsing spools the body
@@ -2632,6 +2640,16 @@ def create_app(
                 _sync_execute, task, run.workrun_id
             )
         except Exception as exc:
+            from ewcp.erp_delegation import DelegatedErpRedirectDenied
+
+            if isinstance(exc, DelegatedErpRedirectDenied) or isinstance(
+                getattr(exc, "__cause__", None), DelegatedErpRedirectDenied
+            ):
+                return _invoke_error(
+                    503,
+                    "delegated_erp_unavailable",
+                    "delegated_erp_unavailable: the delegated ERP destination is unavailable",
+                )
             return _invoke_error(
                 422,
                 "run_failed",
@@ -3887,7 +3905,6 @@ def create_app(
             if (
                 not delegated_erp_token
                 or not delegated_erp_subject
-                or not _ACTOR_HEADER.fullmatch(delegated_actor)
             ):
                 raise HTTPException(
                     401,
@@ -3943,7 +3960,9 @@ def create_app(
                 from ewcp.erp_delegation import delegated_erp_call
 
                 with delegated_erp_call(
-                    delegated_erp_token,
+                    auth_kind=_delegated_accept.auth_kind,
+                    material=delegated_erp_token,
+                    site=_delegated_accept.site,
                     expected_frappe_user=delegated_erp_subject,
                     tenant_id=run.task.tenant_id,
                     actor=delegated_actor,
@@ -3967,7 +3986,9 @@ def create_app(
                 from ewcp.erp_delegation import delegated_erp_call
 
                 with delegated_erp_call(
-                    delegated_erp_token,
+                    auth_kind=_delegated_accept.auth_kind,
+                    material=delegated_erp_token,
+                    site=_delegated_accept.site,
                     expected_frappe_user=delegated_erp_subject,
                     tenant_id=run.task.tenant_id,
                     actor=delegated_actor,
@@ -3980,10 +4001,19 @@ def create_app(
                 out = await run_in_threadpool(
                     execute_governed_write, client, pa
                 )
-        except WriteBridgeError as exc:
-            raise HTTPException(
-                502, f"bridge_unavailable: {exc}"
-            )
+        except Exception as exc:
+            from ewcp.erp_delegation import DelegatedErpRedirectDenied
+
+            if isinstance(exc, DelegatedErpRedirectDenied):
+                raise HTTPException(
+                    503,
+                    "delegated_erp_unavailable: the delegated ERP destination is unavailable",
+                ) from exc
+            if isinstance(exc, WriteBridgeError):
+                raise HTTPException(
+                    502, f"bridge_unavailable: {exc}"
+                ) from exc
+            raise
         run = record_write_outcome(run, out)
         store.save_run(run)
         return _run_view(run)

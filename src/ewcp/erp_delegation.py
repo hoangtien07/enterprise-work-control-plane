@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import uuid
 from typing import Iterator
@@ -14,11 +14,18 @@ import httpx
 
 @dataclass(frozen=True)
 class DelegatedErpContext:
-    access_token: str | None
+    auth_kind: str | None
+    material: str | None = field(repr=False, default=None)
     expected_frappe_user: str | None = None
     tenant_id: str | None = None
     actor: str | None = None
     workrun_id: str | None = None
+    site: str | None = field(repr=False, default=None)  # None only legacy
+
+    @property
+    def access_token(self) -> str | None:
+        """Compatibility alias for ``material`` — never appears in repr."""
+        return self.material
 
 
 _current: ContextVar[DelegatedErpContext | None] = ContextVar(
@@ -34,22 +41,35 @@ class DelegatedErpUnavailableError(RuntimeError):
     """Frappe identity could not be checked because the service is unavailable."""
 
 
+class DelegatedErpRedirectDenied(RuntimeError):
+    """CONTRACT_V4 §1.5 dedicated 3xx guard-class denial — surfaces as fixed
+    503 delegated_erp_unavailable at both routes; never the 502 transport
+    class and never a raw 3xx status."""
+
+
 @contextmanager
 def delegated_erp_call(
-    access_token: str | None,
+    access_token: str | None = None,
     *,
+    auth_kind: str | None = None,
+    material: str | None = None,
+    site: str | None = None,
     expected_frappe_user: str | None = None,
     tenant_id: str | None = None,
     actor: str | None = None,
     workrun_id: str | None = None,
 ) -> Iterator[None]:
-    """Mark an individual ERP operation and scope its bearer to this call."""
+    """Mark an individual ERP operation and scope its bearer to this call.
+
+    ``access_token`` is the legacy positional for ``material``."""
     context = DelegatedErpContext(
-        access_token=access_token,
+        auth_kind=auth_kind,
+        material=material if material is not None else access_token,
         expected_frappe_user=expected_frappe_user,
         tenant_id=tenant_id,
         actor=actor,
         workrun_id=workrun_id,
+        site=site,
     )
     token: Token[DelegatedErpContext | None] = _current.set(context)
     try:
@@ -70,7 +90,7 @@ def verify_delegated_erp_identity(
     headers: dict[str, str],
 ) -> str:
     """Verify the token subject at Frappe and emit a token-free K audit row."""
-    if not context.access_token or not context.expected_frappe_user:
+    if not context.material or not context.expected_frappe_user:
         raise RuntimeError("delegated Frappe identity binding is incomplete")
     verification_request_id = uuid.uuid4().hex
     verification_headers = {
@@ -78,10 +98,18 @@ def verify_delegated_erp_identity(
         "X-Frappe-Request-Id": verification_request_id,
     }
     try:
+        # §1.5: per-request redirect pin wins over any injected client
+        # default; a 3xx is the dedicated guard-class denial, not the
+        # 502 transport class.
         response = http.get(
             f"{base_url.rstrip('/')}/api/method/frappe.auth.get_logged_user",
             headers=verification_headers,
+            follow_redirects=False,
         )
+        if 300 <= response.status_code < 400:
+            raise DelegatedErpRedirectDenied(
+                "delegated Frappe identity check was redirected"
+            )
         response.raise_for_status()
         payload = response.json()
     except httpx.HTTPStatusError as exc:

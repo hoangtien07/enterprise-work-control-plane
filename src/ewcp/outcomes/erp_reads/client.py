@@ -112,6 +112,9 @@ class ErpClient:
                 "api_key/api_secret "
                 "(non-empty)"
             )
+        from ewcp.delegated_site import validate_site_base
+
+        validate_site_base(base_url.rstrip("/"))
         self.base_url = base_url.rstrip("/")
         self._delegated_mode = delegated_token is not None
         self._headers = {
@@ -180,6 +183,7 @@ class ErpClient:
         if self._delegated_mode:
             from ewcp.erp_delegation import (
                 DelegatedErpIdentityError,
+                DelegatedErpRedirectDenied,
                 DelegatedErpUnavailableError,
                 current_delegated_erp_context,
                 verify_delegated_erp_identity,
@@ -188,7 +192,8 @@ class ErpClient:
             context = current_delegated_erp_context()
             if context is None or not context.access_token:
                 raise ErpConfigError("delegated ERP token escaped its request scope")
-            headers["Authorization"] = f"Bearer {context.access_token}"
+            scheme = "token" if context.auth_kind == "frappe_api_key" else "Bearer"
+            headers["Authorization"] = f"{scheme} {context.access_token}"
             try:
                 verify_delegated_erp_identity(
                     self._http,
@@ -196,11 +201,18 @@ class ErpClient:
                     context=context,
                     headers=headers,
                 )
+            except DelegatedErpRedirectDenied:
+                raise
             except DelegatedErpIdentityError as exc:
-                raise ErpApiError("unauthenticated", 401, str(exc)) from exc
+                raise ErpApiError("unauthenticated", 401, "delegated identity rejected") from exc
             except DelegatedErpUnavailableError as exc:
-                raise ErpApiError("upstream_error", 502, str(exc)) from exc
-        resp = self._http.request(method, path, headers=headers, **kwargs)
+                raise ErpApiError("upstream_error", 502, "delegated identity unavailable") from exc
+        kwargs.pop("follow_redirects", None)
+        resp = self._http.request(method, path, headers=headers, follow_redirects=False, **kwargs)
+        if 300 <= resp.status_code < 400:
+            from ewcp.erp_delegation import DelegatedErpRedirectDenied
+
+            raise DelegatedErpRedirectDenied("delegated ERP read was redirected")
         call = ErpCall(
             method=method,
             path=path,

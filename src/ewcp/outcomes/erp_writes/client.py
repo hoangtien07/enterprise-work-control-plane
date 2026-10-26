@@ -184,6 +184,9 @@ class ErpWriteClient:
                 "ErpWriteClient requires base_url and either delegated "
                 "identity or api_key/api_secret (non-empty)"
             )
+        from ewcp.delegated_site import validate_site_base
+
+        validate_site_base(base_url.rstrip("/"))
         self.base_url = base_url.rstrip("/")
         self._delegated_mode = delegated_token is not None
         self._headers = {
