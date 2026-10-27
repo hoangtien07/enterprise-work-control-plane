@@ -2884,6 +2884,7 @@ def create_app(
             )
         except Exception as exc:
             from ewcp.erp_delegation import DelegatedErpRedirectDenied
+            from ewcp.outcomes.erp_reads.client import ErpApiError
 
             if isinstance(exc, DelegatedErpRedirectDenied) or isinstance(
                 getattr(exc, "__cause__", None), DelegatedErpRedirectDenied
@@ -2892,6 +2893,23 @@ def create_app(
                     503,
                     "delegated_erp_unavailable",
                     "delegated_erp_unavailable: the delegated ERP destination is unavailable",
+                )
+            # A delegated read denied by native ERP permission (or an
+            # unauthenticated delegated grant) is a typed authorization
+            # denial — a safe 403 machine code, not a generic run
+            # failure. The native payload stays kernel-side; only the
+            # stable error_class drives the status.
+            _erp_exc = exc if isinstance(exc, ErpApiError) else getattr(
+                exc, "__cause__", None
+            )
+            if isinstance(_erp_exc, ErpApiError) and _erp_exc.error_class in {
+                "permission_denied",
+                "unauthenticated",
+            }:
+                return _invoke_error(
+                    403,
+                    "permission_denied",
+                    "permission_denied: the delegated ERP read was denied",
                 )
             return _invoke_error(
                 422,
