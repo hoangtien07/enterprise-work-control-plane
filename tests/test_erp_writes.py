@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from ewcp.api.app import create_app
 from ewcp.kernel.errors import KernelError
 from ewcp.kernel.outcome import CheckContext, OutcomeRegistry
+from ewcp.kernel.persistence import SqliteStore
 from ewcp.kernel.write_dispatch import (
     BridgeTimeout,
     WriteBridgeError,
@@ -444,11 +445,13 @@ def test_governed_write_e2e_stubbed_transport(tmp_path, monkeypatch):
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["status"] == "verified"
-    man = c.get(
-        f"/workruns/{wid}/manifest", headers=H_A
-    ).json()
-    assert man["manifest_hash"] == body["manifest_hash"]
-    names = {ch["name"] for ch in man["checks"]}
+    # RB2: completed write-result bytes are denied on every result route,
+    # including the owner. The seal itself is inspected from the store.
+    assert c.get(f"/workruns/{wid}/manifest", headers=H_A).status_code == 403
+    store = SqliteStore(tmp_path / "s" / "runs.db")
+    man = store.load_manifest(wid)
+    assert man.manifest_hash == body["manifest_hash"]
+    names = {ch.name for ch in man.checks}
     assert {
         "write_reconciled",
         "approval_binding",
@@ -456,18 +459,18 @@ def test_governed_write_e2e_stubbed_transport(tmp_path, monkeypatch):
         "human_approval",
     } <= names
     assert all(
-        ch["result"] == "pass" for ch in man["checks"]
+        ch.result.value == "pass" for ch in man.checks
     )
     # the sealed join reports the ERP-OBSERVED anchors (read-back row),
     # never the expected/proposal values as a stand-in
     ej = next(
-        json.loads(ch["detail"])
-        for ch in man["checks"]
-        if ch["name"] == "evidence_join"
+        json.loads(ch.detail)
+        for ch in man.checks
+        if ch.name == "evidence_join"
     )
-    run_pa = c.get(f"/workruns/{wid}", headers=H_A).json()[
-        "proposed_action"
-    ]
+    # RB2: the status view is redacted, so the sealed joins are bound to the
+    # stored proposal context instead of a re-served payload.
+    run_pa = store.load_run(wid).task.context["proposed_action"]
     assert ej["docstatus"] == 0
     assert ej["ewcp_payload_hash"] == run_pa["payload_hash"]
     assert ej["ewcp_idempotency_key"] == run_pa["idempotency_key"]
@@ -475,7 +478,7 @@ def test_governed_write_e2e_stubbed_transport(tmp_path, monkeypatch):
     # W3 — the observed row's stamp equals the kernel-stamped
     # source_refs.workrun_id, i.e. this run's own id
     assert ej["ewcp_workrun_id"] == ej["workrun_id"] == wid
-    assert run_pa["payload"]["source_refs"]["workrun_id"] == wid
+    assert run_pa["source_refs"]["workrun_id"] == wid
 
 
 def test_seal_refuses_unreconciled_write(tmp_path, monkeypatch):

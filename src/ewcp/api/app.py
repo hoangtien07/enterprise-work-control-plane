@@ -1039,16 +1039,39 @@ def create_app(
             raise HTTPException(404, f"unknown workrun {workrun_id}")
         return run
 
-    def _guard_personal_erp_run_read(run: WorkRun, request: Request) -> None:
-        """Fail closed on stored personal ERP run content.
+    def _guard_personal_erp_run_read(
+        run: WorkRun,
+        request: Request,
+        *,
+        allow_write_status_view: bool = False,
+    ) -> None:
+        """Re-authorize stored personal ERP content at use time.
 
-        K currently has no use-time resolver that can recheck Frappe
-        permissions for every source in a persisted/derived result. Bind
-        the run to the trusted P actor to prevent same-tenant cross-user
-        reads, then deny even the owner until such a resolver exists.
+        Reads require the owner/tenant/actor match, the accepted V4 typed
+        delegated identity (duplicate/site/kind checked), per-attempt
+        artifact/SHA/principal binding, canonical source refs + tenant
+        tombstones, and a fresh current-Frappe doc/list re-read before any
+        stored bytes are served. Writes never expose result bytes; only a
+        requester-bound status view is allowed (and redacted downstream).
         """
+        if run.task.outcome_type == "erp_write_po":
+            tenant = _auth_tenant(request)
+            actor = request.headers.get("x-ewcp-actor", "")
+            pa = run.task.context.get("proposed_action")
+            requester = pa.get("requester") if isinstance(pa, dict) else None
+            if (
+                tenant is None
+                or not isinstance(requester, str)
+                or not _ACTOR_HEADER.fullmatch(actor)
+                or requester != f"{actor}@tenant:{tenant}"
+            ):
+                raise HTTPException(404, f"unknown workrun {run.workrun_id}")
+            if allow_write_status_view:
+                return
+            raise HTTPException(403, "personal ERP result unavailable")
         if run.task.outcome_type != "erp_reads":
             return
+
         tenant = _auth_tenant(request)
         owner = run.task.context.get("delegated_erp_owner")
         actor = request.headers.get("x-ewcp-actor", "")
@@ -1059,10 +1082,174 @@ def create_app(
             or actor != owner
         ):
             raise HTTPException(404, f"unknown workrun {run.workrun_id}")
-        raise HTTPException(
-            403,
-            "personal ERP WorkRun content requires a current Frappe permission resolver",
+
+        from ewcp.delegated_site import GuardAccept, evaluate_delegated_guard
+
+        site_config = getattr(app.state, "delegated_erp_site_config", None)
+        accepted = evaluate_delegated_guard(
+            list(request.headers.raw),
+            site_config,
+            route="erp_reads",
+            tenant_mode="configured",
         )
+        if not isinstance(accepted, GuardAccept) or accepted.actor != actor:
+            raise HTTPException(403, "personal ERP result unavailable")
+
+        def unavailable() -> HTTPException:
+            return HTTPException(403, "personal ERP result unavailable")
+
+        def load_bound_json(deliverable, expected_kind: str):
+            if deliverable.kind != expected_kind or not deliverable.uri:
+                raise unavailable()
+            task_dir = (work_dir / run.task.task_id).resolve()
+            path = Path(deliverable.uri).resolve()
+            try:
+                path.relative_to(task_dir)
+            except ValueError as exc:
+                raise unavailable() from exc
+            try:
+                content = path.read_bytes()
+                if hashlib.sha256(content).hexdigest() != deliverable.sha256:
+                    raise unavailable()
+                return json.loads(content)
+            except (OSError, ValueError) as exc:
+                raise unavailable() from exc
+
+        # Every attempt's result must be paired with its exact evidence
+        # digest; historical attempts remain reachable in WorkRun views.
+        attempt_bindings: list[tuple[dict, dict]] = []
+        if not run.attempts:
+            raise unavailable()
+        for attempt in run.attempts:
+            evidence_refs = [
+                d for d in attempt.deliverables
+                if d.deliverable_id == "erp-read-evidence"
+            ]
+            result_refs = [
+                d for d in attempt.deliverables
+                if d.deliverable_id == "erp-read-result"
+            ]
+            if len(evidence_refs) != 1 or len(result_refs) != 1:
+                raise unavailable()
+            evidence = load_bound_json(evidence_refs[0], "evidence_json")
+            result = load_bound_json(result_refs[0], "result_json")
+            if not isinstance(evidence, dict) or not isinstance(result, dict):
+                raise unavailable()
+            attempt_bindings.append((evidence, result))
+
+        context = run.task.context
+        capability = context.get("capability")
+        if capability not in {"erp_read_doc", "erp_read_list"}:
+            raise unavailable()
+        principals = [e.get("principal") for e, _ in attempt_bindings]
+        if (
+            not principals
+            or any(not isinstance(value, str) or not value for value in principals)
+            or len(set(principals)) != 1
+            or accepted.subject != principals[0]
+        ):
+            raise unavailable()
+
+        from ewcp.outcomes.erp_reads.source_refs import require_source_refs
+
+        expected_site = getattr(site_config, "base", None)
+        if not isinstance(expected_site, str) or not expected_site:
+            raise unavailable()
+        try:
+            require_source_refs(
+                tenant_id=run.task.tenant_id,
+                context=context,
+                attempt_bindings=attempt_bindings,
+                expected_site=expected_site,
+                store=store,
+            )
+        except Exception as exc:  # noqa: BLE001 — any provenance deny is fixed
+            raise unavailable() from exc
+
+        from ewcp.erp_delegation import delegated_erp_call
+        from ewcp.outcomes.erp_reads import ErpClient
+        from ewcp.outcomes.erp_reads.pipeline import _as_dict, _as_list
+
+        try:
+            with delegated_erp_call(
+                auth_kind=accepted.auth_kind,
+                material=accepted.material,
+                site=accepted.site,
+                request_base=expected_site,
+                expected_frappe_user=accepted.subject,
+                tenant_id=run.task.tenant_id,
+                actor=actor,
+                workrun_id=run.workrun_id,
+            ):
+                client = ErpClient.from_env()
+                try:
+                    for evidence, stored_result in attempt_bindings:
+                        refs = evidence["source_doc_ids"]
+                        doctype = evidence["doctype"]
+                        if capability == "erp_read_doc":
+                            requested_name = context.get("name")
+                            stored_document = stored_result.get("document")
+                            if (
+                                not isinstance(requested_name, str)
+                                or refs != [requested_name]
+                                or not isinstance(stored_document, dict)
+                                or stored_document.get("name") != requested_name
+                            ):
+                                raise unavailable()
+                            current_document = client.read_doc(
+                                doctype,
+                                requested_name,
+                                _as_list(context.get("fields")) or None,
+                            )
+                            current_result = {"document": current_document}
+                        else:
+                            stored_rows = stored_result.get("rows")
+                            if not isinstance(stored_rows, list):
+                                raise unavailable()
+                            row_names = [
+                                row.get("name")
+                                for row in stored_rows
+                                if isinstance(row, dict)
+                            ]
+                            if (
+                                len(row_names) != len(stored_rows)
+                                or not all(
+                                    isinstance(name, str) and name
+                                    for name in row_names
+                                )
+                                or len(set(row_names)) != len(row_names)
+                                or refs != row_names
+                            ):
+                                raise unavailable()
+                            page = client.list_docs(
+                                doctype,
+                                fields=_as_list(context.get("fields")) or ["name"],
+                                filters=_as_dict(context.get("filters")) or None,
+                                limit=int(context.get("limit") or 20),
+                            )
+                            current_rows = page.get("data") or []
+                            current_names = [
+                                row.get("name")
+                                for row in current_rows
+                                if isinstance(row, dict)
+                            ]
+                            if (
+                                len(current_names) != len(current_rows)
+                                or current_names != refs
+                            ):
+                                raise unavailable()
+                            current_result = {
+                                "rows": current_rows,
+                                "has_next_page": bool(page.get("has_next_page")),
+                            }
+                        if current_result != stored_result:
+                            raise unavailable()
+                finally:
+                    client._http.close()
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001 — fixed local denial
+            raise unavailable() from exc
 
     def _denied_source_error(tenant: str, pa) -> ProposalError | None:
         """R2-07 deny-use gate: a governed write whose declared
@@ -1352,7 +1539,7 @@ def create_app(
         out["payload"] = canonical_payload(pa)
         return out
 
-    def _run_view(run) -> dict:
+    def _run_view(run, *, redact_personal_erp_write_result: bool = False) -> dict:
         # WP-A5a correlation echo: the invoke route stamps this subtree
         # at dispatch; on every other intake (/tasks, schedule, email)
         # it is absent and the echo fields read None rather than
@@ -1504,6 +1691,49 @@ def create_app(
             ]
             if throws:
                 view["error"] = throws[-1].get("error")
+        pa = run.task.context.get("proposed_action")
+        pending_write_proposal = (
+            run.task.outcome_type == "erp_write_po"
+            and run.status is TaskStatus.AWAITING_APPROVAL
+            and not run.attempts
+            and isinstance(pa, dict)
+            and pa.get("write") is None
+        )
+        if (
+            redact_personal_erp_write_result
+            and run.task.outcome_type == "erp_write_po"
+            and not pending_write_proposal
+        ):
+            # Only a known pre-execute proposal/approval view carries its
+            # payload. Post-execution, legacy, or ambiguous runs expose
+            # lifecycle status only, never stored ERP content.
+            view["proposed_action"] = {
+                "status": pa.get("status") if isinstance(pa, dict) else None,
+                "result_redacted": True,
+            }
+            view["deliverables"] = []
+            view["attempts"] = []
+            view = {
+                key: value
+                for key, value in view.items()
+                if key
+                in {
+                    "workrun_id",
+                    "tenant_id",
+                    "outcome_type",
+                    "status",
+                    "step_label",
+                    "capability_id",
+                    "contract_version",
+                    "invocation_id",
+                    "execution_run_id",
+                    "thread_id",
+                    "proposed_action",
+                    "spend",
+                    "deliverables",
+                    "attempts",
+                }
+            }
         return view
 
     def _read_zip_payloads(
@@ -3210,8 +3440,10 @@ def create_app(
     @app.get("/workruns/{workrun_id}")
     def get_run(workrun_id: str, request: Request):
         run = _load_scoped(workrun_id, request)
-        _guard_personal_erp_run_read(run, request)
-        return _run_view(run)
+        _guard_personal_erp_run_read(
+            run, request, allow_write_status_view=True
+        )
+        return _run_view(run, redact_personal_erp_write_result=True)
 
     @app.get("/metrics/summary")
     def metrics_summary(
@@ -4873,10 +5105,15 @@ def create_app(
         if not runs:
             raise HTTPException(404, f"unknown thread {thread_id}")
         for run in runs:
-            _guard_personal_erp_run_read(run, request)
+            _guard_personal_erp_run_read(
+                run, request, allow_write_status_view=True
+            )
         return {
             "thread_id": thread_id,
-            "runs": [_run_view(r) for r in runs],
+            "runs": [
+                _run_view(r, redact_personal_erp_write_result=True)
+                for r in runs
+            ],
         }
 
     @app.post("/intake/email")
@@ -5324,10 +5561,11 @@ def create_app(
         if full:
             try:
                 manifest_run = store.load_run(m.workrun_id)
-            except Exception:
-                manifest_run = None
-            if manifest_run is not None:
-                _guard_personal_erp_run_read(manifest_run, request)
+            except Exception as exc:
+                raise HTTPException(
+                    403, "manifest owner unavailable"
+                ) from exc
+            _guard_personal_erp_run_read(manifest_run, request)
         return {
             "manifest": (
                 _manifest_view(m) if full else _redacted_manifest_view(m)

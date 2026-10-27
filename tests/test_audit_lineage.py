@@ -144,7 +144,9 @@ def _propose(c, pa=None):
 
 
 def _approve_and_execute(c, wid):
-    run = c.get(f"/workruns/{wid}", headers=H_A).json()
+    # RB2: the governed-write status view is requester-bound; the requester
+    # polls its own proposal to find the bound approval decision.
+    run = c.get(f"/workruns/{wid}", headers={**H_A, **REQ}).json()
     did = next(
         d["decision_id"]
         for d in run["pending_questions"]
@@ -255,7 +257,8 @@ def test_integrity_empty_chain_ok(env):
 def test_integrity_detects_deleted_receipt(env):
     c = env["client"]
     wid = _propose(c).json()["workrun_id"]
-    did = c.get(f"/workruns/{wid}", headers=H_A).json()[
+    # RB2: requester-bound status view (see _approve_and_execute).
+    did = c.get(f"/workruns/{wid}", headers={**H_A, **REQ}).json()[
         "pending_questions"
     ][0]["decision_id"]
     db = _raw_db(env)
@@ -270,7 +273,8 @@ def test_integrity_detects_deleted_receipt(env):
 def test_integrity_detects_altered_receipt(env):
     c = env["client"]
     wid = _propose(c).json()["workrun_id"]
-    did = c.get(f"/workruns/{wid}", headers=H_A).json()[
+    # RB2: requester-bound status view (see _approve_and_execute).
+    did = c.get(f"/workruns/{wid}", headers={**H_A, **REQ}).json()[
         "pending_questions"
     ][0]["decision_id"]
     db = _raw_db(env)
