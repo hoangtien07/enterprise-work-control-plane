@@ -63,6 +63,61 @@ def _is_total_row_marker(row: dict) -> bool:
     )
 
 
+# frappe.desk.query_report.add_total_row (installed source): the wrapper
+# appends a positional total row only when the report's add_total_row is
+# truthy, the result is non-empty and skip_total_row is falsy. That row is
+# [""] * len(columns); numeric fieldtypes are summed, Link/Currency cells
+# copy the first data row's value, and only a non-numeric/date/time first
+# column receives a translated label.
+_NATIVE_TOTAL_NUMERIC = frozenset(
+    {"Currency", "Int", "Float", "Percent", "Duration"})
+_NATIVE_TOTAL_NO_LABEL = frozenset(
+    {"Currency", "Int", "Float", "Percent", "Date", "Datetime", "Time"})
+
+
+def _is_native_total_row(row, columns, first_row, msg) -> bool:
+    """Recognise ONLY the trailing positional total row the Frappe wrapper
+    appends. Any ambiguity (flags, column metadata, length, identity or
+    non-numeric cells) returns False so the caller fails closed."""
+    if not msg.get("add_total_row") or msg.get("skip_total_row"):
+        return False
+    if not isinstance(columns, list) or not columns:
+        return False
+    if any(not isinstance(col, dict) for col in columns):
+        return False
+    names = [col.get("fieldname") for col in columns]
+    if any(not isinstance(name, str) or not name for name in names):
+        return False
+    if len(set(names)) != len(names):
+        return False
+    if not isinstance(row, (list, tuple)) or len(row) != len(columns):
+        return False
+    if not isinstance(first_row, dict):
+        return False
+    for idx, (col, value) in enumerate(zip(columns, row)):
+        blank = value is None or value == ""
+        fieldtype = col.get("fieldtype")
+        if fieldtype in _NATIVE_TOTAL_NUMERIC:
+            if blank:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return False
+            continue
+        if fieldtype == "Link" and col.get("options") == "Currency":
+            if value != first_row.get(col["fieldname"]):
+                return False
+            continue
+        if idx == 0 and fieldtype not in _NATIVE_TOTAL_NO_LABEL:
+            if blank:
+                continue
+            if not isinstance(value, str) or not value.strip():
+                return False
+            continue
+        if not blank:
+            return False
+    return True
+
+
 # A4a surface: only these DocTypes are read-listable / doc-readable in
 # the skeleton. The allowlist is a *pack* choice (matches the contract's
 # read surface); ERP-side role perms still apply underneath.
@@ -321,22 +376,40 @@ class ErpReadsPipeline:
                     "malformed_response", 0,
                     "Accounts Payable envelope lacks a message.result list",
                 )
-            # A row that is not an object is unsupported data for this
-            # report — typed failure, never a silent drop or an empty.
-            if any(not isinstance(r, dict) for r in res):
+            rows = list(res)
+            dropped = 0
+            total_kind = None
+            flagged = bool(msg.get("add_total_row"))
+            # Only the TRAILING entry may be the wrapper's positional total
+            # row; a non-object row anywhere else is malformed data, never
+            # silently dropped.
+            if any(not isinstance(r, dict) for r in rows[:-1]):
                 raise ErpApiError(
                     "malformed_response", 0,
                     "Accounts Payable returned a non-object row",
                 )
-            rows = list(res)
-            # Source-derived total-row identity — a real final data row
-            # is NEVER dropped: only the flagged subtotal marker is.
-            dropped = 0
-            marker_last = bool(rows) and _is_total_row_marker(rows[-1])
-            flagged = bool(msg.get("add_total_row"))
-            if flagged and marker_last:
+            if rows and not isinstance(rows[-1], dict):
+                if not _is_native_total_row(
+                        rows[-1], msg.get("columns"), rows[0], msg):
+                    raise ErpApiError(
+                        "malformed_response", 0,
+                        "Accounts Payable returned an unsupported "
+                        "positional row",
+                    )
                 rows = rows[:-1]
                 dropped = 1
+                total_kind = "positional"
+            # Source-derived dict subtotal (existing source-proved shape) —
+            # a real final data row is NEVER dropped: only the flagged
+            # subtotal marker is.
+            marker_last = (
+                bool(rows) and isinstance(rows[-1], dict)
+                and _is_total_row_marker(rows[-1])
+            )
+            if flagged and marker_last:
+                rows = rows[:-1]
+                dropped += 1
+                total_kind = "marker"
             # Voucher identity is captured BEFORE output projection so
             # requested_fields minimization cannot erase lineage.
             source_doc_ids = [
@@ -359,6 +432,7 @@ class ErpReadsPipeline:
                 "data_revision": None,
                 "software_revision": None,
                 "total_rows_dropped": dropped,
+                "total_row_kind": total_kind,
                 # F4: a marker-shaped trailing row without the envelope
                 # flag is kept (never blindly dropped) and recorded so
                 # the unverified variant is visible, not silently misread.

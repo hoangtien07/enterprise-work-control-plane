@@ -48,6 +48,61 @@ _AP_ROW = {
     "supplier_group": "Services", "bill_no": "INV-9", "age": 44,
 }
 
+# Sanitized snapshot of the real nonempty Accounts Payable envelope recorded
+# from the local dev site (ap-local-integration/ap_probe_2026-10-29.json):
+# one normalized dict invoice row plus the positional total row that
+# frappe.desk.query_report.add_total_row appends. Labels/widths are omitted
+# (parser-irrelevant); fieldname/fieldtype/options are exact.
+_NATIVE_COLUMNS = [
+    {"fieldname": "posting_date", "fieldtype": "Date", "options": None},
+    {"fieldname": "party_type", "fieldtype": "Data", "options": None},
+    {"fieldname": "party", "fieldtype": "Dynamic Link", "options": "party_type"},
+    {"fieldname": "party_account", "fieldtype": "Link", "options": "Account"},
+    {"fieldname": "cost_center", "fieldtype": "Data", "options": None},
+    {"fieldname": "project", "fieldtype": "Link", "options": "Project"},
+    {"fieldname": "voucher_type", "fieldtype": "Data", "options": None},
+    {"fieldname": "voucher_no", "fieldtype": "Dynamic Link",
+     "options": "voucher_type"},
+    {"fieldname": "due_date", "fieldtype": "Date", "options": None},
+    {"fieldname": "bill_no", "fieldtype": "Data", "options": None},
+    {"fieldname": "bill_date", "fieldtype": "Date", "options": None},
+    {"fieldname": "invoiced", "fieldtype": "Currency", "options": "currency"},
+    {"fieldname": "paid", "fieldtype": "Currency", "options": "currency"},
+    {"fieldname": "credit_note", "fieldtype": "Currency", "options": "currency"},
+    {"fieldname": "outstanding", "fieldtype": "Currency", "options": "currency"},
+    {"fieldname": "age", "fieldtype": "Int", "options": None},
+    {"fieldname": "range0", "fieldtype": "Currency", "options": "currency"},
+    {"fieldname": "range1", "fieldtype": "Currency", "options": "currency"},
+    {"fieldname": "range2", "fieldtype": "Currency", "options": "currency"},
+    {"fieldname": "range3", "fieldtype": "Currency", "options": "currency"},
+    {"fieldname": "range4", "fieldtype": "Currency", "options": "currency"},
+    {"fieldname": "range5", "fieldtype": "Currency", "options": "currency"},
+    {"fieldname": "currency", "fieldtype": "Link", "options": "Currency"},
+    {"fieldname": "supplier_group", "fieldtype": "Link",
+     "options": "Supplier Group"},
+]
+
+_NATIVE_TOTAL = ["", "", "", "", "", "", "", "", "", "", "", 100.0, "", "",
+                 100.0, "", "", 100.0, "", "", "", "", "USD", ""]
+
+_NATIVE_ROW = {
+    "account_currency": "USD", "age": 0, "bill_date": "2026-10-20",
+    "bill_no": "EWCP-AP-20261028-01", "cost_center": None,
+    "credit_note": 0.0, "credit_note_in_account_currency": 0.0,
+    "currency": "USD", "due_date": "2026-10-20",
+    "invoice_grand_total": 100.0, "invoiced": 100.0,
+    "invoiced_in_account_currency": 100.0, "name": "ACC-PINV-2026-00001",
+    "outstanding": 100.0, "outstanding_in_account_currency": 100.0,
+    "paid": 0.0, "paid_in_account_currency": 0.0,
+    "party": "EWCP Dev Supplier A1", "party_account": "Creditors - EDA",
+    "party_type": "Supplier", "posting_date": "2026-10-28",
+    "project": None, "range0": 0.0, "range1": 100.0, "range2": 0.0,
+    "range3": 0.0, "range4": 0.0, "range5": 0.0, "remarks": None,
+    "supplier_group": "Services", "supplier_name": "EWCP Dev Supplier A1",
+    "total_due": 100.0, "voucher_no": "ACC-PINV-2026-00001",
+    "voucher_type": "Purchase Invoice",
+}
+
 
 class _ApSite:
     """Fake Frappe site emitting a real-shaped query_report envelope."""
@@ -421,6 +476,134 @@ def test_payables_non_dict_row_is_typed_malformed(tmp_path):
     assert not (tmp_path / "out" / "r1" / "erp_read_result.json").exists()
 
 
+# -- native positional total row (frappe query_report.add_total_row) ---------
+
+
+def _native_msg(**over):
+    msg = {
+        "result": [dict(_NATIVE_ROW), list(_NATIVE_TOTAL)],
+        "columns": [dict(c) for c in _NATIVE_COLUMNS],
+        "skip_total_row": 0,
+        "add_total_row": True,
+        "execution_time": 0.01,
+    }
+    msg.update(over)
+    return msg
+
+
+def _mut_mid_list(msg):
+    msg["result"] = [dict(_NATIVE_ROW), list(_NATIVE_TOTAL), dict(_NATIVE_ROW)]
+    return msg
+
+
+def _mut_short_total(msg):
+    msg["result"] = [dict(_NATIVE_ROW), list(_NATIVE_TOTAL)[:-1]]
+    return msg
+
+
+def _mut_identity_cell(msg):
+    total = list(_NATIVE_TOTAL)
+    total[2] = "EWCP Dev Supplier A1"  # party column
+    msg["result"] = [dict(_NATIVE_ROW), total]
+    return msg
+
+
+def _mut_duplicate_columns(msg):
+    msg["columns"][1]["fieldname"] = "posting_date"
+    return msg
+
+
+def _mut_missing_fieldname(msg):
+    del msg["columns"][0]["fieldname"]
+    return msg
+
+
+def _mut_flag_off(msg):
+    msg["add_total_row"] = False
+    return msg
+
+
+def _mut_skip_flag(msg):
+    msg["skip_total_row"] = 1
+    return msg
+
+
+def _mut_non_numeric_amount(msg):
+    total = list(_NATIVE_TOTAL)
+    total[11] = "abc"  # invoiced (Currency)
+    msg["result"] = [dict(_NATIVE_ROW), total]
+    return msg
+
+
+def _mut_currency_mismatch(msg):
+    total = list(_NATIVE_TOTAL)
+    total[22] = "EUR"  # currency (Link/Currency) must copy the first row
+    msg["result"] = [dict(_NATIVE_ROW), total]
+    return msg
+
+
+def _mut_only_total(msg):
+    msg["result"] = [list(_NATIVE_TOTAL)]
+    return msg
+
+
+def _mut_no_columns(msg):
+    msg["columns"] = None
+    return msg
+
+
+def test_payables_native_positional_total_row_exact_envelope(tmp_path):
+    """The exact preserved nonempty envelope: one invoice + trailing
+    positional total. The total is dropped and counted; the invoice is
+    observed with canonical provenance and honest axes."""
+    site = _ApSite(msg=_native_msg())
+    p = _pipe(tmp_path, _client(site))
+    _run(p)
+    res = json.loads(
+        (tmp_path / "out" / "r1" / "erp_read_result.json").read_text())
+    ev = json.loads((tmp_path / "out" / "r1" / "evidence.json").read_text())
+    assert res["row_count"] == 1
+    row = res["report_result"][0]
+    assert row["voucher_no"] == "ACC-PINV-2026-00001"
+    assert row["outstanding"] == 100.0
+    assert row["currency"] == "USD"
+    assert "remarks" not in row and "name" not in row
+    assert ev["total_rows_dropped"] == 1
+    assert ev["total_row_kind"] == "positional"
+    assert ev["source_doc_ids"] == ["ACC-PINV-2026-00001"]
+    assert ev["report"] == "Accounts Payable"
+    assert ev["doctype"] == ""
+    assert ev["coverage"] == "declared"
+    assert ev["temporal_consistency"] == "unknown"
+    assert ev["data_revision"] is None
+
+
+@pytest.mark.parametrize("mutate", [
+    _mut_mid_list,
+    _mut_short_total,
+    _mut_identity_cell,
+    _mut_duplicate_columns,
+    _mut_missing_fieldname,
+    _mut_flag_off,
+    _mut_skip_flag,
+    _mut_non_numeric_amount,
+    _mut_currency_mismatch,
+    _mut_only_total,
+    _mut_no_columns,
+], ids=[
+    "mid_list", "short_total", "identity_cell", "duplicate_columns",
+    "missing_fieldname", "flag_off", "skip_flag", "non_numeric_amount",
+    "currency_mismatch", "only_total", "no_columns",
+])
+def test_payables_native_positional_total_rejects_malformed(tmp_path, mutate):
+    site = _ApSite(msg=mutate(_native_msg()))
+    p = _pipe(tmp_path, _client(site))
+    with pytest.raises(ErpApiError) as ei:
+        _run(p)
+    assert ei.value.error_class == "malformed_response"
+    assert not (tmp_path / "out" / "r1" / "erp_read_result.json").exists()
+
+
 # -- durable governed-path regressions (real engine + gateway) ----------------
 
 
@@ -473,6 +656,28 @@ def test_payables_governed_dispatch_seals_through_real_path(tmp_path):
     manifest = engine.close(run, _checks(p))
     assert "ap_observation_contract" in {c.name for c in manifest.checks}
     assert run.status is TaskStatus.VERIFIED
+
+
+def test_payables_native_total_governed_seal(tmp_path):
+    """Same exact preserved envelope through the real engine: one 100 USD
+    invoice sealed, positional total counted, canonical labels."""
+    site = _ApSite(msg=_native_msg())
+    p = _governed_pipe(tmp_path, site)
+    engine = _governed_engine(p)
+    with delegated_erp_call(request_base=SITE):
+        run = engine.run(p.task, ExecutionStrategy.DETERMINISTIC)
+    assert run.status is TaskStatus.CANDIDATE_COMPLETE
+    manifest = engine.close(run, _checks(p))
+    assert "ap_observation_contract" in {c.name for c in manifest.checks}
+    assert run.status is TaskStatus.VERIFIED
+    res = json.loads((p.out_dir / "erp_read_result.json").read_text())
+    ev = json.loads((p.out_dir / "evidence.json").read_text())
+    assert res["row_count"] == 1
+    assert res["report_result"][0]["outstanding"] == 100.0
+    assert ev["total_rows_dropped"] == 1
+    assert ev["total_row_kind"] == "positional"
+    assert ev["source_doc_ids"] == ["ACC-PINV-2026-00001"]
+    assert ev["coverage"] == "declared"
 
 
 def test_payables_missing_grant_denies_before_network(tmp_path):
