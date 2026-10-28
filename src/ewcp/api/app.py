@@ -1179,13 +1179,15 @@ def create_app(
 
             Same fixed report and constructed query as the producer, parsed by
             the SAME ``parse_ap_report`` normalization (one positional-total
-            contract). The current pre-projection row identities must equal the
-            stored evidence refs, and the caller compares the returned view to
-            the stored one — any identity/field/value/disappearance difference
-            denies. Zero rows is an honest empty view, not a denial.
+            contract) and reduced by the SAME ``ap_row_identities`` rule. The
+            current ordered pre-projection identities, the retained
+            non-document row count and the projected view must equal the stored
+            evidence/result — any identity/order/multiplicity/field/value/
+            disappearance difference denies. Zero rows is an honest empty view,
+            not a denial.
             """
             from ewcp.outcomes.erp_reads.pipeline import parse_ap_report
-            from ewcp.outcomes.erp_reads.source_refs import ap_row_refs
+            from ewcp.outcomes.erp_reads.source_refs import ap_row_identities
 
             company = str(context.get("company") or "")
             supplier = str(context.get("supplier") or "")
@@ -1204,12 +1206,13 @@ def create_app(
             pre_rows, current_rows, _axes = parse_ap_report(
                 rep, _as_list(context.get("requested_fields"))
             )
-            current_refs, current_names = ap_row_refs(
+            current = ap_row_identities(
                 str(evidence.get("erp_site_id") or ""), pre_rows
             )
             if (
-                current_names != evidence.get("source_doc_ids")
-                or current_refs != evidence.get("source_refs")
+                current.names != evidence.get("source_doc_ids")
+                or current.refs != evidence.get("source_refs")
+                or current.identityless != evidence.get("identityless_rows")
             ):
                 raise unavailable()
             return {

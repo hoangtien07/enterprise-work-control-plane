@@ -17,7 +17,7 @@ from ewcp.outcomes.erp_reads.source_refs import (
     SOURCE_REF_SCHEMA,
     SourceRefConfigError,
     SourceRefDenied,
-    ap_row_refs,
+    ap_row_identities,
     build_result_refs,
     canonical_site_origin,
     doc_ref,
@@ -428,20 +428,27 @@ AP_CTX = {
 }
 
 
-def _ap_evidence(context=AP_CTX, rows=None, site=SITE, *, refs=None, scope=None):
+def _ap_evidence(context=AP_CTX, rows=None, site=SITE, *, refs=None, scope=None,
+                 identityless=None, complete=None):
     rows = rows if rows is not None else [
         {"voucher_type": "Purchase Invoice", "voucher_no": "ACC-PINV-2026-00001"},
     ]
     capability, target, params = scope_binding(context)
-    ap_refs, names = ap_row_refs(site, rows)
+    identities = ap_row_identities(site, rows)
     return {
         "capability": capability,
         "doctype": "",
         "report": AP_REPORT,
         "source_ref_schema": SOURCE_REF_SCHEMA,
         "erp_site_id": site,
-        "source_doc_ids": names,
-        "source_refs": ap_refs if refs is None else refs,
+        "source_doc_ids": identities.names,
+        "source_refs": identities.refs if refs is None else refs,
+        "identityless_rows": (
+            identities.identityless if identityless is None else identityless
+        ),
+        "source_refs_complete": (
+            identities.identityless == 0 if complete is None else complete
+        ),
         "source_scope_ref": scope_ref(site, capability, target, params) if scope is None else scope,
     }
 
@@ -456,22 +463,107 @@ def test_ap_canonical_refs_bind_each_row_identity():
         (SITE, "Purchase Invoice", "ACC-PINV-1"),
         (SITE, "Purchase Invoice", "ACC-PINV-2"),
     ]
+    assert evidence["source_refs_complete"] is True
     _check(AP_CTX, evidence)
 
 
 def test_ap_unapproved_voucher_type_fails_closed():
     with pytest.raises(SourceRefDenied):
-        ap_row_refs(SITE, [{"voucher_type": "Journal Entry", "voucher_no": "JE-1"}])
+        ap_row_identities(SITE, [{"voucher_type": "Journal Entry", "voucher_no": "JE-1"}])
     with pytest.raises(SourceRefDenied):
-        ap_row_refs(SITE, [{"voucher_no": "NO-TYPE"}])
+        ap_row_identities(SITE, [{"voucher_no": "NO-TYPE"}])
     with pytest.raises(SourceRefDenied):
-        ap_row_refs(SITE, [{"voucher_type": "Purchase Invoice", "voucher_no": ""}])
+        ap_row_identities(SITE, [{"voucher_type": "Purchase Invoice", "voucher_no": ""}])
 
 
-def test_ap_doctype_bearing_context_denies():
+# -- F1: the unflagged subtotal marker keeps its row, not a fake ref ---------
+
+_MARKER_ROW = {"party": "Total", "bold": 1, "outstanding": "1000000"}
+_VOUCHER_ROW = {"voucher_type": "Purchase Invoice", "voucher_no": "ACC-PINV-1",
+                "party": "Supplier A1", "outstanding": "100"}
+
+
+def test_ap_unflagged_marker_keeps_partial_lineage():
+    identities = ap_row_identities(SITE, [_VOUCHER_ROW, _MARKER_ROW])
+    assert identities.names == ["ACC-PINV-1"]
+    assert [parse_doc_ref(r["native_id"]) for r in identities.refs] == [
+        (SITE, "Purchase Invoice", "ACC-PINV-1"),
+    ]
+    assert identities.identityless == 1
+
+    evidence = _ap_evidence(rows=[_VOUCHER_ROW, _MARKER_ROW])
+    assert evidence["source_refs_complete"] is False
+    _check(AP_CTX, evidence)  # partial lineage is honest, not a denial
+
+
+def test_ap_identityless_row_must_be_the_source_grounded_marker():
+    # A business row cannot drop its voucher to become "identity-less".
+    with pytest.raises(SourceRefDenied):
+        ap_row_identities(SITE, [{"party": "Supplier A1", "outstanding": "100"}])
+    with pytest.raises(SourceRefDenied):
+        ap_row_identities(SITE, [{"party": "Total", "bold": 0}])
+    # A marker-shaped row that still names a voucher is a PARTIAL identity.
+    with pytest.raises(SourceRefDenied):
+        ap_row_identities(SITE, [{"party": "Total", "bold": 1,
+                                  "voucher_no": "ACC-PINV-1"}])
+
+
+def test_ap_partial_identity_denies_both_directions():
+    with pytest.raises(SourceRefDenied):
+        ap_row_identities(SITE, [{"voucher_type": "Purchase Invoice"}])
+    with pytest.raises(SourceRefDenied):
+        ap_row_identities(SITE, [{"voucher_no": "ACC-PINV-1"}])
+
+
+def test_ap_identityless_count_cannot_erase_a_real_ref():
+    evidence = _ap_evidence(rows=[_VOUCHER_ROW, _MARKER_ROW])
+    broken = dict(evidence, source_refs=[], identityless_rows=2,
+                  source_refs_complete=False)
+    with pytest.raises(SourceRefDenied):
+        _check(AP_CTX, broken)
+
+
+def test_ap_identityless_evidence_must_be_consistent():
     evidence = _ap_evidence()
+    missing = {k: v for k, v in evidence.items() if k != "identityless_rows"}
     with pytest.raises(SourceRefDenied):
-        _check(dict(AP_CTX, doctype="Purchase Invoice"), evidence)
+        _check(AP_CTX, missing)
+    with pytest.raises(SourceRefDenied):
+        _check(AP_CTX, dict(evidence, identityless_rows=1))
+    with pytest.raises(SourceRefDenied):
+        _check(AP_CTX, dict(evidence, identityless_rows=True))
+    with pytest.raises(SourceRefDenied):
+        _check(AP_CTX, dict(evidence, source_refs_complete=False))
+
+
+# -- F2: the legacy AP doctype label is irrelevant, never authoritative ------
+
+def test_ap_doctype_bearing_context_is_ignored_not_widening():
+    evidence = _ap_evidence()
+    labelled = dict(AP_CTX, doctype="Purchase Invoice")
+    # The canonical producing scope is unaffected by the caller's legacy label.
+    assert scope_binding(labelled) == scope_binding(AP_CTX)
+    # It still authorizes ONLY against the canonical fixed-report evidence ...
+    _check(labelled, evidence)
+    # ... and a spoofed evidence doctype is still refused.
+    with pytest.raises(SourceRefDenied):
+        _check(AP_CTX, dict(evidence, doctype="Sales Invoice"))
+
+
+# -- F3: ordered duplicate voucher identity (report rows may repeat) ---------
+
+def test_ap_duplicate_voucher_rows_authorize_in_order():
+    rows = [dict(_VOUCHER_ROW, outstanding="100"),
+            dict(_VOUCHER_ROW, outstanding="40")]
+    evidence = _ap_evidence(rows=rows)
+    assert evidence["source_doc_ids"] == ["ACC-PINV-1", "ACC-PINV-1"]
+    assert len(evidence["source_refs"]) == 2
+    _check(AP_CTX, evidence)
+
+    store = _Store()
+    store.add(TENANT, evidence["source_refs"][1], "deny_reuse")
+    with pytest.raises(SourceRefDenied):
+        _check(AP_CTX, evidence, store)
 
 
 def test_ap_scope_and_identity_mismatch_deny():

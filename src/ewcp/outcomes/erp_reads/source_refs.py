@@ -29,6 +29,12 @@ included) the ref must re-encode to the exact same ``native_id`` bytes.
 Wrong arity, empty segments, malformed percent escapes, invalid UTF-8,
 lowercase/alternate escapes, or a scope digest that is not exactly 32
 lowercase hex are rejected.
+
+AP (``erp_payables_observe``) evidence additionally records
+``identityless_rows`` (retained non-document observations, currently only the
+source-grounded subtotal marker) and ``source_refs_complete`` — so partial
+lineage is stated, never implied to be complete, and the use-time guard can
+require the fresh report to re-derive the same identities and the same count.
 """
 
 from __future__ import annotations
@@ -37,7 +43,7 @@ import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 from urllib.parse import quote, unquote_to_bytes
 
 from ewcp.delegated_site import OriginInvalid, canonical_origin
@@ -209,31 +215,74 @@ def build_result_refs(
     }
 
 
-def ap_row_refs(
-    site: str, rows: Iterable[Mapping[str, Any]]
-) -> tuple[list[dict[str, str]], list[str]]:
-    """Pre-projection AP row identities → (canonical doc refs, voucher numbers).
+def is_ap_non_document_row(row: Mapping[str, Any]) -> bool:
+    """The ONE row shape that may be retained without a document identity.
 
-    Each report row names its OWN ``voucher_type`` + ``voucher_no``; the type
-    must be an approved native type, so a row claiming any other document kind
-    fails closed instead of minting a ref for a document this capability never
-    read. Callers pass rows captured BEFORE output projection, so
-    ``requested_fields`` minimization cannot erase lineage.
+    Frappe's ``init_subtotal_row("Total")`` marker is ``{party: 'Total',
+    bold: 1}`` with no voucher fields. The parser keeps it as an ambiguous
+    observation when the envelope's ``add_total_row`` flag is absent (it
+    cannot prove the row is a total), so provenance must keep it too — but
+    with NO fabricated document ref. The exception is deliberately narrow:
+    any other identity-less row fails closed, so a real business record can
+    never be smuggled through as a "non-document" observation.
+    """
+    return (
+        row.get("party") == "Total"
+        and bool(row.get("bold"))
+        and not row.get("voucher_no")
+        and not row.get("voucher_type")
+    )
+
+
+class ApRowIdentities(NamedTuple):
+    """Pre-projection AP identities, in native row order.
+
+    ``refs``/``names`` hold one entry per document-naming row (a repeated
+    approved voucher keeps its own ordered entry); ``identityless`` counts
+    the retained non-document rows, so callers can record honest partial
+    lineage instead of claiming complete coverage.
+    """
+
+    refs: list[dict[str, str]]
+    names: list[str]
+    identityless: int
+
+
+def ap_row_identities(
+    site: str, rows: Iterable[Mapping[str, Any]]
+) -> ApRowIdentities:
+    """Pre-projection AP row identities → (refs, voucher numbers, identityless).
+
+    Each report row that names a document contributes exactly one canonical
+    ref, in row order. A row with only ONE of the two identity fields is a
+    partial identity and fails closed — a real row can never drop its voucher
+    to become "identity-less". A row with neither field is admitted only when
+    it is the source-grounded subtotal marker (:func:`is_ap_non_document_row`);
+    it is counted, never given a ref. Callers pass rows captured BEFORE output
+    projection, so ``requested_fields`` minimization cannot erase lineage.
     """
     refs: list[dict[str, str]] = []
     names: list[str] = []
+    identityless = 0
     for row in rows:
         if not isinstance(row, Mapping):
             raise SourceRefDenied("AP row is not an object")
         voucher_type = row.get("voucher_type")
         voucher_no = row.get("voucher_no")
-        if not isinstance(voucher_type, str) or voucher_type not in AP_VOUCHER_TYPES:
+        has_type = isinstance(voucher_type, str) and voucher_type != ""
+        has_no = isinstance(voucher_no, str) and voucher_no != ""
+        if not has_type and not has_no:
+            if not is_ap_non_document_row(row):
+                raise SourceRefDenied("AP row has no document identity")
+            identityless += 1
+            continue
+        if not (has_type and has_no):
+            raise SourceRefDenied("AP row identity is partial")
+        if voucher_type not in AP_VOUCHER_TYPES:
             raise SourceRefDenied("AP row voucher_type is not an approved native type")
-        if not isinstance(voucher_no, str) or not voucher_no:
-            raise SourceRefDenied("AP row voucher_no is missing")
         refs.append(doc_ref(site, voucher_type, voucher_no))
         names.append(voucher_no)
-    return refs, names
+    return ApRowIdentities(refs, names, identityless)
 
 
 # -- scope normalization shared by producer and guard helper ------------------
@@ -337,7 +386,6 @@ def _check_tombstones(
 def _require_ap_source_refs(
     *,
     tenant_id: str,
-    context: Mapping[str, Any],
     bindings: list[tuple[Mapping[str, Any], Mapping[str, Any]]],
     expected_site: str,
     expected_scope: Mapping[str, Any],
@@ -345,14 +393,17 @@ def _require_ap_source_refs(
 ) -> None:
     """AP personal result: canonical per-voucher refs + the fixed report scope.
 
-    AP is report-based: every row names its own native voucher type+number, so
-    the canonical refs are the *rows*, not a caller doctype. The scope ref binds
-    the fixed ``Accounts Payable`` query (company/supplier/as-of/fields). A
-    legacy/doctype-bearing/mismatched evidence set denies before any ERP client
-    is constructed.
+    AP is report-based: every document-naming row carries its own native
+    voucher type+number, so the canonical refs are the *rows*, not a caller
+    doctype. The scope ref binds the fixed ``Accounts Payable`` query
+    (company/supplier/as-of/fields), so a caller's legacy ``doctype`` label is
+    irrelevant here — it neither reaches the producing query nor the binding
+    (``scope_binding`` excludes it) and the EVIDENCE doctype must stay empty,
+    which is the authoritative check. Report rows may repeat an approved
+    voucher, so refs are validated in ORDER with multiplicity preserved (no
+    doc/list-style global uniqueness). Legacy or mismatched evidence denies
+    before any ERP client is constructed.
     """
-    if str(context.get("doctype") or ""):
-        raise SourceRefDenied("AP read must not carry a doctype")
     if not bindings:
         raise SourceRefDenied("no attempt evidence")
     for evidence, _result in bindings:
@@ -369,13 +420,20 @@ def _require_ap_source_refs(
             raise SourceRefDenied("legacy evidence without source refs")
         if evidence.get("erp_site_id") != expected_site:
             raise SourceRefDenied("evidence site mismatch")
+        identityless = evidence.get("identityless_rows")
+        if (
+            isinstance(identityless, bool)
+            or not isinstance(identityless, int)
+            or identityless < 0
+        ):
+            raise SourceRefDenied("identityless observation count is malformed")
+        if evidence.get("source_refs_complete") is not (identityless == 0):
+            raise SourceRefDenied("source ref completeness is inconsistent")
         doc_ids = evidence.get("source_doc_ids")
         if not isinstance(doc_ids, list) or any(
             not isinstance(value, str) or not value for value in doc_ids
         ):
             raise SourceRefDenied("source document ids are malformed")
-        if len(set(doc_ids)) != len(doc_ids):
-            raise SourceRefDenied("source document ids are not unique")
         refs = evidence.get("source_refs")
         if not isinstance(refs, list) or len(refs) != len(doc_ids):
             raise SourceRefDenied("source ref count mismatch")
@@ -422,7 +480,6 @@ def require_source_refs(
     if capability == AP_CAPABILITY:
         _require_ap_source_refs(
             tenant_id=tenant_id,
-            context=context,
             bindings=bindings,
             expected_site=expected_site,
             expected_scope=expected_scope,

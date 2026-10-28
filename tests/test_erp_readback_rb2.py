@@ -543,3 +543,80 @@ def test_ap_permission_revocation_denies(stack):
 
     site.permission = False
     assert client.get(f"/workruns/{wid}/outcome", headers=hdr()).status_code == 403
+
+
+# -- F1/F2/F3: producer↔readback consistency ---------------------------------
+
+MARKER_ROW = {"party": "Total", "bold": 1, "outstanding": "1000000"}
+
+
+def _ap_evidence_of(run):
+    ref = next(d for d in run.deliverables if d.deliverable_id == "erp-read-evidence")
+    return json.loads(Path(ref.uri).read_text())
+
+
+def test_ap_unflagged_marker_keeps_row_with_partial_lineage(stack):
+    client, site, _constructed, tmp_path = stack
+    site.ap_rows = [dict(AP_ROW), dict(MARKER_ROW)]
+    view = _ap_invoke(client, site)
+    store, run = _stored_run(tmp_path, view)
+    _manifest(store, run)
+    wid = run.workrun_id
+
+    evidence = _ap_evidence_of(run)
+    assert evidence["source_doc_ids"] == [AP_ROW["voucher_no"]]
+    assert len(evidence["source_refs"]) == 1
+    assert evidence["identityless_rows"] == 1
+    assert evidence["source_refs_complete"] is False
+
+    response = client.get(f"/workruns/{wid}/outcome", headers=hdr())
+    assert response.status_code == 200, response.text
+    rows = response.json()["result"]["report_result"]
+    assert len(rows) == 2 and rows[1]["party"] == "Total"
+
+    # The retained marker row's own value is still bound by the fresh view.
+    site.ap_rows[1]["outstanding"] = "999999"
+    assert client.get(f"/workruns/{wid}/outcome", headers=hdr()).status_code == 403
+
+
+def test_ap_duplicate_voucher_rows_serve_and_drift_denies(stack):
+    client, site, _constructed, tmp_path = stack
+    site.ap_rows = [dict(AP_ROW), dict(AP_ROW, outstanding=40.0)]
+    view = _ap_invoke(client, site)
+    store, run = _stored_run(tmp_path, view)
+    _manifest(store, run)
+    wid = run.workrun_id
+
+    evidence = _ap_evidence_of(run)
+    assert evidence["source_doc_ids"] == [AP_ROW["voucher_no"], AP_ROW["voucher_no"]]
+    assert len(evidence["source_refs"]) == 2
+    assert evidence["source_refs_complete"] is True
+
+    response = client.get(f"/workruns/{wid}/outcome", headers=hdr())
+    assert response.status_code == 200, response.text
+    assert len(response.json()["result"]["report_result"]) == 2
+
+    # Multiplicity drift: one of the two rows disappears.
+    site.ap_rows = [dict(AP_ROW)]
+    assert client.get(f"/workruns/{wid}/outcome", headers=hdr()).status_code == 403
+
+    # Value drift on the repeated identity.
+    site.ap_rows = [dict(AP_ROW), dict(AP_ROW, outstanding=41.0)]
+    assert client.get(f"/workruns/{wid}/outcome", headers=hdr()).status_code == 403
+
+
+def test_ap_legacy_doctype_context_produces_and_reads_consistently(stack):
+    client, site, _constructed, tmp_path = stack
+    view = _ap_invoke(client, site, doctype="Purchase Invoice")
+    store, run = _stored_run(tmp_path, view)
+    _manifest(store, run)
+    wid = run.workrun_id
+
+    # The legacy label never reaches the canonical evidence ...
+    evidence = _ap_evidence_of(run)
+    assert evidence["doctype"] == ""
+    assert evidence["report"] == "Accounts Payable"
+    # ... and the run it produced stays readable.
+    response = client.get(f"/workruns/{wid}/outcome", headers=hdr())
+    assert response.status_code == 200, response.text
+    assert len(response.json()["result"]["report_result"]) == 1

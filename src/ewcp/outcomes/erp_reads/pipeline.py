@@ -28,9 +28,10 @@ from .source_refs import (
     AP_CAPABILITY,
     AP_REPORT,
     SourceRefConfigError,
-    ap_row_refs,
+    ap_row_identities,
     build_result_refs,
     canonical_site_origin,
+    is_ap_non_document_row,
     scope_binding,
 )
 
@@ -102,7 +103,7 @@ def parse_ap_report(rep, requested_fields) -> tuple[list[dict], list[dict], dict
     # final data row is NEVER dropped: only the flagged subtotal marker is.
     marker_last = (
         bool(rows) and isinstance(rows[-1], dict)
-        and _is_total_row_marker(rows[-1])
+        and is_ap_non_document_row(rows[-1])
     )
     if flagged and marker_last:
         rows = rows[:-1]
@@ -128,17 +129,6 @@ def parse_ap_report(rep, requested_fields) -> tuple[list[dict], list[dict], dict
         "total_row_flag_absent": bool(marker_last and not flagged),
     }
     return pre_rows, projected, axes
-
-
-def _is_total_row_marker(row: dict) -> bool:
-    """Source-derived subtotal identity — init_subtotal_row("Total")
-    produces {party:'Total', bold:1} with no voucher fields."""
-    return (
-        row.get("party") == "Total"
-        and bool(row.get("bold"))
-        and not row.get("voucher_no")
-        and not row.get("voucher_type")
-    )
 
 
 # frappe.desk.query_report.add_total_row (installed source): the wrapper
@@ -445,8 +435,17 @@ class ErpReadsPipeline:
             # identify their own native voucher type + number; an
             # unsupported type fails the run closed rather than minting a
             # canonical ref for a document model this capability never read.
-            ap_refs, self.source_doc_ids = ap_row_refs(site, pre_rows)
-            self._ap_source_refs = ap_refs
+            # A retained non-document row (the unflagged subtotal marker)
+            # keeps its place in the view but gets NO fabricated ref: its
+            # count is recorded so the lineage is honestly partial, and the
+            # guard re-derives the identical identities from the fresh report.
+            identities = ap_row_identities(site, pre_rows)
+            self._ap_source_refs = identities.refs
+            self.source_doc_ids = identities.names
+            self._ap_observation.update({
+                "identityless_rows": identities.identityless,
+                "source_refs_complete": identities.identityless == 0,
+            })
             self.result = {"report_result": rows, "row_count": len(rows)}
         else:  # CAP_META
             meta = client.get_meta(self.doctype)
