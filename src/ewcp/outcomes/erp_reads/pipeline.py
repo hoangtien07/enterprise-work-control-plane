@@ -16,6 +16,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import date as _date_cls
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -34,7 +35,20 @@ CAP_READ_DOC = "erp_read_doc"
 CAP_READ_LIST = "erp_read_list"
 CAP_RECEIVABLES = "erp_receivables_lookup"
 CAP_META = "erp_meta"
-CAPABILITIES = (CAP_READ_DOC, CAP_READ_LIST, CAP_RECEIVABLES, CAP_META)
+CAP_PAYABLES = "erp_payables_observe"
+CAPABILITIES = (CAP_READ_DOC, CAP_READ_LIST, CAP_RECEIVABLES, CAP_META,
+                CAP_PAYABLES)
+
+# erp_payables_observe: ONE native report, as_of single-supplier only.
+# The report name is a fixed enum value — never caller-supplied (model
+# output is a choice, not code). Filters are constructed here; caller
+# `filters`/`report`/`user`/`name` params are never forwarded.
+_AP_REPORT = "Accounts Payable"
+_AP_ROW_FIELDS = frozenset({
+    "party", "voucher_type", "voucher_no", "posting_date", "due_date",
+    "invoiced", "paid", "credit_note", "outstanding", "currency",
+    "party_account", "supplier_group",
+})
 
 # A4a surface: only these DocTypes are read-listable / doc-readable in
 # the skeleton. The allowlist is a *pack* choice (matches the contract's
@@ -112,6 +126,11 @@ class ErpReadsPipeline:
         self.limit = int(ctx.get("limit") or 20)
         self.fields = _as_list(ctx.get("fields"))
         self.filters = _as_dict(ctx.get("filters"))
+        self.supplier = str(ctx.get("supplier") or "")
+        self.report_date = str(ctx.get("report_date") or "")
+        self.purpose = str(ctx.get("purpose") or "")
+        self.requested_fields = _as_list(ctx.get("requested_fields"))
+        self._ap_observation: dict = {}
 
         self.run_id = self.run_id or "erp-read"
         self.out_dir = self.out_parent / self.run_id
@@ -149,6 +168,32 @@ class ErpReadsPipeline:
                 raise ErpRequestError(
                     "erp_receivables_lookup requires `company`"
                 )
+        elif self.capability == CAP_PAYABLES:
+            # as_of single-supplier observation only — every unsupported
+            # scope fails closed BEFORE any HTTP (zero-request denial).
+            if self.purpose != "as_of":
+                raise ErpRequestError(
+                    "erp_payables_observe supports purpose 'as_of' only "
+                    f"(got {self.purpose!r})"
+                )
+            for k in ("company", "supplier", "report_date"):
+                if not getattr(self, k):
+                    raise ErpRequestError(
+                        f"erp_payables_observe requires `{k}`"
+                    )
+            try:
+                _date_cls.fromisoformat(self.report_date)
+            except ValueError:
+                raise ErpRequestError(
+                    f"report_date {self.report_date!r} is not an ISO date"
+                )
+            bad = [f for f in self.requested_fields
+                   if f not in _AP_ROW_FIELDS]
+            if bad:
+                raise ErpRequestError(
+                    f"requested_fields {bad} not in allowlist "
+                    f"{sorted(_AP_ROW_FIELDS)}"
+                )
 
     def _need_doctype(self) -> None:
         if not self.doctype:
@@ -162,7 +207,8 @@ class ErpReadsPipeline:
     def _scope(self) -> str:
         """Grant resource — `erp/<cap>/<target>`; spaces are legal in
         canonical resources (only * ? \\ are banned)."""
-        target = self.doctype or self.report or "-"
+        target = self.doctype or self.report or (
+            _AP_REPORT if self.capability == CAP_PAYABLES else "-")
         return f"erp/{self.capability or '-'}/{target}"
 
     # -- the HTTP seam --------------------------------------------------------
@@ -227,6 +273,73 @@ class ErpReadsPipeline:
                 for r in res
                 if isinstance(r, dict) and (r.get("voucher_no") or r.get("name"))
             ]
+        elif cap == CAP_PAYABLES:
+            # Fixed report + constructed filter scope — caller never
+            # widens or renames it (R4: REST ignores unknown js_filters,
+            # so the allowlist lives here).
+            rep = client.run_report(
+                _AP_REPORT,
+                {
+                    "company": self.company,
+                    "report_date": self.report_date,
+                    "party_type": "Supplier",
+                    "party": [self.supplier],
+                },
+            )
+            msg = (rep or {}).get("message") or {}
+            res = msg.get("result")
+            if not isinstance(res, list):
+                # prepared/pending envelope or a malformed response —
+                # typed failure, never a successful empty.
+                if isinstance(msg.get("status"), str) and (
+                    msg.get("status") in ("queued", "pending")
+                    or "queue_position" in msg
+                ):
+                    raise ErpApiError(
+                        "unsupported", 0,
+                        "Accounts Payable returned a prepared/pending "
+                        "response — inline result required",
+                    )
+                raise ErpApiError(
+                    "malformed_response", 0,
+                    "Accounts Payable envelope lacks a message.result list",
+                )
+            rows = [r for r in res if isinstance(r, dict)]
+            # Source-derived total-row identity (accounts_receivable
+            # init_subtotal_row("Total") -> {party:'Total', bold:1} with
+            # no voucher fields) — a real final data row is NEVER
+            # dropped.
+            dropped = 0
+            if msg.get("add_total_row") and rows:
+                last = rows[-1]
+                if (
+                    last.get("party") == "Total"
+                    and last.get("bold")
+                    and not last.get("voucher_no")
+                    and not last.get("voucher_type")
+                ):
+                    rows = rows[:-1]
+                    dropped = 1
+            allow = set(self.requested_fields) or set(_AP_ROW_FIELDS)
+            rows = [
+                {k: r.get(k) for k in allow if k in r} for r in rows
+            ]
+            self.result = {"report_result": rows, "row_count": len(rows)}
+            self.source_doc_ids = [
+                str(r["voucher_no"]) for r in rows if r.get("voucher_no")
+            ]
+            # Honest axes: a single bounded inline run is a DECLARED
+            # coverage claim only — no independent enumeration proof;
+            # no atomic snapshot; ledger data revision unknown (the
+            # package version is software, not data).
+            self._ap_observation = {
+                "purpose": "as_of",
+                "coverage": "declared",
+                "temporal_consistency": "unknown",
+                "data_revision": None,
+                "software_revision": None,
+                "total_rows_dropped": dropped,
+            }
         else:  # CAP_META
             meta = client.get_meta(self.doctype)
             self.result = {"meta": meta.get("data", meta)}
@@ -251,6 +364,8 @@ class ErpReadsPipeline:
             "workrun_id": getattr(self.task, "context", {}).get("workrun_id")
             or getattr(self.task, "task_id", ""),
         }
+        if cap == CAP_PAYABLES:
+            self.evidence.update(self._ap_observation)
         self.evidence.update(
             build_result_refs(
                 site,

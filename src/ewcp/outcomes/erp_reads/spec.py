@@ -26,6 +26,7 @@ from ewcp.kernel.outcome import (
 from .pipeline import (
     CAPABILITIES,
     CAP_META,
+    CAP_PAYABLES,
     CAP_READ_DOC,
     CAP_RECEIVABLES,
     ErpReadsPipeline,
@@ -50,7 +51,9 @@ def _extract_context(intent: str) -> dict:
     'erp read doc Sales Invoice ACC-SINV-2026-00001'."""
     low = intent.lower()
     ctx: dict = {}
-    if "receivable" in low or "công nợ" in low:
+    if "payable" in low or "phải trả" in low:
+        ctx["capability"] = CAP_PAYABLES
+    elif "receivable" in low or "công nợ" in low:
         ctx["capability"] = CAP_RECEIVABLES
     elif "meta" in low:
         ctx["capability"] = CAP_META
@@ -210,6 +213,35 @@ def build_checks(
             validator_ref="erp-reads:v1",
         )
     )
+
+    # ap_observation_contract: payables observations stay honest —
+    # coverage is declared/unknown only (a single bounded inline run is
+    # not independent enumeration proof), temporal consistency is
+    # unknown (GET gives no atomic snapshot), data revision is never
+    # satisfied by a software version or count. Narrow pack rule; it
+    # weakens nothing on the shared read guards.
+    if seen == CAP_PAYABLES:
+        ok = (
+            evidence.get("coverage") in ("declared", "unknown")
+            and evidence.get("temporal_consistency") == "unknown"
+            and evidence.get("data_revision") in (None, "unknown")
+        )
+        checks.append(
+            StateCheck(
+                name="ap_observation_contract",
+                result=CheckResult.PASS if ok else CheckResult.FAIL,
+                detail=json.dumps(
+                    {
+                        "coverage": evidence.get("coverage"),
+                        "temporal_consistency": evidence.get(
+                            "temporal_consistency"),
+                        "data_revision": evidence.get("data_revision"),
+                    },
+                    ensure_ascii=False,
+                ),
+                validator_ref="erp-reads:v1",
+            )
+        )
     return checks
 
 
@@ -252,7 +284,8 @@ SPEC = OutcomeSpec(
         ),
         context_keys=(
             "capability", "doctype", "name", "company", "report",
-            "filters", "fields", "limit",
+            "filters", "fields", "limit", "supplier", "report_date",
+            "purpose", "requested_fields",
         ),
     ),
     extract_context=_extract_context,
@@ -269,6 +302,11 @@ SPEC = OutcomeSpec(
         ContextField("fields", "str", label_vn="Fields"),
         ContextField("filters", "str", label_vn="Filters"),
         ContextField("limit", "int", default=20, label_vn="Limit"),
+        ContextField("supplier", "str", label_vn="Supplier"),
+        ContextField("report_date", "str", label_vn="As-of date"),
+        ContextField("purpose", "str", label_vn="Purpose"),
+        ContextField("requested_fields", "str",
+                     label_vn="Requested fields"),
     ),
     intent_template=(
         "erp read doc|list|receivables|meta "
