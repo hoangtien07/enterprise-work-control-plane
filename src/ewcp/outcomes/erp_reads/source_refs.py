@@ -46,6 +46,12 @@ from ewcp.kernel.source_events import DENY_USE_DISPOSITIONS
 
 SOURCE_REF_SCHEMA = "erp-source-refs/1"
 
+# erp_payables_observe owns exactly one fixed native report. The
+# capability name and report name live here so the producer's grant/
+# evidence labels and the scope binding cannot drift apart.
+AP_CAPABILITY = "erp_payables_observe"
+AP_REPORT = "Accounts Payable"
+
 NS_DOC = "erp.doc"
 NS_SCOPE = "erp.scope"
 
@@ -235,6 +241,20 @@ def scope_binding(
     """Reconstruct the producer's (capability, target, params) exactly."""
     ctx = dict(context or {})
     capability = str(ctx.get("capability") or "")
+    if capability == AP_CAPABILITY:
+        # AP binds the canonical producing query only: the fixed native
+        # report plus the required typed scope. Caller legacy report/
+        # doctype/filters/fields/limit/name never reach the wire, so
+        # they must not reach the binding either.
+        return capability, AP_REPORT, {
+            "company": str(ctx.get("company") or ""),
+            "supplier": str(ctx.get("supplier") or ""),
+            "report_date": str(ctx.get("report_date") or ""),
+            "purpose": str(ctx.get("purpose") or ""),
+            "requested_fields": sorted(
+                set(_as_list(ctx.get("requested_fields")))
+            ),
+        }
     doctype = str(ctx.get("doctype") or "")
     report = str(ctx.get("report") or "")
     target = doctype or report or capability

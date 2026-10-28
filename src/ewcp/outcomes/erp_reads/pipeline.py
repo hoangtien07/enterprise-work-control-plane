@@ -25,6 +25,8 @@ from ewcp.kernel.models import Deliverable, TaskRequest
 
 from .client import ErpClient, ErpConfigError, ErpApiError
 from .source_refs import (
+    AP_CAPABILITY,
+    AP_REPORT,
     SourceRefConfigError,
     build_result_refs,
     canonical_site_origin,
@@ -35,7 +37,7 @@ CAP_READ_DOC = "erp_read_doc"
 CAP_READ_LIST = "erp_read_list"
 CAP_RECEIVABLES = "erp_receivables_lookup"
 CAP_META = "erp_meta"
-CAP_PAYABLES = "erp_payables_observe"
+CAP_PAYABLES = AP_CAPABILITY
 CAPABILITIES = (CAP_READ_DOC, CAP_READ_LIST, CAP_RECEIVABLES, CAP_META,
                 CAP_PAYABLES)
 
@@ -43,12 +45,23 @@ CAPABILITIES = (CAP_READ_DOC, CAP_READ_LIST, CAP_RECEIVABLES, CAP_META,
 # The report name is a fixed enum value — never caller-supplied (model
 # output is a choice, not code). Filters are constructed here; caller
 # `filters`/`report`/`user`/`name` params are never forwarded.
-_AP_REPORT = "Accounts Payable"
 _AP_ROW_FIELDS = frozenset({
     "party", "voucher_type", "voucher_no", "posting_date", "due_date",
     "invoiced", "paid", "credit_note", "outstanding", "currency",
     "party_account", "supplier_group",
 })
+
+
+def _is_total_row_marker(row: dict) -> bool:
+    """Source-derived subtotal identity — init_subtotal_row("Total")
+    produces {party:'Total', bold:1} with no voucher fields."""
+    return (
+        row.get("party") == "Total"
+        and bool(row.get("bold"))
+        and not row.get("voucher_no")
+        and not row.get("voucher_type")
+    )
+
 
 # A4a surface: only these DocTypes are read-listable / doc-readable in
 # the skeleton. The allowlist is a *pack* choice (matches the contract's
@@ -207,8 +220,12 @@ class ErpReadsPipeline:
     def _scope(self) -> str:
         """Grant resource — `erp/<cap>/<target>`; spaces are legal in
         canonical resources (only * ? \\ are banned)."""
-        target = self.doctype or self.report or (
-            _AP_REPORT if self.capability == CAP_PAYABLES else "-")
+        if self.capability == CAP_PAYABLES:
+            # AP authority names the one native report actually read —
+            # caller doctype/report labels never relabel the grant.
+            target = AP_REPORT
+        else:
+            target = self.doctype or self.report or "-"
         return f"erp/{self.capability or '-'}/{target}"
 
     # -- the HTTP seam --------------------------------------------------------
@@ -278,7 +295,7 @@ class ErpReadsPipeline:
             # widens or renames it (R4: REST ignores unknown js_filters,
             # so the allowlist lives here).
             rep = client.run_report(
-                _AP_REPORT,
+                AP_REPORT,
                 {
                     "company": self.company,
                     "report_date": self.report_date,
@@ -304,30 +321,33 @@ class ErpReadsPipeline:
                     "malformed_response", 0,
                     "Accounts Payable envelope lacks a message.result list",
                 )
-            rows = [r for r in res if isinstance(r, dict)]
-            # Source-derived total-row identity (accounts_receivable
-            # init_subtotal_row("Total") -> {party:'Total', bold:1} with
-            # no voucher fields) — a real final data row is NEVER
-            # dropped.
+            # A row that is not an object is unsupported data for this
+            # report — typed failure, never a silent drop or an empty.
+            if any(not isinstance(r, dict) for r in res):
+                raise ErpApiError(
+                    "malformed_response", 0,
+                    "Accounts Payable returned a non-object row",
+                )
+            rows = list(res)
+            # Source-derived total-row identity — a real final data row
+            # is NEVER dropped: only the flagged subtotal marker is.
             dropped = 0
-            if msg.get("add_total_row") and rows:
-                last = rows[-1]
-                if (
-                    last.get("party") == "Total"
-                    and last.get("bold")
-                    and not last.get("voucher_no")
-                    and not last.get("voucher_type")
-                ):
-                    rows = rows[:-1]
-                    dropped = 1
+            marker_last = bool(rows) and _is_total_row_marker(rows[-1])
+            flagged = bool(msg.get("add_total_row"))
+            if flagged and marker_last:
+                rows = rows[:-1]
+                dropped = 1
+            # Voucher identity is captured BEFORE output projection so
+            # requested_fields minimization cannot erase lineage.
+            source_doc_ids = [
+                str(r["voucher_no"]) for r in rows if r.get("voucher_no")
+            ]
             allow = set(self.requested_fields) or set(_AP_ROW_FIELDS)
             rows = [
                 {k: r.get(k) for k in allow if k in r} for r in rows
             ]
             self.result = {"report_result": rows, "row_count": len(rows)}
-            self.source_doc_ids = [
-                str(r["voucher_no"]) for r in rows if r.get("voucher_no")
-            ]
+            self.source_doc_ids = source_doc_ids
             # Honest axes: a single bounded inline run is a DECLARED
             # coverage claim only — no independent enumeration proof;
             # no atomic snapshot; ledger data revision unknown (the
@@ -339,6 +359,10 @@ class ErpReadsPipeline:
                 "data_revision": None,
                 "software_revision": None,
                 "total_rows_dropped": dropped,
+                # F4: a marker-shaped trailing row without the envelope
+                # flag is kept (never blindly dropped) and recorded so
+                # the unverified variant is visible, not silently misread.
+                "total_row_flag_absent": bool(marker_last and not flagged),
             }
         else:  # CAP_META
             meta = client.get_meta(self.doctype)
@@ -350,8 +374,10 @@ class ErpReadsPipeline:
             "principal": self.principal,
             "erp_snapshot_time": datetime.now(timezone.utc).isoformat(),
             "source_doc_ids": self.source_doc_ids,
-            "doctype": self.doctype,
-            "report": self.report,
+            # AP provenance names the actual fixed read — caller legacy
+            # doctype/report labels never describe what was read.
+            "doctype": "" if cap == CAP_PAYABLES else self.doctype,
+            "report": AP_REPORT if cap == CAP_PAYABLES else self.report,
             "calls": [
                 {
                     "method": c.method,

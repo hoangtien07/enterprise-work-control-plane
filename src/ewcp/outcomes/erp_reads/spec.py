@@ -1,7 +1,8 @@
 """erp_reads OutcomeSpec — A4a governed read surface over the ERP.
 
-ONE pack, four contract capabilities (`capability` context field):
-  erp_read_doc | erp_read_list | erp_receivables_lookup | erp_meta
+ONE pack, five contract capabilities (`capability` context field):
+  erp_read_doc | erp_read_list | erp_receivables_lookup | erp_meta |
+  erp_payables_observe
 
 side_effect_class="read_only" — the pack performs HTTP GET plus
 read-only whitelisted POST /api/method calls only; register()'s
@@ -280,7 +281,10 @@ SPEC = OutcomeSpec(
         ),
         context_hint=(
             "capability ∈ erp_read_doc|erp_read_list|"
-            "erp_receivables_lookup|erp_meta; doctype; name; company"
+            "erp_receivables_lookup|erp_meta|erp_payables_observe; "
+            "doctype; name; company; payables: purpose=as_of, supplier, "
+            "report_date (ISO date), requested_fields (comma or JSON "
+            "string of allowlisted field names)"
         ),
         context_keys=(
             "capability", "doctype", "name", "company", "report",

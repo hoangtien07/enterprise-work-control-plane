@@ -12,17 +12,31 @@ import httpx
 import pytest
 
 from ewcp.erp_delegation import delegated_erp_call
+from ewcp.kernel.errors import CapabilityDenied, VerificationFailed
 from ewcp.kernel.evidence import CheckResult
-from ewcp.kernel.models import TaskRequest
-from ewcp.kernel.outcome import CheckContext
+from ewcp.kernel.gateway import CapabilityGateway, GrantIssuer
+from ewcp.kernel.models import TaskMode, TaskRequest, TaskStatus
+from ewcp.kernel.outcome import CheckContext, OutcomeRegistry
+from ewcp.kernel.run import WorkRunEngine
+from ewcp.kernel.strategy import (
+    ExecutionContext,
+    ExecutionStrategy,
+    ExecutorRegistry,
+)
 from ewcp.outcomes.erp_reads import (
     ErpApiError,
     ErpClient,
     ErpReadsPipeline,
     ErpRequestError,
 )
-from ewcp.outcomes.erp_reads.pipeline import CAP_PAYABLES
-from ewcp.outcomes.erp_reads.spec import build_checks
+from ewcp.outcomes.erp_reads.pipeline import CAP_PAYABLES, _res
+from ewcp.outcomes.erp_reads.source_refs import (
+    parse_scope_ref,
+    scope_binding,
+    scope_ref,
+)
+from ewcp.outcomes.erp_reads.spec import SPEC, _extract_context, build_checks
+from ewcp.runtime.deterministic import DeterministicExecutor
 
 SITE = "https://erp.example"
 _AP_ROW = {
@@ -61,6 +75,9 @@ class _ApSite:
             "execution_time": 0.01,
         }
         return httpx.Response(200, json={"message": msg})
+
+    def report_calls(self) -> list[httpx.Request]:
+        return [r for r in self.requests if "query_report.run" in str(r.url)]
 
 
 def _client(site) -> ErpClient:
@@ -256,3 +273,242 @@ def test_payables_grant_scope(tmp_path):
     steps = {s.name: s for s in p.steps()}
     assert steps["fetch"].requires == (
         "read", "erp/erp_payables_observe/Accounts Payable")
+
+
+# -- F1: authority/provenance pinned to the actual Accounts Payable read ------
+
+
+def test_payables_grant_and_provenance_ignore_caller_labels(tmp_path):
+    """Caller legacy report/doctype/filters cannot relabel the authority
+    the kernel mints, the evidence report, or the scope-ref target."""
+    site = _ApSite()
+    p = _pipe(tmp_path, _client(site), report="General Ledger",
+              doctype="Supplier", name="attacker",
+              filters={"party": []}, limit=500)
+    _run(p)
+    ev = json.loads((tmp_path / "out" / "r1" / "evidence.json").read_text())
+    fetch = {s.name: s for s in p.steps()}["fetch"]
+    assert fetch.requires == (
+        "read", "erp/erp_payables_observe/Accounts Payable")
+    assert ev["report"] == "Accounts Payable"
+    assert ev["doctype"] == ""
+    target = parse_scope_ref(ev["source_scope_ref"]["native_id"])[1]
+    assert target == "Accounts Payable"
+    q = urllib.parse.parse_qs(site.report_calls()[0].url.query.decode())
+    assert q["report_name"] == ["Accounts Payable"]
+
+
+def test_payables_extracted_supplier_intent_keeps_fixed_scope(tmp_path):
+    """Legitimate intent extraction still infers doctype=Supplier — the
+    payables capability must normalize it away, not break the intent."""
+    ctx = _extract_context("erp payables supplier EWCP Dev Supplier A1")
+    assert ctx["capability"] == CAP_PAYABLES
+    assert ctx.get("doctype") == "Supplier"
+    ctx.update(purpose="as_of", company="EWCP Dev Company A",
+               supplier="EWCP Dev Supplier A1", report_date="2026-10-29")
+    p = ErpReadsPipeline(
+        task=TaskRequest(intent="erp payables supplier", context=ctx),
+        run_input=tmp_path / "in",
+        out_parent=tmp_path / "out",
+        run_id="r1",
+        client=_client(_ApSite()),
+    )
+    _run(p)
+    fetch = {s.name: s for s in p.steps()}["fetch"]
+    assert fetch.requires == (
+        "read", "erp/erp_payables_observe/Accounts Payable")
+
+
+# -- F2: AP scope binding is the canonical producing query --------------------
+
+
+def test_scope_binding_ap_binds_canonical_query_only():
+    base = _ctx()
+    cap, target, params = scope_binding(base)
+    assert cap == CAP_PAYABLES
+    assert target == "Accounts Payable"
+    assert params == {
+        "company": "EWCP Dev Company A",
+        "supplier": "EWCP Dev Supplier A1",
+        "report_date": "2026-10-29",
+        "purpose": "as_of",
+        "requested_fields": [],
+    }
+    digest = scope_ref(SITE, cap, target, params)["native_id"]
+
+    hostile = dict(base, report="General Ledger", doctype="Supplier",
+                   filters={"party": []}, fields=["bill_no"], limit=999,
+                   name="attacker")
+    cap2, target2, params2 = scope_binding(hostile)
+    assert (cap2, target2, params2) == (cap, target, params)
+    assert scope_ref(SITE, cap2, target2, params2)["native_id"] == digest
+
+    ordered = dict(base, requested_fields=["party", "voucher_no"])
+    reordered = dict(base, requested_fields='["voucher_no", "party"]')
+    cap3, target3, params3 = scope_binding(ordered)
+    cap4, target4, params4 = scope_binding(reordered)
+    assert params3 == params4
+    assert scope_ref(SITE, cap3, target3, params3)["native_id"] == scope_ref(
+        SITE, cap4, target4, params4)["native_id"]
+
+    other = dict(base, supplier="Other Supplier")
+    cap5, target5, params5 = scope_binding(other)
+    assert target5 == "Accounts Payable"
+    assert scope_ref(SITE, cap5, target5, params5)["native_id"] != digest
+
+    later = dict(base, report_date="2026-10-30")
+    cap6, target6, params6 = scope_binding(later)
+    assert scope_ref(SITE, cap6, target6, params6)["native_id"] != digest
+
+
+def test_payables_scope_ref_follows_supplier_and_date(tmp_path):
+    def run_scope(supplier, day, root):
+        p = _pipe(root, _client(_ApSite()), supplier=supplier,
+                  report_date=day)
+        _run(p)
+        ev = json.loads((root / "out" / "r1" / "evidence.json").read_text())
+        return ev["source_scope_ref"]["native_id"]
+
+    a = run_scope("S1", "2026-10-29", tmp_path / "a")
+    same = run_scope("S1", "2026-10-29", tmp_path / "b")
+    other_supplier = run_scope("S2", "2026-10-29", tmp_path / "c")
+    other_date = run_scope("S1", "2026-10-30", tmp_path / "d")
+    assert a == same
+    assert a != other_supplier
+    assert a != other_date
+
+
+# -- F3: voucher lineage survives output projection ---------------------------
+
+
+def test_payables_voucher_lineage_survives_projection(tmp_path):
+    p = _pipe(tmp_path, _client(_ApSite()),
+              requested_fields=["outstanding", "currency"])
+    _run(p)
+    res = json.loads(
+        (tmp_path / "out" / "r1" / "erp_read_result.json").read_text())
+    ev = json.loads((tmp_path / "out" / "r1" / "evidence.json").read_text())
+    assert sorted(res["report_result"][0]) == ["currency", "outstanding"]
+    assert ev["source_doc_ids"] == ["ACC-PINV-2026-00001"]
+
+
+# -- F4: unflagged total-marker variant is recorded, never blindly dropped ---
+
+
+def test_payables_unflagged_total_marker_recorded_not_dropped(tmp_path):
+    total = {"party": "Total", "bold": 1, "outstanding": "1000000"}
+    msg = {"result": [dict(_AP_ROW), total], "columns": [{}],
+           "skip_total_row": 0}
+    p = _pipe(tmp_path, _client(_ApSite(msg=msg)))
+    _run(p)
+    res = json.loads(
+        (tmp_path / "out" / "r1" / "erp_read_result.json").read_text())
+    ev = json.loads((tmp_path / "out" / "r1" / "evidence.json").read_text())
+    assert len(res["report_result"]) == 2  # never blindly dropped
+    assert ev["total_row_flag_absent"] is True
+    assert ev["total_rows_dropped"] == 0
+
+
+# -- F5: non-dict rows are typed malformed, never silently dropped -----------
+
+
+def test_payables_non_dict_row_is_typed_malformed(tmp_path):
+    site = _ApSite(rows=[["pos", "ACC-PINV-1"], dict(_AP_ROW)])
+    p = _pipe(tmp_path, _client(site))
+    with pytest.raises(ErpApiError) as ei:
+        _run(p)
+    assert ei.value.error_class == "malformed_response"
+    assert not (tmp_path / "out" / "r1" / "erp_read_result.json").exists()
+
+
+# -- durable governed-path regressions (real engine + gateway) ----------------
+
+
+def _governed_task(context: dict) -> TaskRequest:
+    return TaskRequest(
+        intent="ap observe",
+        mode=TaskMode.GOVERNED_OUTCOME,
+        outcome_type="erp_reads",
+        tenant_id="tenant-a",
+        context=context,
+    )
+
+
+def _governed_pipe(tmp_path: Path, site: _ApSite, **ctx_kw) -> ErpReadsPipeline:
+    return ErpReadsPipeline(
+        task=_governed_task(_ctx(**ctx_kw)),
+        run_input=tmp_path / "in",
+        out_parent=tmp_path / "out",
+        run_id="r1",
+        client=_client(site),
+    )
+
+
+def _governed_engine(p: ErpReadsPipeline) -> WorkRunEngine:
+    executor = DeterministicExecutor(
+        steps=p.steps(), gateway=CapabilityGateway())
+    registry = ExecutorRegistry()
+    registry.register(ExecutionStrategy.DETERMINISTIC, executor)
+    outcomes = OutcomeRegistry()
+    outcomes.register(SPEC)
+    return WorkRunEngine(registry, outcomes=outcomes)
+
+
+def _checks(p: ErpReadsPipeline):
+    return build_checks(
+        p.canonicals(), p.result, (),
+        CheckContext(out_dir=p.out_dir, task_context=p.task.context))
+
+
+def test_payables_governed_dispatch_seals_through_real_path(tmp_path):
+    site = _ApSite()
+    p = _governed_pipe(tmp_path, site)
+    engine = _governed_engine(p)
+    with delegated_erp_call(request_base=SITE):
+        run = engine.run(p.task, ExecutionStrategy.DETERMINISTIC)
+    assert run.status is TaskStatus.CANDIDATE_COMPLETE
+    granted = [e for e in run.receipt.events if e["type"] == "grant_issued"]
+    assert granted and granted[0]["scopes"] == 2
+    assert len(site.report_calls()) == 1
+    manifest = engine.close(run, _checks(p))
+    assert "ap_observation_contract" in {c.name for c in manifest.checks}
+    assert run.status is TaskStatus.VERIFIED
+
+
+def test_payables_missing_grant_denies_before_network(tmp_path):
+    site = _ApSite()
+    p = _governed_pipe(tmp_path, site)
+    grant = GrantIssuer().issue(
+        "wr-review",
+        {("write", _res(p.out_dir))},
+        60,
+        attempt_id="att-1",
+        tenant_id="tenant-a",
+    )
+    executor = DeterministicExecutor(p.steps(), CapabilityGateway())
+    ctx = ExecutionContext(
+        workrun_id="wr-review",
+        attempt_id="att-1",
+        tenant_id="tenant-a",
+        seq=1,
+        grant=grant,
+    )
+    with delegated_erp_call(request_base=SITE):
+        with pytest.raises(CapabilityDenied):
+            executor.execute(ctx, p.task, lambda **kw: None)
+    assert site.requests == []
+    assert p.result is None
+
+
+def test_payables_seal_rejects_mutated_coverage_through_close(tmp_path):
+    site = _ApSite()
+    p = _governed_pipe(tmp_path, site)
+    engine = _governed_engine(p)
+    with delegated_erp_call(request_base=SITE):
+        run = engine.run(p.task, ExecutionStrategy.DETERMINISTIC)
+    ev_path = p.out_dir / "evidence.json"
+    ev = json.loads(ev_path.read_text())
+    ev["coverage"] = "verified"
+    ev_path.write_text(json.dumps(ev))
+    with pytest.raises(VerificationFailed):
+        engine.close(run, _checks(p))
