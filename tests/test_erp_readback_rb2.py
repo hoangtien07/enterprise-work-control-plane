@@ -53,6 +53,17 @@ def hdr(
     }
 
 
+AP_ROW = {
+    "voucher_type": "Purchase Invoice",
+    "voucher_no": "ACC-PINV-RB2-1",
+    "party": "Supplier A1",
+    "posting_date": "2026-10-28",
+    "outstanding": 100.0,
+    "currency": "USD",
+}
+AP_CTX = {"company": "Company A", "supplier": "Supplier A1", "report_date": "2026-10-29"}
+
+
 class Site:
     def __init__(self):
         self.permission = True
@@ -63,6 +74,7 @@ class Site:
             "grand_total": 123.45,
         }
         self.rows = [{"name": "C-1"}, {"name": "C-2"}]
+        self.ap_rows = [dict(AP_ROW)]
         self.requests: list[tuple[str, str, str | None]] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -73,6 +85,19 @@ class Site:
         path = request.url.path
         if path.endswith("frappe.auth.get_logged_user"):
             return httpx.Response(200, json={"message": SUBJECT})
+        if path.endswith("frappe.desk.query_report.run"):
+            if not self.permission:
+                return httpx.Response(403, json={"errors": [{"type": "PermissionError"}]})
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "result": [dict(row) for row in self.ap_rows],
+                        "columns": [],
+                        "add_total_row": False,
+                    }
+                },
+            )
         if "/api/v2/document/" in path:
             if not self.permission:
                 return httpx.Response(403, json={"errors": [{"type": "PermissionError"}]})
@@ -417,3 +442,104 @@ def test_full_verify_purged_personal_run_denies(stack):
     redacted = client.get(f"/verify/{manifest.manifest_hash}", headers=hdr())
     assert redacted.status_code == 200
     assert "manifest" in redacted.json()
+
+
+# -- AP (erp_payables_observe) personal readback ------------------------------
+
+
+def _ap_invoke(client, site, **extra):
+    data = {
+        "tenant_id": TENANT,
+        "contract_version": "1",
+        "invocation_id": f"inv-ap-{time.time_ns()}",
+        "capability": "erp_payables_observe",
+        "company": AP_CTX["company"],
+        "supplier": AP_CTX["supplier"],
+        "report_date": AP_CTX["report_date"],
+        "purpose": "as_of",
+    }
+    data.update(extra)
+    response = client.post("/outcomes/erp_reads/run", data=data, headers=hdr())
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_ap_current_report_serves_owner_and_denies_others(stack):
+    client, site, _constructed, tmp_path = stack
+    view = _ap_invoke(client, site)
+    store, run = _stored_run(tmp_path, view)
+    manifest = _manifest(store, run)
+    wid = run.workrun_id
+    d_id = next(d.deliverable_id for d in run.deliverables if d.deliverable_id == "erp-read-result")
+
+    for path in _result_paths(wid, manifest, d_id):
+        response = client.get(path, headers=hdr())
+        assert response.status_code == 200, (path, response.text)
+
+    outcome = client.get(f"/workruns/{wid}/outcome", headers=hdr()).json()
+    rows = outcome["result"]["report_result"]
+    assert len(rows) == 1 and rows[0]["voucher_no"] == AP_ROW["voucher_no"]
+    assert rows[0]["outstanding"] == 100.0
+
+    # Owner/tenant scoping is unchanged for the AP branch.
+    for path in (f"/workruns/{wid}/outcome", f"/workruns/{wid}"):
+        assert client.get(path, headers=hdr(actor=OTHER_ACTOR)).status_code == 404
+        assert client.get(path, headers=hdr(key="tenant-b-key")).status_code == 404
+
+
+def test_ap_fresh_value_drift_denies(stack):
+    client, site, _constructed, tmp_path = stack
+    view = _ap_invoke(client, site)
+    store, run = _stored_run(tmp_path, view)
+    _manifest(store, run)
+    wid = run.workrun_id
+    assert client.get(f"/workruns/{wid}/outcome", headers=hdr()).status_code == 200
+
+    site.ap_rows[0]["outstanding"] = 999.0
+    assert client.get(f"/workruns/{wid}/outcome", headers=hdr()).status_code == 403
+
+
+def test_ap_changed_native_identity_denies(stack):
+    client, site, _constructed, tmp_path = stack
+    view = _ap_invoke(client, site)
+    store, run = _stored_run(tmp_path, view)
+    _manifest(store, run)
+    wid = run.workrun_id
+
+    site.ap_rows[0]["voucher_no"] = "ACC-PINV-RB2-OTHER"
+    assert client.get(f"/workruns/{wid}/outcome", headers=hdr()).status_code == 403
+
+
+def test_ap_zero_row_view_reauthorizes_honestly(stack):
+    client, site, _constructed, tmp_path = stack
+    site.ap_rows = []
+    view = _ap_invoke(client, site)
+    store, run = _stored_run(tmp_path, view)
+    _manifest(store, run)
+    wid = run.workrun_id
+
+    response = client.get(f"/workruns/{wid}/outcome", headers=hdr())
+    assert response.status_code == 200
+    assert response.json()["result"]["report_result"] == []
+
+
+def test_ap_tampered_result_deliverable_denies(stack):
+    client, site, _constructed, tmp_path = stack
+    view = _ap_invoke(client, site)
+    store, run = _stored_run(tmp_path, view)
+    _manifest(store, run)
+    wid = run.workrun_id
+    result = next(d for d in run.deliverables if d.deliverable_id == "erp-read-result")
+    Path(result.uri).write_text('{"report_result": [], "row_count": 0}', encoding="utf-8")
+    assert client.get(f"/workruns/{wid}/outcome", headers=hdr()).status_code == 403
+
+
+def test_ap_permission_revocation_denies(stack):
+    client, site, _constructed, tmp_path = stack
+    view = _ap_invoke(client, site)
+    store, run = _stored_run(tmp_path, view)
+    _manifest(store, run)
+    wid = run.workrun_id
+
+    site.permission = False
+    assert client.get(f"/workruns/{wid}/outcome", headers=hdr()).status_code == 403

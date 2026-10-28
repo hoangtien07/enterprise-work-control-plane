@@ -11,11 +11,13 @@ from ewcp.erp_delegation import delegated_erp_call
 from ewcp.kernel.models import TaskRequest
 from ewcp.outcomes.erp_reads.pipeline import ErpReadsPipeline
 from ewcp.outcomes.erp_reads.source_refs import (
+    AP_REPORT,
     NS_DOC,
     NS_SCOPE,
     SOURCE_REF_SCHEMA,
     SourceRefConfigError,
     SourceRefDenied,
+    ap_row_refs,
     build_result_refs,
     canonical_site_origin,
     doc_ref,
@@ -412,3 +414,87 @@ def test_valid_tombstone_dispositions_preserved():
     for disposition in ("deny_reuse", "purge_content_retain_audit"):
         with pytest.raises(SourceRefDenied):
             _check(DOC_CTX, _evidence(DOC_CTX), _StoreRow(disposition))
+
+
+# -- AP (erp_payables_observe) personal provenance ---------------------------
+
+AP_CTX = {
+    "capability": "erp_payables_observe",
+    "company": "Company A",
+    "supplier": "Supplier A1",
+    "report_date": "2026-10-29",
+    "purpose": "as_of",
+    "requested_fields": [],
+}
+
+
+def _ap_evidence(context=AP_CTX, rows=None, site=SITE, *, refs=None, scope=None):
+    rows = rows if rows is not None else [
+        {"voucher_type": "Purchase Invoice", "voucher_no": "ACC-PINV-2026-00001"},
+    ]
+    capability, target, params = scope_binding(context)
+    ap_refs, names = ap_row_refs(site, rows)
+    return {
+        "capability": capability,
+        "doctype": "",
+        "report": AP_REPORT,
+        "source_ref_schema": SOURCE_REF_SCHEMA,
+        "erp_site_id": site,
+        "source_doc_ids": names,
+        "source_refs": ap_refs if refs is None else refs,
+        "source_scope_ref": scope_ref(site, capability, target, params) if scope is None else scope,
+    }
+
+
+def test_ap_canonical_refs_bind_each_row_identity():
+    evidence = _ap_evidence(rows=[
+        {"voucher_type": "Purchase Invoice", "voucher_no": "ACC-PINV-1"},
+        {"voucher_type": "Purchase Invoice", "voucher_no": "ACC-PINV-2"},
+    ])
+    assert evidence["source_doc_ids"] == ["ACC-PINV-1", "ACC-PINV-2"]
+    assert [parse_doc_ref(r["native_id"]) for r in evidence["source_refs"]] == [
+        (SITE, "Purchase Invoice", "ACC-PINV-1"),
+        (SITE, "Purchase Invoice", "ACC-PINV-2"),
+    ]
+    _check(AP_CTX, evidence)
+
+
+def test_ap_unapproved_voucher_type_fails_closed():
+    with pytest.raises(SourceRefDenied):
+        ap_row_refs(SITE, [{"voucher_type": "Journal Entry", "voucher_no": "JE-1"}])
+    with pytest.raises(SourceRefDenied):
+        ap_row_refs(SITE, [{"voucher_no": "NO-TYPE"}])
+    with pytest.raises(SourceRefDenied):
+        ap_row_refs(SITE, [{"voucher_type": "Purchase Invoice", "voucher_no": ""}])
+
+
+def test_ap_doctype_bearing_context_denies():
+    evidence = _ap_evidence()
+    with pytest.raises(SourceRefDenied):
+        _check(dict(AP_CTX, doctype="Purchase Invoice"), evidence)
+
+
+def test_ap_scope_and_identity_mismatch_deny():
+    evidence = _ap_evidence()
+    with pytest.raises(SourceRefDenied):
+        _check(dict(AP_CTX, supplier="Supplier B2"), evidence)
+    lying = _ap_evidence(rows=[{"voucher_type": "Purchase Invoice", "voucher_no": "ACC-PINV-OTHER"}])
+    lying["source_doc_ids"] = ["ACC-PINV-2026-00001"]
+    with pytest.raises(SourceRefDenied):
+        _check(AP_CTX, lying)
+    legacy = _ap_evidence()
+    legacy.pop("source_ref_schema")
+    with pytest.raises(SourceRefDenied):
+        _check(AP_CTX, legacy)
+
+
+def test_ap_tombstone_on_voucher_or_scope_denies():
+    evidence = _ap_evidence()
+    store = _Store()
+    store.add(TENANT, evidence["source_refs"][0], "deny_reuse")
+    with pytest.raises(SourceRefDenied):
+        _check(AP_CTX, evidence, store)
+    store2 = _Store()
+    store2.add(TENANT, evidence["source_scope_ref"], "purge_content_retain_audit")
+    with pytest.raises(SourceRefDenied):
+        _check(AP_CTX, evidence, store2)

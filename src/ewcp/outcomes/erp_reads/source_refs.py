@@ -52,6 +52,13 @@ SOURCE_REF_SCHEMA = "erp-source-refs/1"
 AP_CAPABILITY = "erp_payables_observe"
 AP_REPORT = "Accounts Payable"
 
+#: Native voucher types an Accounts Payable report row may identify. Derived
+#: from the fixed report's own row model; any other value is an unsupported
+#: identity and fails closed (never a caller-controlled doctype escape). The
+#: set is deliberately conservative — widening it needs source evidence that
+#: the report can actually return that document kind.
+AP_VOUCHER_TYPES = frozenset({"Purchase Invoice"})
+
 NS_DOC = "erp.doc"
 NS_SCOPE = "erp.scope"
 
@@ -202,6 +209,33 @@ def build_result_refs(
     }
 
 
+def ap_row_refs(
+    site: str, rows: Iterable[Mapping[str, Any]]
+) -> tuple[list[dict[str, str]], list[str]]:
+    """Pre-projection AP row identities → (canonical doc refs, voucher numbers).
+
+    Each report row names its OWN ``voucher_type`` + ``voucher_no``; the type
+    must be an approved native type, so a row claiming any other document kind
+    fails closed instead of minting a ref for a document this capability never
+    read. Callers pass rows captured BEFORE output projection, so
+    ``requested_fields`` minimization cannot erase lineage.
+    """
+    refs: list[dict[str, str]] = []
+    names: list[str] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise SourceRefDenied("AP row is not an object")
+        voucher_type = row.get("voucher_type")
+        voucher_no = row.get("voucher_no")
+        if not isinstance(voucher_type, str) or voucher_type not in AP_VOUCHER_TYPES:
+            raise SourceRefDenied("AP row voucher_type is not an approved native type")
+        if not isinstance(voucher_no, str) or not voucher_no:
+            raise SourceRefDenied("AP row voucher_no is missing")
+        refs.append(doc_ref(site, voucher_type, voucher_no))
+        names.append(voucher_no)
+    return refs, names
+
+
 # -- scope normalization shared by producer and guard helper ------------------
 #
 # These are exact copies of the pipeline's established context normalizers
@@ -272,6 +306,97 @@ def scope_binding(
 # -- pure source authorization (no ERP/network) ------------------------------
 
 
+def _check_tombstones(
+    store: TombstoneReader,
+    tenant_id: str,
+    refs: Iterable[Mapping[str, Any]],
+    expected_scope: Mapping[str, Any],
+) -> None:
+    """Any deny-use tombstone on a source ref or the scope ref denies reuse."""
+    for ref in (*refs, expected_scope):
+        try:
+            hit = store.source_tombstone_hit(
+                tenant_id, ref["namespace"], ref["native_id"]
+            )
+        except Exception as exc:  # noqa: BLE001 — tombstone outage denies
+            raise SourceRefDenied("tombstone lookup failed") from exc
+        if hit is not None and not isinstance(hit, Mapping):
+            raise SourceRefDenied("tombstone row is malformed")
+        if isinstance(hit, Mapping):
+            disposition = hit.get("disposition")
+            if not isinstance(disposition, str) or disposition not in {
+                "deny_reuse",
+                "purge_content_retain_audit",
+                "allow_reuse",
+            }:
+                raise SourceRefDenied("tombstone row is malformed")
+            if disposition in DENY_USE_DISPOSITIONS:
+                raise SourceRefDenied("source is revoked for reuse")
+
+
+def _require_ap_source_refs(
+    *,
+    tenant_id: str,
+    context: Mapping[str, Any],
+    bindings: list[tuple[Mapping[str, Any], Mapping[str, Any]]],
+    expected_site: str,
+    expected_scope: Mapping[str, Any],
+    store: TombstoneReader,
+) -> None:
+    """AP personal result: canonical per-voucher refs + the fixed report scope.
+
+    AP is report-based: every row names its own native voucher type+number, so
+    the canonical refs are the *rows*, not a caller doctype. The scope ref binds
+    the fixed ``Accounts Payable`` query (company/supplier/as-of/fields). A
+    legacy/doctype-bearing/mismatched evidence set denies before any ERP client
+    is constructed.
+    """
+    if str(context.get("doctype") or ""):
+        raise SourceRefDenied("AP read must not carry a doctype")
+    if not bindings:
+        raise SourceRefDenied("no attempt evidence")
+    for evidence, _result in bindings:
+        if not isinstance(evidence, Mapping):
+            raise SourceRefDenied("evidence is not an object")
+        if (
+            evidence.get("capability") != AP_CAPABILITY
+            or evidence.get("report") != AP_REPORT
+        ):
+            raise SourceRefDenied("evidence capability/report mismatch")
+        if str(evidence.get("doctype") or ""):
+            raise SourceRefDenied("AP evidence must not carry a doctype")
+        if evidence.get("source_ref_schema") != SOURCE_REF_SCHEMA:
+            raise SourceRefDenied("legacy evidence without source refs")
+        if evidence.get("erp_site_id") != expected_site:
+            raise SourceRefDenied("evidence site mismatch")
+        doc_ids = evidence.get("source_doc_ids")
+        if not isinstance(doc_ids, list) or any(
+            not isinstance(value, str) or not value for value in doc_ids
+        ):
+            raise SourceRefDenied("source document ids are malformed")
+        if len(set(doc_ids)) != len(doc_ids):
+            raise SourceRefDenied("source document ids are not unique")
+        refs = evidence.get("source_refs")
+        if not isinstance(refs, list) or len(refs) != len(doc_ids):
+            raise SourceRefDenied("source ref count mismatch")
+        for ref, doc_id in zip(refs, doc_ids):
+            if not isinstance(ref, Mapping) or ref.get("namespace") != NS_DOC:
+                raise SourceRefDenied("document ref is malformed")
+            parsed = parse_doc_ref(ref.get("native_id"))
+            if parsed is None:
+                raise SourceRefDenied("document ref is not canonical")
+            site, voucher_type, name = parsed
+            if (
+                site != expected_site
+                or voucher_type not in AP_VOUCHER_TYPES
+                or name != doc_id
+            ):
+                raise SourceRefDenied("document ref does not match the AP evidence")
+        if evidence.get("source_scope_ref") != expected_scope:
+            raise SourceRefDenied("scope ref does not match the persisted query")
+        _check_tombstones(store, tenant_id, refs, expected_scope)
+
+
 def require_source_refs(
     *,
     tenant_id: str,
@@ -290,15 +415,24 @@ def require_source_refs(
         capability, target, params = scope_binding(context)
     except (TypeError, ValueError) as exc:
         raise SourceRefDenied("source scope context is malformed") from exc
-    if capability not in {"erp_read_doc", "erp_read_list"}:
-        raise SourceRefDenied("capability has no personal source refs")
-    expected_scope = scope_ref(expected_site, capability, target, params)
-    expected_doctype = str(context.get("doctype") or "")
-    expected_name = str(context.get("name") or "")
-
     bindings = list(attempt_bindings)
     if not bindings:
         raise SourceRefDenied("no attempt evidence")
+    expected_scope = scope_ref(expected_site, capability, target, params)
+    if capability == AP_CAPABILITY:
+        _require_ap_source_refs(
+            tenant_id=tenant_id,
+            context=context,
+            bindings=bindings,
+            expected_site=expected_site,
+            expected_scope=expected_scope,
+            store=store,
+        )
+        return
+    if capability not in {"erp_read_doc", "erp_read_list"}:
+        raise SourceRefDenied("capability has no personal source refs")
+    expected_doctype = str(context.get("doctype") or "")
+    expected_name = str(context.get("name") or "")
 
     for evidence, _result in bindings:
         if not isinstance(evidence, Mapping):
@@ -341,22 +475,4 @@ def require_source_refs(
         if evidence.get("source_scope_ref") != expected_scope:
             raise SourceRefDenied("scope ref does not match the persisted query")
 
-        for ref in (*refs, expected_scope):
-            try:
-                hit = store.source_tombstone_hit(
-                    tenant_id, ref["namespace"], ref["native_id"]
-                )
-            except Exception as exc:  # noqa: BLE001 — tombstone outage denies
-                raise SourceRefDenied("tombstone lookup failed") from exc
-            if hit is not None and not isinstance(hit, Mapping):
-                raise SourceRefDenied("tombstone row is malformed")
-            if isinstance(hit, Mapping):
-                disposition = hit.get("disposition")
-                if not isinstance(disposition, str) or disposition not in {
-                    "deny_reuse",
-                    "purge_content_retain_audit",
-                    "allow_reuse",
-                }:
-                    raise SourceRefDenied("tombstone row is malformed")
-                if disposition in DENY_USE_DISPOSITIONS:
-                    raise SourceRefDenied("source is revoked for reuse")
+        _check_tombstones(store, tenant_id, refs, expected_scope)

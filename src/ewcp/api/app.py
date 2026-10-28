@@ -164,6 +164,7 @@ from ewcp.outcomes.invoice_recon.spec import SPEC
 from ewcp.outcomes.three_way_match.spec import SPEC as THREE_WAY_SPEC
 from ewcp.outcomes.congno_doi_chieu.spec import SPEC as CONGNO_SPEC
 from ewcp.outcomes.erp_reads.spec import SPEC as ERP_READS_SPEC
+from ewcp.outcomes.erp_reads.source_refs import AP_CAPABILITY, AP_REPORT
 from ewcp.outcomes.erp_writes.spec import SPEC as ERP_WRITE_PO_SPEC
 from ewcp.runtime.deterministic import DeterministicExecutor
 from ewcp.runtime.gemini_client import GeminiClient
@@ -1139,7 +1140,10 @@ def create_app(
 
         context = run.task.context
         capability = context.get("capability")
-        if capability not in {"erp_read_doc", "erp_read_list"}:
+        # AP (report-based) is served through its own provenance/re-read branch
+        # below; it is NOT a doc/list capability and never borrows their
+        # validation. Every other report/AR/meta capability stays denied.
+        if capability not in {"erp_read_doc", "erp_read_list", AP_CAPABILITY}:
             raise unavailable()
         principals = [e.get("principal") for e, _ in attempt_bindings]
         if (
@@ -1170,6 +1174,49 @@ def create_app(
         from ewcp.outcomes.erp_reads import ErpClient
         from ewcp.outcomes.erp_reads.pipeline import _as_dict, _as_list
 
+        def _ap_current_result(client, evidence: dict) -> dict:
+            """Fresh native Accounts Payable read → the CURRENT projected view.
+
+            Same fixed report and constructed query as the producer, parsed by
+            the SAME ``parse_ap_report`` normalization (one positional-total
+            contract). The current pre-projection row identities must equal the
+            stored evidence refs, and the caller compares the returned view to
+            the stored one — any identity/field/value/disappearance difference
+            denies. Zero rows is an honest empty view, not a denial.
+            """
+            from ewcp.outcomes.erp_reads.pipeline import parse_ap_report
+            from ewcp.outcomes.erp_reads.source_refs import ap_row_refs
+
+            company = str(context.get("company") or "")
+            supplier = str(context.get("supplier") or "")
+            report_date = str(context.get("report_date") or "")
+            if not company or not supplier or not report_date:
+                raise unavailable()
+            rep = client.run_report(
+                AP_REPORT,
+                {
+                    "company": company,
+                    "report_date": report_date,
+                    "party_type": "Supplier",
+                    "party": [supplier],
+                },
+            )
+            pre_rows, current_rows, _axes = parse_ap_report(
+                rep, _as_list(context.get("requested_fields"))
+            )
+            current_refs, current_names = ap_row_refs(
+                str(evidence.get("erp_site_id") or ""), pre_rows
+            )
+            if (
+                current_names != evidence.get("source_doc_ids")
+                or current_refs != evidence.get("source_refs")
+            ):
+                raise unavailable()
+            return {
+                "report_result": current_rows,
+                "row_count": len(current_rows),
+            }
+
         try:
             with delegated_erp_call(
                 auth_kind=accepted.auth_kind,
@@ -1186,7 +1233,9 @@ def create_app(
                     for evidence, stored_result in attempt_bindings:
                         refs = evidence["source_doc_ids"]
                         doctype = evidence["doctype"]
-                        if capability == "erp_read_doc":
+                        if capability == AP_CAPABILITY:
+                            current_result = _ap_current_result(client, evidence)
+                        elif capability == "erp_read_doc":
                             requested_name = context.get("name")
                             stored_document = stored_result.get("document")
                             if (

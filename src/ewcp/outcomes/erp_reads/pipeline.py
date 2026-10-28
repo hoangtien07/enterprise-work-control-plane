@@ -28,6 +28,7 @@ from .source_refs import (
     AP_CAPABILITY,
     AP_REPORT,
     SourceRefConfigError,
+    ap_row_refs,
     build_result_refs,
     canonical_site_origin,
     scope_binding,
@@ -50,6 +51,83 @@ _AP_ROW_FIELDS = frozenset({
     "invoiced", "paid", "credit_note", "outstanding", "currency",
     "party_account", "supplier_group",
 })
+
+
+def parse_ap_report(rep, requested_fields) -> tuple[list[dict], list[dict], dict]:
+    """Accounts Payable envelope → (pre-projection rows, projected rows, axes).
+
+    ONE parser shared by the producer and the use-time re-authorization, so the
+    positional-total contract cannot drift between writing and re-reading a
+    stored result. Prepared/pending and malformed envelopes stay typed
+    ``ErpApiError`` failures — never a successful empty.
+    """
+    msg = (rep or {}).get("message") or {}
+    res = msg.get("result")
+    if not isinstance(res, list):
+        if isinstance(msg.get("status"), str) and (
+            msg.get("status") in ("queued", "pending")
+            or "queue_position" in msg
+        ):
+            raise ErpApiError(
+                "unsupported", 0,
+                "Accounts Payable returned a prepared/pending "
+                "response — inline result required",
+            )
+        raise ErpApiError(
+            "malformed_response", 0,
+            "Accounts Payable envelope lacks a message.result list",
+        )
+    rows = list(res)
+    dropped = 0
+    total_kind = None
+    flagged = bool(msg.get("add_total_row"))
+    # Only the TRAILING entry may be the wrapper's positional total row; a
+    # non-object row anywhere else is malformed data, never silently dropped.
+    if any(not isinstance(r, dict) for r in rows[:-1]):
+        raise ErpApiError(
+            "malformed_response", 0,
+            "Accounts Payable returned a non-object row",
+        )
+    if rows and not isinstance(rows[-1], dict):
+        if not _is_native_total_row(
+                rows[-1], msg.get("columns"), rows[0], msg):
+            raise ErpApiError(
+                "malformed_response", 0,
+                "Accounts Payable returned an unsupported positional row",
+            )
+        rows = rows[:-1]
+        dropped = 1
+        total_kind = "positional"
+    # Source-derived dict subtotal (existing source-proved shape) — a real
+    # final data row is NEVER dropped: only the flagged subtotal marker is.
+    marker_last = (
+        bool(rows) and isinstance(rows[-1], dict)
+        and _is_total_row_marker(rows[-1])
+    )
+    if flagged and marker_last:
+        rows = rows[:-1]
+        dropped += 1
+        total_kind = "marker"
+    pre_rows = rows
+    allow = set(requested_fields) or set(_AP_ROW_FIELDS)
+    projected = [{k: r.get(k) for k in allow if k in r} for r in pre_rows]
+    # Honest axes: a single bounded inline run is a DECLARED coverage claim
+    # only — no independent enumeration proof; no atomic snapshot; ledger
+    # data revision unknown (the package version is software, not data).
+    axes = {
+        "purpose": "as_of",
+        "coverage": "declared",
+        "temporal_consistency": "unknown",
+        "data_revision": None,
+        "software_revision": None,
+        "total_rows_dropped": dropped,
+        "total_row_kind": total_kind,
+        # F4: a marker-shaped trailing row without the envelope flag is kept
+        # (never blindly dropped) and recorded so the unverified variant is
+        # visible, not silently misread.
+        "total_row_flag_absent": bool(marker_last and not flagged),
+    }
+    return pre_rows, projected, axes
 
 
 def _is_total_row_marker(row: dict) -> bool:
@@ -199,6 +277,7 @@ class ErpReadsPipeline:
         self.purpose = str(ctx.get("purpose") or "")
         self.requested_fields = _as_list(ctx.get("requested_fields"))
         self._ap_observation: dict = {}
+        self._ap_source_refs: list[dict] = []
 
         self.run_id = self.run_id or "erp-read"
         self.out_dir = self.out_parent / self.run_id
@@ -358,86 +437,17 @@ class ErpReadsPipeline:
                     "party": [self.supplier],
                 },
             )
-            msg = (rep or {}).get("message") or {}
-            res = msg.get("result")
-            if not isinstance(res, list):
-                # prepared/pending envelope or a malformed response —
-                # typed failure, never a successful empty.
-                if isinstance(msg.get("status"), str) and (
-                    msg.get("status") in ("queued", "pending")
-                    or "queue_position" in msg
-                ):
-                    raise ErpApiError(
-                        "unsupported", 0,
-                        "Accounts Payable returned a prepared/pending "
-                        "response — inline result required",
-                    )
-                raise ErpApiError(
-                    "malformed_response", 0,
-                    "Accounts Payable envelope lacks a message.result list",
-                )
-            rows = list(res)
-            dropped = 0
-            total_kind = None
-            flagged = bool(msg.get("add_total_row"))
-            # Only the TRAILING entry may be the wrapper's positional total
-            # row; a non-object row anywhere else is malformed data, never
-            # silently dropped.
-            if any(not isinstance(r, dict) for r in rows[:-1]):
-                raise ErpApiError(
-                    "malformed_response", 0,
-                    "Accounts Payable returned a non-object row",
-                )
-            if rows and not isinstance(rows[-1], dict):
-                if not _is_native_total_row(
-                        rows[-1], msg.get("columns"), rows[0], msg):
-                    raise ErpApiError(
-                        "malformed_response", 0,
-                        "Accounts Payable returned an unsupported "
-                        "positional row",
-                    )
-                rows = rows[:-1]
-                dropped = 1
-                total_kind = "positional"
-            # Source-derived dict subtotal (existing source-proved shape) —
-            # a real final data row is NEVER dropped: only the flagged
-            # subtotal marker is.
-            marker_last = (
-                bool(rows) and isinstance(rows[-1], dict)
-                and _is_total_row_marker(rows[-1])
+            pre_rows, rows, self._ap_observation = parse_ap_report(
+                rep, self.requested_fields
             )
-            if flagged and marker_last:
-                rows = rows[:-1]
-                dropped += 1
-                total_kind = "marker"
             # Voucher identity is captured BEFORE output projection so
-            # requested_fields minimization cannot erase lineage.
-            source_doc_ids = [
-                str(r["voucher_no"]) for r in rows if r.get("voucher_no")
-            ]
-            allow = set(self.requested_fields) or set(_AP_ROW_FIELDS)
-            rows = [
-                {k: r.get(k) for k in allow if k in r} for r in rows
-            ]
+            # requested_fields minimization cannot erase lineage. AP rows
+            # identify their own native voucher type + number; an
+            # unsupported type fails the run closed rather than minting a
+            # canonical ref for a document model this capability never read.
+            ap_refs, self.source_doc_ids = ap_row_refs(site, pre_rows)
+            self._ap_source_refs = ap_refs
             self.result = {"report_result": rows, "row_count": len(rows)}
-            self.source_doc_ids = source_doc_ids
-            # Honest axes: a single bounded inline run is a DECLARED
-            # coverage claim only — no independent enumeration proof;
-            # no atomic snapshot; ledger data revision unknown (the
-            # package version is software, not data).
-            self._ap_observation = {
-                "purpose": "as_of",
-                "coverage": "declared",
-                "temporal_consistency": "unknown",
-                "data_revision": None,
-                "software_revision": None,
-                "total_rows_dropped": dropped,
-                "total_row_kind": total_kind,
-                # F4: a marker-shaped trailing row without the envelope
-                # flag is kept (never blindly dropped) and recorded so
-                # the unverified variant is visible, not silently misread.
-                "total_row_flag_absent": bool(marker_last and not flagged),
-            }
         else:  # CAP_META
             meta = client.get_meta(self.doctype)
             self.result = {"meta": meta.get("data", meta)}
@@ -466,17 +476,21 @@ class ErpReadsPipeline:
         }
         if cap == CAP_PAYABLES:
             self.evidence.update(self._ap_observation)
-        self.evidence.update(
-            build_result_refs(
-                site,
-                capability,
-                scope_target,
-                self.source_doc_ids
-                if capability in (CAP_READ_DOC, CAP_READ_LIST)
-                else [],
-                scope_params,
-            )
+        _refs_block = build_result_refs(
+            site,
+            capability,
+            scope_target,
+            self.source_doc_ids
+            if capability in (CAP_READ_DOC, CAP_READ_LIST)
+            else [],
+            scope_params,
         )
+        if cap == CAP_PAYABLES:
+            # AP provenance names each row's own native voucher type+number
+            # (captured pre-projection); the scope ref above already binds the
+            # fixed report and the typed query.
+            _refs_block["source_refs"] = list(self._ap_source_refs)
+        self.evidence.update(_refs_block)
 
     def export(self) -> None:
         self.out_dir.mkdir(parents=True, exist_ok=True)
