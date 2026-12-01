@@ -210,3 +210,11 @@ và xóa/thêm theo constraint sheet (G0).
 - Brain audit note: falsifier "n/a"/"chưa thấy phản ví dụ" không hợp
   lệ (trap T18) — mọi belief mới phải nêu observable + threshold +
   ai quan sát.
+
+- **Thesis V2 scope (2026-10-13, WS0):** BELIEF-005/009 giữ nguyên cho
+  governed lane. Các belief gắn "verified-outcome = product value"
+  (BELIEF-010 wedge, BELIEF-011 moat, BELIEF-016/017 wedge-falsifier,
+  BELIEF-021 moat-hypothesis) được **scope-restrict**: đúng cho governed
+  lane; product default = workspace — genuinely useful completed work.
+  Canonical: `docs/strategy/PRODUCT_THESIS_V2.md` §5 (C10–C15); founder
+  direction ghi ở `docs/program/DECISION_QUEUE.md`.

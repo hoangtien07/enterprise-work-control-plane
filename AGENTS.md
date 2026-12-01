@@ -1,7 +1,21 @@
 # AGENTS.md — Quy tắc cho agent dev (Devin)
 
-Enterprise Work Control Plane (EWCP): execution agent cho nghiệp vụ doanh
-nghiệp với governed outcomes. Rebuild sạch theo `docs/strategy/` **trong
+Enterprise Work Control Plane (EWCP): **Enterprise AI Workspace** —
+user intent → enterprise context → genuinely useful completed work
+(thesis V2, 2026-10-13: `docs/strategy/PRODUCT_THESIS_V2.md`).
+Workspace = default lane; governed workflow verification, capability
+authorization, tenant isolation, budgets, security controls = protected
+lane, giữ nguyên. Old/new precedence: V2 + `docs/program/MASTER_EXECUTION_PLAN.md`
+win over thesis v1 product framing; kernel/governed mechanics của v1
+vẫn binding cho governed lane.
+
+**3 prohibited regressions** (V2 — chi tiết PRODUCT_THESIS_V2 §3):
+(1) không force pack/contract/approval/seal lên exploratory query
+thường (GP-01); (2) không nới governed verification/authorization/
+isolation/budgets; (3) không gọi workspace-lane close là "verified" —
+không manifest rỗng, không evidence laundering.
+
+Rebuild sạch theo `docs/strategy/` **trong
 repo này** (thesis v1, beliefs, gate contract, constraint sheet — đã port
 từ repo cha `hoangtien07/agent-runtime-lab`, vốn là evidence archive).
 Chiến lược dev hiện hành: `docs/strategy/DEVELOPMENT_STRATEGY.md`;
@@ -51,6 +65,12 @@ claim]/[giả định]. Đồng ý vì evidence — không thuận theo ý user
 10. **Thay đổi cần ADR** chỉ cho: ontology root (TaskRequest/TaskMode),
     schema VerificationManifest, Capability Gateway contract,
     ExecutionStrategy seam. Thay đổi khác ghi PR description.
+
+*Scope note (ADR 0008):* invariant 3 binds **governed close**
+(GOVERNED_OUTCOME, GOVERNED_WORKFLOW, và WorkRun có elected contract
+đòi verification). EXPLORATORY + native general-lane executions không
+bị force vào manifest — close qua ExecutionReceipt/EvidenceBundle +
+acceptance signal, không nhãn VERIFIED.
 
 ## Evidence và dữ liệu
 

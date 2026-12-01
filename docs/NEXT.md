@@ -1,5 +1,12 @@
 # NEXT — work queue hiện tại
 
+> **[THESIS V2 — 2026-10-13]** Product thesis đã lật: EWCP = Enterprise
+> AI Workspace (`docs/strategy/PRODUCT_THESIS_V2.md`). Queue này là
+> **governed-lane/kernel hardening** — vẫn binding, nhưng Verification-
+> Manifest không còn là default completion requirement cho ordinary
+> tasks (ADR 0008). Workspace-lane queue chính ở
+> `docs/strategy/EXEC_AGENT_ROADMAP.md` + master plan.
+
 Session mới bắt đầu từ đây. Thứ tự ưu tiên; mỗi item kèm definition of
 done. Nguồn: council synthesis (`docs/reviews/council-2026-10/SYNTHESIS.md`)
 + roadmap (`docs/strategy/DEVELOPMENT_STRATEGY.md`).

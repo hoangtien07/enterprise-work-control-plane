@@ -10,6 +10,17 @@ băng bởi evidence (có mental-model backing); **FROZEN-A** = đóng băng
 bởi authority/design bet — chưa có evidence implementation, phải ghi
 điều kiện promote/hạ cấp.
 
+> **[THESIS V2 — 2026-10-13]** Founder pivot: EWCP = Enterprise AI
+> Workspace (user intent → enterprise context → genuinely useful
+> completed work); workspace = default lane, governed verification =
+> protected lane bên trong. Thesis canonical:
+> `docs/strategy/PRODUCT_THESIS_V2.md`; scope binding của "Verify
+> end-state": `docs/adr/0008-verify-end-state-scope.md`.
+> Tag phân lớp cho rows cũ: **[FOUNDATIONAL]** = vẫn binding nguyên
+> văn; **[HISTORICAL]** = đúng ở V1 stage, không còn là product claim;
+> **[REPLACED]** = superseded bởi V2/master plan (không xóa — giữ để
+> trace). Mọi row FROZEN giữ nguyên chữ; đổi row vẫn cần ADR.
+
 ## FROZEN — thesis v1 (`docs/strategy/REBUILD_THESIS_V1.md`)
 
 | Quyết định | Loại | Nội dung | Đổi khi nào |
@@ -18,13 +29,13 @@ bởi authority/design bet — chưa có evidence implementation, phải ghi
 | Evidence tiers | **E** | ExecutionReceipt → EvidenceBundle → VerificationManifest | falsifier từ spike S5/S6 |
 | Prevention > proof | **E** | Permission/scope enforce tại L3 gateway, không ở prompt | M6 falsified |
 | Performance ≠ authority | **E** | pass^k chỉ tạo AutonomyRecommendation → policy | M5 falsified |
-| Verify end-state | **E** | Accept/reject qua state-check, không qua self-report | M7 falsified |
+| Verify end-state | **E** [FOUNDATIONAL] | Accept/reject qua state-check, không qua self-report — scope: governed close (ADR 0008); EXPLORATORY/native general-lane không force manifest | M7 falsified |
 | Layer stack 7 lớp | **A — PROVISIONAL** | L0 intake → L1 registry → L2 kernel → L3 Capability Gateway → L4 ExecutionStrategy → L5 FoundationPort → L6 substrate | promote khi outcome đầu chạy end-to-end M-0.5; falsifier: layer nào chứng minh không cần/sai vị trí |
 | Keyed serialization | **A — PROVISIONAL** | Writes serialize per conflict-key, không global mutex | promote cùng M-0.5; falsifier: conflict-key không partition được domain |
 | L1 OutcomeRegistry tối thiểu | **A** | build ở M-0.5 (council quyết — `outcome_type` không còn free string) | falsifier: registry thêm friction không lợi khi chỉ 1 outcome |
 | Repo strategy | **A** | Lab = evidence archive; product repo `enterprise-work-control-plane` (đã tạo 2026-10-01); tests-first; conformance port cùng adapter đầu tiên tại G4 | falsifier kích hoạt |
-| Sequencing | **A** | G1→M0→M0.5→M1→M2→G2→spikes→G3→G4 (G0 WAIVED 2026-10-01) | founder sửa |
-| 12 nguyên tắc | **A** | xem thesis §principles — một số là bets (M10 moat, JIT) | beliefs.md tracking |
+| Sequencing | **A** [HISTORICAL] | G1→M0→M0.5→M1→M2→G2→spikes→G3→G4 (G0 WAIVED 2026-10-01) — V1 order; V2 sequencing = MASTER_EXECUTION_PLAN stage map | founder sửa |
+| 12 nguyên tắc | **A** | xem thesis §principles — một số là bets (M10 moat, JIT); principle 11 moat/$-verified-outcome scope-restricted to governed lane (PRODUCT_THESIS_V2 §5 C6) | beliefs.md tracking |
 
 ## DEFERRED — pull-based, có điều kiện kích hoạt
 

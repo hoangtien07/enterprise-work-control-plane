@@ -7,6 +7,12 @@ copied to `docs/strategy/DECISIONS_2026-10.md` with provenance.
 Locked decisions (Batch 7–11) are NOT re-listed — see
 `MASTER_EXECUTION_PLAN.md` §5 "Decisions ALREADY LOCKED".
 
+## Founder direction (recorded — do not re-litigate)
+
+| ID | Direction | Recorded |
+|---|---|---|
+| **V2** | **Thesis V2 (2026-10-13):** EWCP = Enterprise AI Workspace — user intent → enterprise context → genuinely useful completed work. Workspace = default lane; VerificationManifest is NOT the default product value prop/completion requirement for ordinary general-agent tasks. Governed verification, capability auth, tenant isolation, budgets, security controls **preserved unchanged**. Canonical: `docs/strategy/PRODUCT_THESIS_V2.md`; invariant-3 scope: `docs/adr/0008-verify-end-state-scope.md`; conflict-resolution table: PRODUCT_THESIS_V2 §5. | 2026-10-13 (WS0) |
+
 ## Currently blocking
 
 | ID | Decision | Why now | Options + default |

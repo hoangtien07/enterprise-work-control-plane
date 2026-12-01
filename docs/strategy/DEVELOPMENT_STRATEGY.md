@@ -1,21 +1,35 @@
 # Development Strategy — EWCP (post-council 2026-10)
 
+> **[THESIS V2 — 2026-10-13]** Founder pivot: EWCP = Enterprise AI
+> Workspace — user intent → enterprise context → genuinely useful
+> completed work. Workspace = default lane; governed verification =
+> protected lane, giữ nguyên. Thesis canonical:
+> `docs/strategy/PRODUCT_THESIS_V2.md`; scope của "Verify end-state":
+> `docs/adr/0008-verify-end-state-scope.md`. Toàn bộ phần kernel/
+> governed-lane của file này [HISTORICAL-context/governed-lane content]
+> — vẫn binding cho lane đó, không còn là product framing.
+
 > Đây là doc chỉ đường cho session mới. Đọc file này + `AGENTS.md` +
 > `docs/brain/` là đủ context để develop. Chiến lược này là output đã
 > thống nhất của council 2026-10 (`docs/reviews/council-2026-10/`).
 
 ## 0. Context — dự án này là gì
 
-EWCP (Enterprise Work Control Plane): execution agent cho nghiệp vụ doanh
-nghiệp — "Devin for business": user giao task, agent thực thi với governed
-outcomes đo được. Thesis: `docs/strategy/REBUILD_THESIS_V1.md` (TaskRequest
-root, TaskMode dial, 7 lớp L0–L6, pull-based substrate).
+EWCP (Enterprise Work Control Plane): Enterprise AI Workspace — user
+giao intent, workspace thực thi trong enterprise context thành completed
+useful work. Governed outcomes đo được là **protected lane** bên trong
+(invariants + contracts giữ nguyên). Thesis canonical V2:
+`docs/strategy/PRODUCT_THESIS_V2.md`; nền ontology:
+`docs/strategy/REBUILD_THESIS_V1.md` (TaskRequest root, TaskMode dial,
+7 lớp L0–L6, pull-based substrate).
 
 **Constraints của founder (recorded, không phải đề xuất):**
 - Data lưu tại doanh nghiệp (on-prem/customer-side) — moat cố ý → mọi
   thành phần chạy được trong môi trường khách, không external service bắt
   buộc.
-- Multi-provider LLM API, tối ưu $/verified-outcome (M16).
+- Multi-provider LLM API, tối ưu $/verified-outcome (M16) — scope:
+  governed lane; workspace-level metric = cost per accepted useful work
+  (CpAO, Batch 11).
 - Không áp lực market → scope discipline bằng gate evidence thay vì
   constraint sheet (G0 đã waived — `CONSTRAINT_SHEET.md`).
 
