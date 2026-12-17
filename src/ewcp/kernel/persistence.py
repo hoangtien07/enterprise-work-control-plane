@@ -1132,6 +1132,26 @@ class SqliteStore:
             for wr, model, tokens, usd, at, virtual_key in rows
         ]
 
+    def admission_status_counts(
+        self, execution_run_ids: list[str]
+    ) -> dict[str, int]:
+        """Per-status counts of admissions for these execution ids —
+        the call-truth the spend view's `coverage` reads: one
+        admission row per admitted call, and a row that never settled
+        (released / expired / still pending) is a call that never
+        recorded usage. Ledger presence alone cannot see those."""
+        ids = [i for i in execution_run_ids if i]
+        if not ids:
+            return {}
+        marks = ",".join("?" * len(ids))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT status, COUNT(*) FROM budget_admissions"
+                f" WHERE execution_run_id IN ({marks}) GROUP BY status",
+                ids,
+            ).fetchall()
+        return {status: n for status, n in rows}
+
     # --- Budget admission (A3 Task 5 — remote product-lane authority) ---
     #
     # These methods run their whole check+mutate inside `self._lock` +

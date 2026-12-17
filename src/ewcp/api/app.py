@@ -1125,12 +1125,43 @@ def create_app(
 
     def _spend_view(run) -> dict:
         """Ledger-derived spend for the run view — $ is the invariant-7
-        surface (tokens counted, usd priced, calls = ledger rows)."""
-        ledger = store.load_ledger(run.workrun_id)
+        surface (tokens counted, usd priced, calls = ledger rows).
+        `coverage` distinguishes presence from completeness:
+        "metered" only when every admitted call recorded usage;
+        "partial" when the ledger has rows yet admissions exist that
+        never settled (released, expired, or still pending — calls
+        that recorded no usage); "unmetered" when the ledger is
+        empty — an all-zero block cannot distinguish 'no calls' from
+        'calls that bypassed metering', so it must not read as free.
+        Metering ids are the kernel workrun_id plus the invoking
+        execution_run_id — the product lane charges under the latter
+        (settle writes ledger rows keyed by execution_run_id)."""
+        metering_ids = [run.workrun_id]
+        invoke = run.task.context.get("invoke") or {}
+        execution_run_id = invoke.get("execution_run_id")
+        if execution_run_id and execution_run_id not in metering_ids:
+            metering_ids.append(execution_run_id)
+        ledger = [
+            e for mid in metering_ids for e in store.load_ledger(mid)
+        ]
+        unrecorded = sum(
+            n
+            for status, n in store.admission_status_counts(
+                metering_ids
+            ).items()
+            if status != "settled"
+        )
         out = {
             "tokens": sum(e.tokens for e in ledger),
             "usd": float(sum(e.usd for e in ledger)),
             "calls": len(ledger),
+            "coverage": (
+                "partial"
+                if ledger and unrecorded
+                else "metered"
+                if ledger
+                else "unmetered"
+            ),
         }
         if foundation_broker is not None:
             out["cap_usd"] = float(foundation_broker.cap_usd)
