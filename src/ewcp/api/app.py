@@ -143,6 +143,11 @@ from ewcp.kernel.write_dispatch import (
     execute_governed_write,
     record_write_outcome,
 )
+from ewcp.kernel.write_token import (
+    METHOD_TO_TOKEN_ACTION,
+    WriteTokenError,
+    write_guard_from_env,
+)
 from ewcp.kernel.run import WorkRunEngine
 from ewcp.kernel.schedule import Schedule, Scheduler, next_fire, parse_cron
 from ewcp.kernel.strategy import ExecutionStrategy, ExecutorRegistry
@@ -3244,9 +3249,7 @@ def create_app(
             ),
             None,
         )
-        try:
-            verify_executable(pa, dec, now=time.time())
-        except ProposalError as exc:
+        def _gate_reject(exc: ProposalError) -> HTTPException:
             if exc.code in {"proposal_hash_mismatch", "approval_invalid"}:
                 # a drifted or forged binding is terminal — the proposal
                 # can never execute; fail the run honestly, don't park it
@@ -3264,7 +3267,12 @@ def create_app(
                 except InvalidTransition:
                     pass
                 store.save_run(run)
-            raise HTTPException(exc.status, f"{exc.code}: {exc}")
+            return HTTPException(exc.status, f"{exc.code}: {exc}")
+
+        try:
+            verify_executable(pa, dec, now=time.time())
+        except ProposalError as exc:
+            raise _gate_reject(exc)
         factory = getattr(spec, "write_client_factory", None)
         if not callable(factory):
             raise HTTPException(
@@ -3282,12 +3290,31 @@ def create_app(
                 422,
                 f"write_client_unconfigured: {type(exc).__name__}: {exc}",
             )
+        # S5 activation prep — the write-guard flag resolves BEFORE the
+        # attempt starts: a half-configured guard is a configure fault
+        # (fail-closed), never an attempt that fabricates evidence.
+        try:
+            write_guard = write_guard_from_env(
+                os.environ,
+                workrun_id=run.workrun_id,
+                decision=dec,
+                action=METHOD_TO_TOKEN_ACTION.get(pa.get("method")),
+                doctype=getattr(client, "doctype", None),
+            )
+        except WriteTokenError as exc:
+            raise HTTPException(422, f"{exc.code}: {exc}")
         run.start_attempt()
         store.save_run(run)
         try:
             out = await run_in_threadpool(
-                execute_governed_write, client, pa
+                execute_governed_write, client, pa, write_guard=write_guard
             )
+        except ProposalError as exc:
+            # the in-seam re-verify (flag ON) — same terminal handling
+            # as the pre-dispatch gate above
+            raise _gate_reject(exc)
+        except WriteTokenError as exc:
+            raise HTTPException(422, f"{exc.code}: {exc}")
         except WriteBridgeError as exc:
             raise HTTPException(
                 502, f"bridge_unavailable: {exc}"

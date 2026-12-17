@@ -30,10 +30,14 @@ kernel tests drive it with in-process stubs.
 
 from __future__ import annotations
 
+import hashlib
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Protocol
+from typing import TYPE_CHECKING, Any, Mapping, Protocol
+
+if TYPE_CHECKING:
+    from .write_token import WriteGuardContext
 
 
 class WriteBridgeError(Exception):
@@ -323,7 +327,11 @@ def _observe_stamp(
 
 
 def execute_governed_write(
-    client: WriteClient, pa: Mapping[str, Any], *, now=time.time
+    client: WriteClient,
+    pa: Mapping[str, Any],
+    *,
+    now=time.time,
+    write_guard: "WriteGuardContext | None" = None,
 ) -> WriteOutcome:
     """Drive one governed write through its exactly-once protocol.
 
@@ -333,11 +341,40 @@ def execute_governed_write(
     `unknown` with the attempt evidence — a blind retry is technically
     unique-index-safe but would hide the ambiguity and interleave with
     a concurrent reconciler.
+
+    Write-guard flag (S5 activation prep, ERP_WRITE_GUARD_DESIGN.md
+    §3.1): ``write_guard`` is built only when ``EWCP_WRITE_GUARD_ENABLED``
+    resolves on — the v1 token is minted ONCE per dispatch (reused on
+    the bounded attempt-2) and rides the wire payload as
+    ``write_token`` + ``write_claims`` (unhashed, same treatment as
+    ``decision``). ``None`` leaves this dispatch byte-identical to the
+    unguarded contract.
     """
     payload = bridge_payload(pa)
     key = pa["idempotency_key"]
     payload_hash = pa["payload_hash"]
-    events: list[dict] = [_create_event(now, "attempt 1")]
+    events: list[dict] = []
+    if write_guard is not None:
+        from .write_token import mint_for_dispatch
+
+        minted = mint_for_dispatch(pa, write_guard, now=now())
+        payload["write_token"] = minted.token
+        payload["write_claims"] = dict(minted.claims)
+        # §3.5 — evidence carries the token's sha256 + key_id only;
+        # the bearer and key material never land in events, logs, or
+        # stored rows.
+        events.append(
+            {
+                "at": now(),
+                "kind": "write_token_minted",
+                "token_id": hashlib.sha256(
+                    minted.token.encode()
+                ).hexdigest(),
+                "key_id": minted.claims["key_id"],
+                "expires_at": minted.claims["expires_at"],
+            }
+        )
+    events.append(_create_event(now, "attempt 1"))
     try:
         return _observe_stamp(
             client,

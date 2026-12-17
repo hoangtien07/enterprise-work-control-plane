@@ -8,6 +8,7 @@ idempotency-key lookup — never a blind retry; `UNKNOWN` is a reconcile
 outcome label, not a run state.
 """
 
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -28,6 +29,7 @@ from ewcp.kernel.write_dispatch import (
     BridgeTimeout,
     WriteRejected,
 )
+from ewcp.kernel import write_token as wt
 
 KEYS = {"key-a": "tenant-a", "key-b": "tenant-b"}
 H_A = {"X-Ewcp-Api-Key": "key-a"}
@@ -42,6 +44,10 @@ class StubClient:
     """In-process bridge stub the test spec supplies via
     write_client_factory — scriptable create/lookup behavior with a
     call log so tests prove reconcile ordering (never a blind retry)."""
+
+    # governed doctype the write-guard token binding reads at flag
+    # resolution (mirrors ErpWriteClient.doctype)
+    doctype = "Purchase Order"
 
     def __init__(self):
         self.calls = []          # ("create", request_id) / ("lookup", key)
@@ -400,8 +406,8 @@ def test_expiry_sweep_marks_dead(env, monkeypatch):
 # --- execute gate -----------------------------------------------------
 
 
-def _approved_wid(client):
-    wid = _propose(client, headers=REQ).json()["workrun_id"]
+def _approved_wid(client, pa=None):
+    wid = _propose(client, pa=pa, headers=REQ).json()["workrun_id"]
     assert _decide(client, wid, "approve", headers=APP).status_code == 200
     return wid
 
@@ -885,3 +891,186 @@ def test_observed_enriched_via_lookup_when_response_lacks_stamp(env):
     assert [c[0] for c in STUB.calls] == ["create", "lookup"]
     kinds = [e["kind"] for e in write["events"]]
     assert kinds == ["create", "lookup"]
+
+
+# --- write-guard flag (S5 activation prep) -----------------------------
+
+_GUARD_ENV = {
+    "EWCP_WRITE_GUARD_ENABLED": "1",
+    "EWCP_WRITE_TOKEN_KEYS": json.dumps({"k-test-1": "aa" * 32}),
+    "EWCP_ERP_SITE_ID": "site-test",
+}
+
+
+def _guard_env(monkeypatch, **over):
+    env = dict(_GUARD_ENV)
+    env.update(over)
+    for k, v in env.items():
+        if v is None:
+            monkeypatch.delenv(k, raising=False)
+        else:
+            monkeypatch.setenv(k, v)
+
+
+def _pa_guarded():
+    """The §1.2-complete payload the flag-ON mint binds: every field
+    ERPNext would otherwise derive must be caller-explicit
+    (conversion_rate, item uom/warehouse/schedule_date)."""
+    return _pa(
+        conversion_rate="1",
+        items=[
+            {
+                "item_code": "IT-1",
+                "qty": "2",
+                "rate": "1500000.00",
+                "uom": "Nos",
+                "schedule_date": "2026-10-10",
+                "warehouse": "Stores - A",
+            }
+        ],
+    )
+
+
+def test_flag_off_dispatches_without_token(env, monkeypatch):
+    """Flag OFF — the wire is byte-identical to the unguarded contract:
+    no mint call, no write_token/write_claims keys, no mint event."""
+    monkeypatch.delenv("EWCP_WRITE_GUARD_ENABLED", raising=False)
+    wid = _approved_wid(env["client"])
+    r = _execute(env["client"], wid)
+    assert r.status_code == 200, r.text
+    write = r.json()["proposed_action"]["write"]
+    assert write["state"] == "created"
+    assert "write_token" not in STUB.last_payload
+    assert "write_claims" not in STUB.last_payload
+    assert [e["kind"] for e in write["events"]] == ["create"]
+
+
+def test_flag_on_mints_token_with_bound_claims(env, monkeypatch):
+    """Flag ON — after the approval re-verify the dispatch mints a v1
+    token bound to this workrun + dedupe key + payload hash, and the
+    claims verify against the synthetic keyring."""
+    _guard_env(monkeypatch)
+    wid = _approved_wid(env["client"], pa=_pa_guarded())
+    pa = env["store"].load_run(wid).task.context["proposed_action"]
+    r = _execute(env["client"], wid)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    write = body["proposed_action"]["write"]
+    assert write["state"] == "created"
+
+    token = STUB.last_payload["write_token"]
+    claims = STUB.last_payload["write_claims"]
+    assert token.startswith("v1.k-test-1.")
+    # claim binding — workrun, dedupe key, payload hash, tenant, site
+    assert claims["workrun_id"] == wid
+    assert claims["action"] == "create"
+    assert claims["doctype"] == "Purchase Order"
+    assert claims["idempotency_key"] == pa["idempotency_key"]
+    assert claims["payload_hash"] == pa["payload_hash"]
+    assert claims["tenant_id"] == "tenant-a"
+    assert claims["site_id"] == "site-test"
+    assert len(claims["erp_doc_hash"]) == 64
+    assert claims["expires_at"] <= min(
+        time.time() + 300, pa["expires_at"]
+    )
+    # the minted pair round-trips through the shared verify oracle
+    verified = wt.verify_write_token(
+        token, claims, keyring={"k-test-1": "aa" * 32}, now=time.time()
+    )
+    assert verified["workrun_id"] == wid
+    # evidence carries the mint event with the token's sha256 — the
+    # bearer itself never lands in stored events
+    mint_events = [
+        e for e in write["events"] if e["kind"] == "write_token_minted"
+    ]
+    assert len(mint_events) == 1
+    assert mint_events[0]["token_id"] == hashlib.sha256(
+        token.encode()
+    ).hexdigest()
+    assert mint_events[0]["key_id"] == "k-test-1"
+
+
+def test_flag_on_no_approval_no_mint(env, monkeypatch):
+    """Fail-closed — without a verified approval the execute gate
+    rejects BEFORE the mint seam; no token exists and the bridge was
+    never touched."""
+    _guard_env(monkeypatch)
+    wid = _propose(env["client"], headers=REQ).json()["workrun_id"]
+    r = _execute(env["client"], wid)
+    assert r.status_code == 409
+    assert "proposal_not_approved" in r.text
+    assert not STUB.calls
+
+
+def test_flag_on_bad_keyring_fails_closed(env, monkeypatch):
+    """Half-configured guard — flag ON but the keyring env is missing
+    or malformed: configure fault, no attempt, no bridge call."""
+    _guard_env(monkeypatch, EWCP_WRITE_TOKEN_KEYS="{not json")
+    wid = _approved_wid(env["client"], pa=_pa_guarded())
+    r = _execute(env["client"], wid)
+    assert r.status_code == 422
+    assert "ewcp_write_guard_unconfigured" in r.text
+    assert not STUB.calls
+
+    _guard_env(monkeypatch, EWCP_WRITE_TOKEN_KEYS=None)
+    r = _execute(env["client"], wid)
+    assert r.status_code == 422
+    assert "ewcp_write_guard_unconfigured" in r.text
+    assert not STUB.calls
+
+
+def test_flag_on_token_reused_on_bounded_retry(env, monkeypatch):
+    """Mint-per-dispatch (§3.4): one token per execute call — the
+    bounded attempt-2 reuses the SAME minted token, never re-mints."""
+    _guard_env(monkeypatch)
+    wid = _approved_wid(env["client"], pa=_pa_guarded())
+    pa_hash = env["store"].load_run(wid).task.context[
+        "proposed_action"
+    ]["payload_hash"]
+    STUB.create_plan.extend(
+        [
+            BridgeTimeout("t1"),
+            {
+                "po_name": "PO-0099",
+                "docstatus": 0,
+                "ewcp_idempotency_key": "po-req-0001",
+                "ewcp_payload_hash": pa_hash,
+                "ewcp_workrun_id": wid,
+            },
+        ]
+    )
+    payloads = []
+    orig_create = STUB.create
+
+    def _capture(payload, *, request_id):
+        payloads.append(dict(payload))
+        return orig_create(payload, request_id=request_id)
+
+    STUB.create = _capture
+    try:
+        r = _execute(env["client"], wid)
+    finally:
+        STUB.create = orig_create
+    assert r.status_code == 200, r.text
+    assert [c[0] for c in STUB.calls] == ["create", "lookup", "create"]
+    assert len(payloads) == 2
+    assert payloads[0]["write_token"] == payloads[1]["write_token"]
+    # the mint event appears once, before attempt 1
+    events = r.json()["proposed_action"]["write"]["events"]
+    kinds = [e["kind"] for e in events]
+    assert kinds[0] == "write_token_minted"
+    assert kinds.count("write_token_minted") == 1
+
+
+def test_no_secret_material_in_artifacts(env, monkeypatch):
+    """§3.5 — key material never lands in the wire payload, run view,
+    or write events; only the sha256 token_id does."""
+    _guard_env(monkeypatch)
+    wid = _approved_wid(env["client"], pa=_pa_guarded())
+    r = _execute(env["client"], wid)
+    assert r.status_code == 200, r.text
+    raw = r.text + json.dumps(STUB.last_payload)
+    assert "aa" * 32 not in raw
+    # the bearer is a payload field, never an evidence value
+    for e in r.json()["proposed_action"]["write"]["events"]:
+        assert STUB.last_payload["write_token"] not in json.dumps(e)

@@ -167,6 +167,10 @@ class ErpWriteClient:
     """Token-auth write client — the real ``write_client_factory``
     product the spec supplies to the kernel dispatch."""
 
+    #: The governed doctype this client writes — the write-guard token
+    #: binding reads it at flag resolution (§3.2 ``doctype`` claim).
+    doctype = LOOKUP_DOCTYPE
+
     def __init__(
         self,
         base_url: str,

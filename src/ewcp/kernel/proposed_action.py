@@ -71,6 +71,7 @@ PAYLOAD_FIELDS = (
     "items",
     "currency",
     "transaction_date",
+    "conversion_rate",
     "source_refs",
     "requester",
     "permission_policy",
@@ -409,6 +410,31 @@ def validate_proposed_action(
         "idempotency_key": idem,
         "expires_at": expires_at,
     }
+    # §1.2 write-guard field — optional in the v1 contract today
+    # (the REQUIRED-bump is founder checklist §3.7.3), but when the
+    # caller supplies it the value must be a wire-stable decimal string
+    # and it enters the approval-bound hash like every §2.1 field. The
+    # flag-ON mint path requires it (erp_doc_projection_v1); the
+    # unguarded path is unaffected either way.
+    conv = raw.get("conversion_rate")
+    if conv is not None:
+        if not isinstance(conv, str):
+            raise ProposalError(
+                "schema_invalid",
+                "conversion_rate must be a decimal string",
+            )
+        try:
+            conv_dec = Decimal(conv)
+        except InvalidOperation:
+            raise ProposalError(
+                "schema_invalid",
+                f"conversion_rate is not a decimal: {conv!r}",
+            ) from None
+        if conv_dec <= 0:
+            raise ProposalError(
+                "schema_invalid", "conversion_rate must be > 0"
+            )
+        pa["conversion_rate"] = conv
     pa["payload_hash"] = payload_hash_of(canonical_payload(pa))
     pa["status"] = "proposed"
     pa["proposed_at"] = now
