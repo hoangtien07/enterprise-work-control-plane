@@ -676,9 +676,91 @@ class SqliteStore:
                 return {"accepted_at": row[0], "replay": True}
             return {"accepted_at": ts, "replay": False}
 
+    def _sealed_guard_run(self, run: WorkRun) -> None:
+        """Post-seal manifested-state immutability (N05).
+
+        Once a run row is VERIFIED the manifest has bound its truth —
+        the verdict (status), the run's declared deliverables, and the
+        attempt lineage's own deliverables + findings (the sealed
+        checks). A later write changing any of those makes the stored
+        row silently disagree with the sealed manifest. This store is
+        the funnel every mutation crosses (save_run, save_run_accepted),
+        so the guard lives here and fails closed: manifested fields are
+        immutable post-seal. Unmanifested bookkeeping stays writable —
+        task context patches (decide set_context, mark_invalid),
+        receipt events, updated_at.
+
+        tenant_id/task_id are also frozen: the manifest's ownership
+        resolves through this row (`tenant_of_workrun` + `?full=1` on
+        /verify) — re-keying the task re-homes a sealed claim.
+
+        Runs inside the caller's lock+tx; a rejection rolls the staged
+        write back atomically."""
+        row = self._conn.execute(
+            "SELECT task_json, status, deliverables_json FROM workruns"
+            " WHERE workrun_id=?",
+            (run.workrun_id,),
+        ).fetchone()
+        if row is None or row[1] != TaskStatus.VERIFIED.value:
+            return
+        if run.status is not TaskStatus.VERIFIED:
+            raise KernelError(
+                f"workrun {run.workrun_id} is sealed (verified) — "
+                f"refusing to rewrite status as {run.status.value}"
+            )
+        stored_task = _task_from_json(row[0])
+        if (
+            run.task.tenant_id != stored_task.tenant_id
+            or run.task.task_id != stored_task.task_id
+        ):
+            raise KernelError(
+                f"workrun {run.workrun_id} is sealed — tenant_id and "
+                "task_id are bound into the manifest's ownership "
+                "resolution and cannot change"
+            )
+        if _deliverables_to_json(run.deliverables) != (row[2] or "[]"):
+            raise KernelError(
+                f"workrun {run.workrun_id} is sealed — its declared "
+                "deliverables are manifest-bound and cannot change"
+            )
+        stored_attempts = {
+            seq: (a_id, st, dj, fj)
+            for a_id, seq, st, dj, fj in self._conn.execute(
+                "SELECT attempt_id, seq, status, deliverables_json,"
+                " findings_json FROM attempts WHERE workrun_id=?",
+                (run.workrun_id,),
+            )
+        }
+        if set(stored_attempts) != {a.seq for a in run.attempts}:
+            raise KernelError(
+                f"workrun {run.workrun_id} is sealed — its attempt "
+                "lineage cannot grow or shrink"
+            )
+        for a in run.attempts:
+            a_id, st, dj, fj = stored_attempts[a.seq]
+            # legacy rows sealed before per-attempt lineage keep their
+            # deliverables only on the workrun row — the run-level
+            # union comparison above already covers them; a NULL column
+            # just means "nothing attempt-scoped was recorded"
+            attempt_dels_drift = (
+                dj is not None
+                and _deliverables_to_json(a.deliverables) != dj
+            )
+            if (
+                a.attempt_id != a_id
+                or a.status.value != st
+                or attempt_dels_drift
+                or _checks_to_json(tuple(a.findings)) != (fj or "[]")
+            ):
+                raise KernelError(
+                    f"workrun {run.workrun_id} is sealed — attempt "
+                    f"{a.seq} is manifest-bound and cannot change"
+                )
+
     def _save_run_rows(self, run: WorkRun) -> None:
         """save_run without the lock/tx wrapper — for callers already
         inside `with self._lock, self._conn` composing one transaction."""
+        self._sealed_guard_run(run)
         # UPSERT (not REPLACE) so a re-save keeps the row's first-persist
         # time in created_at — REPLACE would delete+insert and lose it.
         now = time.time()
@@ -991,20 +1073,55 @@ class SqliteStore:
     def _save_manifest_row(self, manifest: VerificationManifest) -> None:
         """save_manifest without the lock/tx wrapper — for callers
         already inside `with self._lock, self._conn` composing one
-        transaction (see `save_run_accepted`'s seal commit)."""
+        transaction (see `save_run_accepted`'s seal commit).
+
+        A sealed manifest is immutable (N05): the row keyed by
+        workrun_id may only ever hold one manifest record. A rewrite
+        must be BYTE-IDENTICAL on every manifested column
+        (checks_json, manifest_hash, seal, deliverables_json, key_id)
+        — that is the seal commit's documented idempotent replay.
+        Same hash alone is not enough: manifest_hash is a stored field
+        the caller supplies, so a tamper can keep the hash while
+        mutating checks, seal, deliverable names or key_id — a
+        full-record compare is the only honest acceptance (council
+        gap W10). A different hash is a re-seal that would move
+        /verify/{hash} and /workruns/{id}/manifest onto new truth —
+        fail closed instead of silently swapping the permalink."""
+        incoming = (
+            _checks_to_json(manifest.checks),
+            manifest.manifest_hash,
+            manifest.seal,
+            json.dumps(list(manifest.deliverables)),
+            manifest.key_id,
+        )
+        existing = self._conn.execute(
+            "SELECT checks_json, manifest_hash, seal,"
+            " deliverables_json, key_id FROM manifests"
+            " WHERE workrun_id=?",
+            (manifest.workrun_id,),
+        ).fetchone()
+        if existing is not None:
+            if existing[1] != manifest.manifest_hash:
+                raise KernelError(
+                    f"workrun {manifest.workrun_id} already holds "
+                    f"sealed manifest {existing[1][:12]}… — refusing "
+                    f"to replace it with "
+                    f"{manifest.manifest_hash[:12]}…"
+                )
+            if tuple(existing) != incoming:
+                raise KernelError(
+                    f"workrun {manifest.workrun_id} holds sealed "
+                    f"manifest {existing[1][:12]}… — a same-hash "
+                    f"rewrite must be byte-identical on the whole "
+                    f"manifest record; refusing to mutate"
+                )
+            return  # byte-identical replay — nothing to write
         self._conn.execute(
-            "INSERT OR REPLACE INTO manifests"
+            "INSERT INTO manifests"
             " (workrun_id, checks_json, manifest_hash, seal,"
             "  deliverables_json, key_id)"
             " VALUES (?,?,?,?,?,?)",
-            (
-                manifest.workrun_id,
-                _checks_to_json(manifest.checks),
-                manifest.manifest_hash,
-                manifest.seal,
-                json.dumps(list(manifest.deliverables)),
-                manifest.key_id,
-            ),
+            (manifest.workrun_id, *incoming),
         )
 
     def load_manifest(self, workrun_id: str) -> VerificationManifest:

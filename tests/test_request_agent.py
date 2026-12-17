@@ -472,14 +472,41 @@ def test_outcome_endpoint_recon(client):
     assert body["result"]  # exported recon rows
 
 
+def _tamper_declared_deliverables(store_dir, wid, deliverables):
+    """Corrupt the stored deliverable declaration below the store API.
+
+    Sealed rows are immutable through SqliteStore (N05
+    _sealed_guard_run) — the only way a bad declaration can exist is a
+    write that bypasses the API entirely (raw SQL, disk tampering).
+    The /outcome endpoint must still refuse to serve it."""
+    import sqlite3
+
+    payload = json.dumps(
+        [
+            [d.deliverable_id, d.sha256, d.kind, d.uri]
+            for d in deliverables
+        ]
+    )
+    conn = sqlite3.connect(store_dir / "runs.db")
+    try:
+        conn.execute(
+            "UPDATE workruns SET deliverables_json=? WHERE workrun_id=?",
+            (payload, wid),
+        )
+        conn.execute(
+            "UPDATE attempts SET deliverables_json=? WHERE workrun_id=?",
+            (payload, wid),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def test_outcome_requires_declared_deliverable(client, store_dir):
     # no directory-scan fallback: a run whose record declares no matching
     # deliverable must 404 even though the export file exists under out/
     wid = _sealed_run(client)
-    store = SqliteStore(store_dir / "runs.db")
-    run = store.load_run(wid)
-    run.deliverables = ()
-    store.save_run(run)
+    _tamper_declared_deliverables(store_dir, wid, ())
     resp = client.get(f"/workruns/{wid}/outcome")
     assert resp.status_code == 404
 
@@ -493,14 +520,16 @@ def test_outcome_uri_outside_own_task_rejected(client, store_dir):
     d = next(
         x for x in run.deliverables if Path(x.uri).name == "reconciliation.json"
     )
+    store.close()
     planted_dir = Path(d.uri).parents[3] / "other_task" / "out"
     planted_dir.mkdir(parents=True)
     planted = planted_dir / "reconciliation.json"
     planted.write_text('{"rows": []}')
-    run.deliverables = (
-        Deliverable(d.deliverable_id, d.sha256, d.kind, str(planted)),
+    _tamper_declared_deliverables(
+        store_dir,
+        wid,
+        (Deliverable(d.deliverable_id, d.sha256, d.kind, str(planted)),),
     )
-    store.save_run(run)
     resp = client.get(f"/workruns/{wid}/outcome")
     assert resp.status_code == 403
 
